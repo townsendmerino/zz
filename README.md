@@ -24,7 +24,7 @@
 ### Go Library
 
 ```bash
-go get github.com/townsendmerino/zz@v0.1.0
+go get github.com/townsendmerino/zz@latest
 ```
 
 ### CLI (`zz`)
@@ -225,16 +225,106 @@ zz d logs.tar.zz - | tar -xf -
 
 ---
 
-## Benchmarks (Apple M1 Pro, 8 Cores, Disk-to-Disk)
+## Benchmarks (Apple M1 Pro, 8 Cores)
+
+All benchmarks below are reproducible from the isolated [`bench/`](bench/main.go) sub-module (`cd bench && GOEXPERIMENT=simd go run .`), keeping `zz`'s root [`go.mod`](go.mod) completely zero-dependency.
+
+### 1. Multi-Dataset Overview (Disk-to-Disk)
 
 | Dataset | `zz -1` (Fast) | `zz -2` (Default) | `zz -3` (Best) | `kanzi-go -l 3` | `kanzi-go -l 6` | `zstd -3 -T0` | `zstd -19 -T0` |
 |---|---|---|---|---|---|---|---|
-| **ARM64 Binaries** (71.50 MB, 7 files) | **23.75 MB** (33.2%)<br>`0.46s` / `0.13s` | **13.89 MB (19.4%)**<br>`1.55s` / `0.28s` | **13.74 MB (19.2%)**<br>`3.09s` / `0.23s` | 26.02 MB (36.4%)<br>`0.64s` / `0.55s` | 23.67 MB (33.1%)<br>`1.16s` / `0.81s` | 25.92 MB (36.3%)<br>`0.08s` / `0.28s` | 19.18 MB (26.8%)<br>`9.28s` / `0.18s` |
-| **Go Stdlib `src`** (132.17 MB, 12,017 files) | **32.22 MB** (24.4%)<br>`0.67s` / `1.64s` | **23.80 MB (18.0%)**<br>`2.38s` / `2.04s` | **23.19 MB (17.55%)**<br>`6.26s` / `2.02s` | 29.67 MB (22.5%)<br>`1.50s` / `2.41s` | 24.86 MB (18.8%)<br>`2.36s` / `2.72s` | 30.13 MB (22.8%)<br>`0.74s` / `2.00s` | 23.56 MB (17.82%)<br>`11.50s` / `2.01s` |
+| **ARM64 Binaries** (71.50 MB, 7 files) | **23.75 MB** (33.2%)<br>`0.46s` / `0.06s` | **13.95 MB (19.5%)**<br>`1.45s` / `0.38s` | **13.79 MB (19.2%)**<br>`3.12s` / `0.40s` | 26.02 MB (36.4%)<br>`0.64s` / `0.55s` | 23.67 MB (33.1%)<br>`1.16s` / `0.81s` | 26.11 MB (36.4%)<br>`0.09s` / `0.15s` | 19.26 MB (26.9%)<br>`9.24s` / `0.12s` |
+| **Go Stdlib `src`** (132.59 MB, 12,064 files) | **32.59 MB** (24.6%)<br>`1.14s` / `2.26s` | **23.98 MB (18.1%)**<br>`2.81s` / `2.74s` | **23.33 MB (17.6%)**<br>`6.38s` / `2.70s` | 29.67 MB (22.5%)<br>`1.50s` / `2.41s` | 24.86 MB (18.8%)<br>`2.36s` / `2.72s` | 30.93 MB (23.3%)<br>`6.20s` / `5.80s` | 24.24 MB (18.3%)<br>`16.02s` / `5.75s` |
 | **Single `go-src.tar`** (142.03 MB, 1 file) | **34.13 MB** (24.0%)<br>`0.31s` / `0.19s` | **24.94 MB** (17.56%)<br>`1.51s` / `0.61s` | **24.13 MB** (16.99%)<br>`4.43s` / `0.50s` | 29.67 MB (20.9%)<br>`0.34s` / `0.26s` | 24.86 MB (17.51%)<br>`1.24s` / `0.78s` | 30.13 MB (21.2%)<br>`0.09s` / `0.18s` | 23.56 MB (16.59%)<br>`11.25s` / `0.12s` |
 | **`GOMODCACHE` `.zip`s** (36.56 MB, 180 files) | **33.27 MB** (91.0%)<br>`0.11s` / `0.06s` | **23.58 MB (64.5%)** (`-z`)<br>`2.46s` / `0.76s` | **23.03 MB (63.0%)** (`-z`)<br>`5.80s` / `0.77s` | 31.72 MB (86.8%)<br>`0.29s` / `0.27s` | 32.12 MB (87.8%)<br>`1.21s` / `0.74s` | 31.65 MB (86.6%)<br>`0.11s` / `0.26s` | 31.14 MB (85.2%)<br>`5.29s` / `0.19s` |
 
 *(Times shown are `pack / unpack` wall-clock seconds including disk I/O; single-stream baselines for directory datasets include `tar`.)*
+
+### 2. Pure-Go Library Peers (In-Memory API, 8 Cores, `GOEXPERIMENT=simd`)
+
+In-memory buffer/stream throughput (median of timed runs after warmup, full round-trip verified, multi-core concurrency enabled on every peer that supports it):
+
+#### Workload A: Go Stdlib Source Corpus (32.00 MB)
+
+| Go Library & Mode | Compressed | Ratio | Compress | Decompress |
+|---|---:|---:|---:|---:|
+| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,312 MB/s** | **2,932 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **4.33 MB** | **13.52%** | **116 MB/s** | **359 MB/s** |
+| **`zz` `LevelBest` (`-3`)** | **4.16 MB** | **12.99%** | **41 MB/s** | **298 MB/s** |
+| `klauspost/compress/zstd` (Fastest) | 5.54 MB | 17.32% | 621 MB/s | 1,872 MB/s |
+| `klauspost/compress/zstd` (Default) | 5.15 MB | 16.09% | 548 MB/s | 1,967 MB/s |
+| `klauspost/compress/zstd` (Best) | 4.37 MB | 13.66% | 66 MB/s | 2,097 MB/s |
+| `minio/minlz` (Fastest) | 7.12 MB | 22.25% | 2,859 MB/s | 9,377 MB/s |
+| `minio/minlz` (Smallest) | 5.44 MB | 17.01% | 272 MB/s | 9,980 MB/s |
+| `klauspost/compress/s2` (Default) | 7.74 MB | 24.19% | 3,409 MB/s | 1,681 MB/s |
+| `pierrec/lz4/v4` (Fast) | 7.99 MB | 24.95% | 2,885 MB/s | 5,532 MB/s |
+| `klauspost/pgzip` (Default) | 5.45 MB | 17.03% | 1,145 MB/s | 1,084 MB/s |
+| `stdlib` `compress/gzip` (Default, 1T) | 5.33 MB | 16.67% | 188 MB/s | 420 MB/s |
+| `andybalholm/brotli` (Default `q=6`, 1T) | 4.34 MB | 13.56% | 57 MB/s | 512 MB/s |
+| `flanglet/kanzi-go/v2` (`-l 3` LZX+Huff) | 5.00 MB | 15.61% | 531 MB/s | 1,341 MB/s |
+| `flanglet/kanzi-go/v2` (`-l 6` BWT+FPAQ) | 3.94 MB | 12.32% | 93 MB/s | 157 MB/s |
+
+#### Workload B: ARM64 Native Toolchain Binaries (32.00 MB)
+
+| Go Library & Mode | Compressed | Ratio | Compress | Decompress |
+|---|---:|---:|---:|---:|
+| **`zz` `LevelFast` (`-1`)** | **10.21 MB** | **31.92%** | **753 MB/s** | **1,955 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **7.87 MB** | **24.59%** | **57 MB/s** | **366 MB/s** |
+| **`zz` `LevelBest` (`-3`)** | **7.72 MB** | **24.13%** | **20 MB/s** | **340 MB/s** |
+| `klauspost/compress/zstd` (Fastest) | 11.52 MB | 35.99% | 535 MB/s | 1,277 MB/s |
+| `klauspost/compress/zstd` (Default) | 10.90 MB | 34.08% | 396 MB/s | 1,326 MB/s |
+| `klauspost/compress/zstd` (Best) | 9.46 MB | 29.57% | 35 MB/s | 1,235 MB/s |
+| `minio/minlz` (Fastest) | 14.50 MB | 45.32% | 3,060 MB/s | 8,812 MB/s |
+| `minio/minlz` (Smallest) | 11.86 MB | 37.06% | 208 MB/s | 7,405 MB/s |
+| `klauspost/compress/s2` (Default) | 15.51 MB | 48.47% | 3,064 MB/s | 1,526 MB/s |
+| `pierrec/lz4/v4` (Fast) | 15.15 MB | 47.33% | 2,535 MB/s | 5,491 MB/s |
+| `klauspost/pgzip` (Default) | 11.13 MB | 34.78% | 691 MB/s | 592 MB/s |
+| `stdlib` `compress/gzip` (Default, 1T) | 11.05 MB | 34.52% | 107 MB/s | 226 MB/s |
+| `andybalholm/brotli` (Default `q=6`, 1T) | 9.10 MB | 28.44% | 26 MB/s | 213 MB/s |
+| `flanglet/kanzi-go/v2` (`-l 3` LZX+Huff) | 10.31 MB | 32.23% | 530 MB/s | 1,940 MB/s |
+| `flanglet/kanzi-go/v2` (`-l 6` BWT+FPAQ) | 9.51 MB | 29.71% | 78 MB/s | 104 MB/s |
+
+### 3. Standard CLI Compression Utilities (Disk-to-Disk, 8 Cores)
+
+End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` archive directories natively; stream compressors run piped with `tar`):
+
+#### Directory A: ARM64 Toolchain Binaries (71.72 MB, 7 files)
+
+| CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| **`zz -1` (Fast)** | **23.80 MB** | **33.19%** | **0.46s** | **154 MB/s** | **0.06s** | **1,116 MB/s** |
+| **`zz -2` (Default)** | **13.95 MB** | **19.45%** | **1.45s** | **49 MB/s** | **0.38s** | **188 MB/s** |
+| **`zz -3` (Best)** | **13.79 MB** | **19.23%** | **3.12s** | **23 MB/s** | **0.40s** | **179 MB/s** |
+| `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 12.50 MB | 17.43% | 10.35s | 7 MB/s | 0.52s | 139 MB/s |
+| `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 12.08 MB | 16.85% | 12.49s | 6 MB/s | 0.50s | 144 MB/s |
+| `tar + lz4 -1` | 38.25 MB | 53.33% | 0.09s | 799 MB/s | 0.13s | 553 MB/s |
+| `tar + lz4 -9` | 31.37 MB | 43.74% | 0.33s | 218 MB/s | 0.12s | 577 MB/s |
+| `tar + zstd -1 -T0` | 28.20 MB | 39.32% | 0.07s | 1,068 MB/s | 0.14s | 512 MB/s |
+| `tar + zstd -3 -T0` | 26.11 MB | 36.40% | 0.09s | 788 MB/s | 0.15s | 488 MB/s |
+| `tar + zstd -19 -T0` | 19.26 MB | 26.85% | 9.24s | 8 MB/s | 0.12s | 623 MB/s |
+| `tar + gzip -6` | 25.78 MB | 35.94% | 2.48s | 29 MB/s | 0.18s | 410 MB/s |
+| `tar + brotli -q 6` | 22.58 MB | 31.48% | 1.52s | 47 MB/s | 0.29s | 249 MB/s |
+| `tar + bzip2 -9` | 24.84 MB | 34.63% | 3.81s | 19 MB/s | 1.52s | 47 MB/s |
+| `tar + xz -6 -T0` | 16.87 MB | 23.53% | 7.41s | 10 MB/s | 0.41s | 176 MB/s |
+
+#### Directory B: Go Stdlib Source Tree (`GOROOT/src`, 132.59 MB, 12,064 files)
+
+| CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| **`zz -1` (Fast)** | **32.59 MB** | **24.58%** | **1.14s** | **116 MB/s** | **2.26s** | **59 MB/s** |
+| **`zz -2` (Default)** | **23.98 MB** | **18.09%** | **2.81s** | **47 MB/s** | **2.74s** | **48 MB/s** |
+| **`zz -3` (Best)** | **23.33 MB** | **17.60%** | **6.38s** | **21 MB/s** | **2.70s** | **49 MB/s** |
+| `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 22.43 MB | 16.92% | 21.32s | 6 MB/s | 2.17s | 61 MB/s |
+| `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 21.56 MB | 16.26% | 28.36s | 5 MB/s | 2.22s | 60 MB/s |
+| `tar + lz4 -1` | 52.14 MB | 39.32% | 7.04s | 19 MB/s | 5.66s | 23 MB/s |
+| `tar + lz4 -9` | 40.37 MB | 30.45% | 6.39s | 21 MB/s | 5.80s | 23 MB/s |
+| `tar + zstd -1 -T0` | 34.80 MB | 26.25% | 6.32s | 21 MB/s | 5.77s | 23 MB/s |
+| `tar + zstd -3 -T0` | 30.93 MB | 23.33% | 6.20s | 21 MB/s | 5.80s | 23 MB/s |
+| `tar + zstd -19 -T0` | 24.24 MB | 18.28% | 16.02s | 8 MB/s | 5.75s | 23 MB/s |
+| `tar + gzip -6` | 34.43 MB | 25.97% | 7.44s | 18 MB/s | 5.86s | 23 MB/s |
+| `tar + brotli -q 6` | 26.91 MB | 20.30% | 7.56s | 18 MB/s | 6.19s | 21 MB/s |
+| `tar + bzip2 -9` | 28.17 MB | 21.25% | 14.44s | 9 MB/s | 7.25s | 18 MB/s |
+| `tar + xz -6 -T0` | 23.43 MB | 17.67% | 9.55s | 14 MB/s | 6.20s | 21 MB/s |
 
 ---
 

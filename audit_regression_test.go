@@ -244,13 +244,17 @@ func TestAuditBWT32BitPrimaryIdxLargeLZAndAliasing(t *testing.T) {
 		t.Fatalf("multi-segment >65536 literal lz round-trip failed (ok=%v len=%d)", ok, len(decLZ))
 	}
 
-	blockA := makeSyntheticARM64Code(180 * 1024)
-	blockB := append(append([]byte(nil), blockA[:90*1024]...), makeSyntheticX86Code(90*1024)...)
+	blockA := makeSyntheticARM64Code(300 * 1024)
+	blockB := make([]byte, 300*1024)
+	for off := 0; off+32 <= len(blockB); off += 32 {
+		copy(blockB[off:off+24], blockA[off:off+24])
+		binary.LittleEndian.PutUint64(blockB[off+24:off+32], uint64(off)*0x9E3779B97F4A7C15)
+	}
 	var crossArch bytes.Buffer
 	if err := zz.PackFiles(&crossArch, []zz.File{
 		{Path: "one.bin", Data: blockA},
 		{Path: "two.bin", Data: blockB},
-	}, zz.WithLevel(zz.LevelBest), zz.WithBlockSize(128*1024)); err != nil {
+	}, zz.WithLevel(zz.LevelBest), zz.WithBlockSize(64*1024)); err != nil {
 		t.Fatal(err)
 	}
 	unpackedCross, err := zz.UnpackBytes(crossArch.Bytes())

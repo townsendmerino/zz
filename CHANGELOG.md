@@ -4,6 +4,14 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.1] - 2026-12-26
+
+### Fixed
+- **Archive `DeferredCopy` budget scaling (`archive.go`):** Sized cross-block LZ `DeferredCopy` memory accounting from remaining `WithMaxMemory` headroom (`maxMemory - liveLen`) and released deferred copy slices prior to deduplicated stream expansion, eliminating a false-positive `ErrLimitExceeded` when unpacking large (`70+ MB`) multi-binary or multi-file archives compressed at `-2`/`-3`.
+
+### Added
+- **Peer Benchmark Suite (`bench/` & `README.md`):** Added an isolated `bench/` sub-module (preserving zero external dependencies in the root `go.mod`) and comprehensive peer benchmark tables comparing `zz` against pure-Go libraries (`klauspost/compress` `zstd`/`s2`, `klauspost/pgzip`, `minio/minlz`, `pierrec/lz4/v4`, `flanglet/kanzi-go/v2`, `andybalholm/brotli`, `stdlib` `compress/gzip`) and standard CLI utilities (`7zz`, `zstd`, `lz4`, `gzip`, `brotli`, `bzip2`, `xz`).
+
 ## [v0.1.0] - 2026-12-26
 
 Initial tagged public release of `zz` — a zero-dependency, pure-Go (`CGO_ENABLED=0`) content-aware multi-lane compression library and archiver.

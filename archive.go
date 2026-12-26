@@ -2252,11 +2252,8 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 	live := make([]byte, liveLen)
 	deferredPerBlock := make([][]lz.DeferredCopy, len(jobs))
 	var defBudget atomic.Int64
-	defCapU := min(uint64(cfg.maxMemory)/4+65536, uint64(liveLen)/16+65536)
-	if defCapU > uint64(cfg.maxMemory) {
-		defCapU = uint64(cfg.maxMemory)
-	}
-	defBudget.Store(int64(defCapU))
+	availForDef := max(int64(256<<10), cfg.maxMemory-int64(liveLen))
+	defBudget.Store(availForDef)
 
 	if len(jobs) > 0 {
 		jobCh := make(chan parsedArchiveJob, len(jobs))
@@ -2479,6 +2476,7 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			return nil, ErrChecksum
 		}
 	}
+	deferredPerBlock = nil
 
 	var stream []byte
 	if len(copies) == 0 {
