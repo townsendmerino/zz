@@ -1,9 +1,14 @@
+// Package lz implements a context-mixed LZ77 + 4-state rANS codec combining
+// 3/4/8-byte hash tables, circular hash chains, 2-step lazy lookahead, a 4-entry
+// repeat-offset cache, stream-wide 8-byte FarIndex anchors, and stride-correlated
+// nibble context mixing via internal/cdf.
 package lz
 
 import (
 	"encoding/binary"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 
 	"github.com/townsendmerino/zz/internal/cdf"
 )
@@ -19,15 +24,14 @@ const (
 	maxHash3Bits = 16
 	maxHash4Bits = 17
 	maxHash8Bits = 17
-	maxChainBits = 21 // 2 MiB circular hash chain for deep intra-block search
+	maxChainBits = 21
 	maxStride    = 32
 	weightEvery  = 8
 )
 
-// FarIndex indexes 8-byte anchors across a multi-megabyte stream so parallel blocks
-// can emit long-range cross-block matches (resolved via fast 2-pass parallel decode).
+// FarIndex indexes 8-byte anchors across a multi-block stream for long-range LZ matches.
 type FarIndex struct {
-	slots [][4]uint32 // 1-based stream offsets
+	slots [][4]uint32
 	mask  uint32
 }
 
@@ -69,9 +73,23 @@ func BuildFarIndex(stream []byte) *FarIndex {
 }
 
 type DeferredCopy struct {
-	Dst int
-	Src int
-	Len int
+	Dst uint32
+	Src uint32
+	Len uint32
+}
+
+func appendDeferred(defs []DeferredCopy, dst, src, length uint32, budget *atomic.Int64) ([]DeferredCopy, bool) {
+	if len(defs) > 0 {
+		last := &defs[len(defs)-1]
+		if uint64(last.Dst)+uint64(last.Len) == uint64(dst) && uint64(last.Src)+uint64(last.Len) == uint64(src) {
+			last.Len += length
+			return defs, true
+		}
+	}
+	if budget != nil && budget.Add(-12) < 0 {
+		return defs, false
+	}
+	return append(defs, DeferredCopy{Dst: dst, Src: src, Len: length}), true
 }
 
 type Sequence struct {
@@ -120,8 +138,6 @@ func (m *LzModels) Reset() {
 	cdf.ResetSlice(m.distLow[:])
 }
 
-// Workspace uses dynamically sized hash slices (LZ4 1.12 lesson) so small buffer calls
-// only zero L1-sized slices while 4 MiB blocks scale up to full 2 MiB chains.
 type Workspace struct {
 	models LzModels
 	h3     []uint32
@@ -144,8 +160,33 @@ func AcquireWorkspace() *Workspace {
 	return wsPool.Get().(*Workspace)
 }
 
+func (ws *Workspace) Trim(maxBytes int) {
+	for _, u := range []*[]uint32{&ws.h3, &ws.head4, &ws.chain4, &ws.h8} {
+		if cap(*u)*4 > maxBytes {
+			*u = nil
+		}
+	}
+	if cap(ws.pass1) > maxBytes {
+		ws.pass1 = nil
+	}
+	if cap(ws.taint) > maxBytes {
+		ws.taint = nil
+	}
+	if cap(ws.seqs)*16 > maxBytes {
+		ws.seqs = nil
+	}
+	ws.col.Trim(maxBytes)
+	if cap(ws.raw) > maxBytes {
+		ws.raw = nil
+	}
+	if cap(ws.pad) > maxBytes {
+		ws.pad = nil
+	}
+}
+
 func ReleaseWorkspace(ws *Workspace) {
 	if ws != nil {
+		ws.Trim(8 << 20)
 		wsPool.Put(ws)
 	}
 }
@@ -254,7 +295,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		return seqs
 	}
 
-	// Dynamic table sizing proportional to active window (n + 64 KiB warm-up)
 	winEst := n + min(blockStart, 65536)
 	bLen := bits.Len(uint(winEst))
 	h3Bits := uint(min(maxHash3Bits, max(10, bLen-1)))
@@ -322,7 +362,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		u4 := binary.LittleEndian.Uint32(stream[p:])
 		u8 := binary.LittleEndian.Uint64(stream[p:])
 
-		// 1. Repeat offsets
 		for rIdx, d := range curRep {
 			if p >= d {
 				cand := p - d
@@ -342,7 +381,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			return
 		}
 
-		// 1b. Nearby 3-byte match (key for AArch64 4-byte instructions sharing [b1,b2,b3])
 		if effort >= 2 {
 			if c3 := h3[hash3(u4)]; c3 != 0 {
 				cand := int(c3 - 1)
@@ -390,10 +428,8 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 
-		// 2. Local 8-byte table
 		tryCand(h8[hash8(u8)], 4)
 
-		// 3. Local 4-byte circular hash chain
 		minChainCand := max(0, p-(cSize-64))
 		cur := head4[hash4(u4)]
 		for steps := 0; cur != 0 && steps < maxChain; steps++ {
@@ -412,7 +448,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			cur = next
 		}
 
-		// 4. Stream-wide FarIndex
 		if far != nil && bestLen < 32 {
 			fIdx := uint32(hashFar8(u8)) & far.mask
 			slots := far.slots[fIdx]
@@ -465,7 +500,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 
-		// Backward match extension into uncommitted literals (catches prefix bytes before 4/8-byte hash anchor!)
 		for pos > litStart && pos > dist && stream[pos-1] == stream[pos-dist-1] {
 			pos--
 			ml++
@@ -620,10 +654,15 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 	pos := 0
 	seqIdx := 0
 
+	segOverflow := false
 	flushSeg := func(nSeqs uint32, tailLits uint32) {
 		seg := ws.col.Flush(ws.raw)
-		var hdr [11]byte
 		sz := len(seg)
+		if sz >= 1<<24 {
+			segOverflow = true
+			return
+		}
+		var hdr [11]byte
 		hdr[0] = byte(sz)
 		hdr[1] = byte(sz >> 8)
 		hdr[2] = byte(sz >> 16)
@@ -694,12 +733,42 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 	hasBlockTaint := false
 	var segSeqs uint32
 	const flushCap = 256 * 1024
+	const maxLitChunk = 65536
 	for seqIdx < len(seqs) {
 		s := seqs[seqIdx]
+		for s.litLen > maxLitChunk {
+			if ws.col.Len() > 0 || segSeqs > 0 {
+				flushSeg(segSeqs, 0)
+				segSeqs = 0
+				if segOverflow {
+					return nil
+				}
+			}
+			needChunk := maxLitChunk*2 + 32
+			if needChunk > len(ws.col.Events) {
+				ws.col.EnsureCap(needChunk)
+				w := cdf.WorstBytes(needChunk, numStates)
+				if len(ws.raw) < w {
+					ws.raw = make([]byte, w)
+				}
+			}
+			for i := range maxLitChunk {
+				codeLiteral(pos+i, i)
+			}
+			pos += maxLitChunk
+			s.litLen -= maxLitChunk
+			flushSeg(0, maxLitChunk)
+			if segOverflow {
+				return nil
+			}
+		}
 		needEv := int(s.litLen)*2 + 32
 		if ws.col.Len() > 0 && ws.col.Len()+needEv > flushCap-64 {
 			flushSeg(segSeqs, 0)
 			segSeqs = 0
+			if segOverflow {
+				return nil
+			}
 		}
 		if ws.col.Len()+needEv > len(ws.col.Events)-32 {
 			newCap := ws.col.Len() + needEv + 4096
@@ -892,29 +961,44 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 
 	tail := n - pos
 	if tail > 0 || segSeqs > 0 {
-		needEv := tail*2 + 16
-		if segSeqs > 0 && ws.col.Len()+needEv > flushCap-64 {
-			flushSeg(segSeqs, 0)
+		for {
+			batch := min(tail, maxLitChunk)
+			needEv := batch*2 + 16
+			if segSeqs > 0 && ws.col.Len()+needEv > flushCap-64 {
+				flushSeg(segSeqs, 0)
+				segSeqs = 0
+				if segOverflow {
+					return nil
+				}
+			}
+			if ws.col.Len()+needEv > len(ws.col.Events)-32 {
+				newCap := ws.col.Len() + needEv + 1024
+				ws.col.EnsureCap(newCap)
+				worst = cdf.WorstBytes(newCap, numStates)
+				if len(ws.raw) < worst {
+					ws.raw = make([]byte, worst)
+				}
+			}
+			for i := range batch {
+				codeLiteral(pos+i, i)
+			}
+			pos += batch
+			tail -= batch
+			flushSeg(segSeqs, uint32(batch))
 			segSeqs = 0
-		}
-		if ws.col.Len()+needEv > len(ws.col.Events)-32 {
-			newCap := ws.col.Len() + needEv + 1024
-			ws.col.EnsureCap(newCap)
-			worst = cdf.WorstBytes(newCap, numStates)
-			if len(ws.raw) < worst {
-				ws.raw = make([]byte, worst)
+			if segOverflow {
+				return nil
+			}
+			if tail == 0 {
+				break
 			}
 		}
-		for i := range tail {
-			codeLiteral(pos+i, i)
-		}
-		flushSeg(segSeqs, uint32(tail))
 	}
 	return out
 }
 
 func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
-	out, def, ok := DecodeWindow(src, 0, outLen, dst, ws)
+	out, def, ok, _ := DecodeWindowBudget(src, 0, outLen, dst, ws, nil)
 	if !ok || len(def) != 0 {
 		return nil, false
 	}
@@ -922,11 +1006,16 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 }
 
 func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace) ([]byte, []DeferredCopy, bool) {
+	out, def, ok, _ := DecodeWindowBudget(src, blockStart, outLen, dst, ws, nil)
+	return out, def, ok
+}
+
+func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Workspace, defBudget *atomic.Int64) (out []byte, deferred []DeferredCopy, ok bool, limitExceeded bool) {
 	if outLen == 0 {
-		return dst[:0], nil, len(src) == 0
+		return dst[:0], nil, len(src) == 0, false
 	}
 	if len(src) < 12 {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if ws == nil {
 		ws = AcquireWorkspace()
@@ -934,7 +1023,7 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 	}
 	stride := int(src[0])
 	if stride < 1 || stride > maxStride {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if cap(dst) < outLen {
 		dst = make([]byte, outLen)
@@ -949,7 +1038,6 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 	}
 	taint := ws.taint
 	clear(taint)
-	var deferred []DeferredCopy
 
 	if cap(ws.pad) < len(src)+cdf.Slack {
 		ws.pad = make([]byte, len(src)+cdf.Slack)
@@ -1035,20 +1123,20 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 	hasBlockTaint := false
 	for inPos < inEnd {
 		if inEnd-inPos < 11 {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		segSize := int(ws.pad[inPos]) | int(ws.pad[inPos+1])<<8 | int(ws.pad[inPos+2])<<16
 		nSeqs := binary.LittleEndian.Uint32(ws.pad[inPos+3 : inPos+7])
 		tailLits := binary.LittleEndian.Uint32(ws.pad[inPos+7 : inPos+11])
 		inPos += 11
 		if inEnd-inPos < segSize {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if uint64(nSeqs)*uint64(minMatch)+uint64(tailLits) > uint64(outLen-outPos) {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if !rd.Init(ws.pad[inPos:], segSize, numStates) {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		inPos += segSize
 
@@ -1066,18 +1154,18 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 			litLen := tok >> 2
 			matGroup := tok & 3
 			if litLen == 3 {
-				extra, ok := decodeExtraLen(&rd, &m.litExtra, &m.litLog, stateTokB)
-				if !ok {
-					return nil, nil, false
+				extra, okE := decodeExtraLen(&rd, &m.litExtra, &m.litLog, stateTokB)
+				if !okE {
+					return nil, nil, false, false
 				}
 				litLen += extra
 			}
 			if uint64(litLen) > uint64(outLen-outPos) {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 			for i := range int(litLen) {
 				if !decodeLiteral(outPos+i, i) {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 			}
 			outPos += int(litLen)
@@ -1087,7 +1175,7 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 				olderSym := rd.Decode(stateTokB, cdf.Alone(&m.repOlder))
 				cdf.AdaptWarm(&m.repOlder, olderSym, 5)
 				if olderSym > 1 {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 				kind = 3 + olderSym
 			}
@@ -1109,7 +1197,7 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 					g += rd.Bits(stateTokB, 4)
 				}
 				if g > 25 {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 				var rest uint32
 				if g > 12 {
@@ -1121,6 +1209,7 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 				matLen = minMatch + 15 + ((uint32(1) << g) - 1) + rest
 			}
 
+			absPos := blockStart + outPos
 			var dist int
 			if kind == 0 {
 				lenCl := min(matLen-minMatch, 3)
@@ -1154,7 +1243,7 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 				} else {
 					extraBits := (slot >> 1) - 1
 					if extraBits > 26 {
-						return nil, nil, false
+						return nil, nil, false, false
 					}
 					var rem uint32
 					if extraBits > 24 {
@@ -1168,14 +1257,17 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 					rem |= rd.Bits(stateTokB, low)
 					hiPart = ((2 | (slot & 1)) << extraBits) | rem
 				}
-				dist = int((hiPart<<4)|low4) + 1
+				dist64 := ((uint64(hiPart) << 4) | uint64(low4)) + 1
+				if dist64 == 0 || dist64 > uint64(absPos) {
+					return nil, nil, false, false
+				}
+				dist = int(dist64)
 			} else {
 				dist = rep[kind-1]
 			}
 
-			absPos := blockStart + outPos
 			if dist <= 0 || dist > absPos || uint64(matLen) > uint64(outLen-outPos) || rd.Overrun() {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 
 			ml := int(matLen)
@@ -1185,11 +1277,11 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 				for k := range ml {
 					taint[outPos+k] = true
 				}
-				deferred = append(deferred, DeferredCopy{
-					Dst: absPos,
-					Src: absPos - dist,
-					Len: ml,
-				})
+				var okB bool
+				deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
+				if !okB {
+					return nil, nil, false, true
+				}
 			} else if !hasBlockTaint {
 				from := outPos - dist
 				if dist >= ml {
@@ -1213,11 +1305,11 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 					}
 				}
 				if anyTaint {
-					deferred = append(deferred, DeferredCopy{
-						Dst: absPos,
-						Src: absPos - dist,
-						Len: ml,
-					})
+					var okB bool
+					deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
+					if !okB {
+						return nil, nil, false, true
+					}
 				}
 			}
 
@@ -1240,22 +1332,22 @@ func DecodeWindow(src []byte, blockStart, outLen int, dst []byte, ws *Workspace)
 		}
 
 		if uint64(tailLits) > uint64(outLen-outPos) {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		for i := range int(tailLits) {
 			if !decodeLiteral(outPos+i, i) {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 		}
 		outPos += int(tailLits)
 
 		if !rd.FinishedCleanly() {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 	}
 
 	if outPos != outLen {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	return dst, deferred, true
+	return dst, deferred, true, false
 }

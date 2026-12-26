@@ -1,0 +1,105 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: zz
+    binary: zz
+    main: ./cmd/zz
+    env:
+      - CGO_ENABLED=0
+      - GOEXPERIMENT=simd
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    ids: [zz]
+    name_template: "zz_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_NOTICES.md
+      - README.md
+      - SECURITY.md
+      - CHANGELOG.md
+      - docs/FORMAT.md
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\(.+\))??!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\(.+\))??!?:.+$'
+      order: 1
+    - title: Others
+      order: 999
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+release:
+  header: |
+    Content-aware multi-lane lossless compressor & archiver in pure Go — zero external dependencies, deterministic across platforms, built with `GOEXPERIMENT=simd` (ARM64 NEON / AMD64 AVX2).
+
+    **Release highlights and format details:** [CHANGELOG.md](https://github.com/townsendmerino/zz/blob/main/CHANGELOG.md) · [docs/FORMAT.md](https://github.com/townsendmerino/zz/blob/main/docs/FORMAT.md)
+
+    **Install / upgrade**
+    ```bash
+    brew install --cask townsendmerino/tap/zz                 # macOS / Linux
+    scoop install zz                                          # Windows (after: scoop bucket add townsendmerino https://github.com/townsendmerino/scoop-bucket)
+    GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
+    go get github.com/townsendmerino/zz@latest
+    ```
+  footer: |
+    **Full changelog:** https://github.com/townsendmerino/zz/blob/main/CHANGELOG.md
+
+homebrew_casks:
+  - name: zz
+    binaries:
+      - zz
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    repository:
+      owner: townsendmerino
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/townsendmerino/zz"
+    description: "Content-aware multi-lane compressor and archiver in pure Go"
+    license: "Apache-2.0"
+
+scoops:
+  - name: zz
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    repository:
+      owner: townsendmerino
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    directory: bucket
+    homepage: "https://github.com/townsendmerino/zz"
+    description: "Content-aware multi-lane compressor and archiver in pure Go"
+    license: Apache-2.0

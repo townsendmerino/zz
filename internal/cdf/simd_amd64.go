@@ -14,8 +14,6 @@ func SIMDEnabled() bool {
 	return hasAVX2
 }
 
-// Dist16 holds 17 cumulative probability borders (0..15 loaded into AVX2 YMM on AVX2 hosts,
-// with seamless runtime fallback on pre-AVX2 x86-64 CPUs and Rosetta 2).
 type Dist16 [17]uint16
 
 var (
@@ -133,7 +131,6 @@ func Mix4(m0, m1, m2, m3 *Cdf16, w *Weights) Dist16 {
 
 //go:noinline
 func decodeAVX2(d *Dist16, v uint32) uint32 {
-	// Pure AVX2: VPCMPGTW + VPMOVMSKB + POPCNT (zero AVX-512 instructions!)
 	dv := archsimd.LoadInt16x16Array((*[16]int16)(unsafe.Pointer(&d[0])))
 	gtMask32 := dv.Greater(archsimd.BroadcastInt16x16(int16(v))).ToInt16x16().AsInt8x32().ToMask().ToBits()
 	return uint32(15-(bits.OnesCount32(gtMask32)>>1)) & 15

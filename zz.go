@@ -1,19 +1,29 @@
-// Package zz provides high-speed, content-aware lossless compression and multi-file archiving
-// in pure Go with zero external dependencies.
+// Package zz implements content-aware, multi-lane lossless compression and
+// multi-file archiving in pure Go with zero external dependencies.
 //
-// It offers three idiomatic interfaces:
-//  1. Buffer compression: [Compress] and [Decompress]
-//  2. Streaming I/O: [NewWriter] and [NewReader]
-//  3. Content-aware multi-file archives: [PackDir], [UnpackDir], [PackFiles], [UnpackFiles],
-//     and [OpenArchive] (implementing [io/fs.FS], [io/fs.ReadFileFS], and [io/fs.StatFS]).
+// Algorithms routed automatically by content type and compression level:
+//   - LevelFast (-1): 2-way associative 4-byte hash LZ77 with 3 repeat offsets
+//     and 4-stream interleaved 11-bit canonical table-Huffman (internal/quick).
+//   - LevelDefault (-2) & LevelBest (-3) binary/structured lane: hash-chain +
+//     lazy lookahead LZ77, cross-block 8-byte FarIndex anchors, stride-aware
+//     context mixing, and 4-state 32-bit rANS (internal/lz, internal/cdf).
+//   - Text/source lane: frequency-ranked WordDict token preprocessing, order-4
+//     LZP, SA-IS Burrows-Wheeler Transform (Nong-Zhang-Chan 2009) with 4-way
+//     LF checkpoints, and 3-state adaptive rANS run coding (internal/text, internal/runs).
+//   - Pre-filters & archive transforms: bijective ARM64 (B/BL/ADRP) and x86-64
+//     (E8/E9) branch target filtering (internal/exe), fixed-stride ZigZag delta
+//     filtering (internal/delta), gear-hash FastCDC deduplication, and lossless
+//     RFC-1951 .zip DEFLATE decomposition via hop-rank replay (internal/deflate).
+//   - Integrity: hardware-accelerated Castagnoli CRC-32C on every block, file,
+//     archive index, and stream frame.
 //
-// Standard builds require only the Go standard library (CGO_ENABLED=0). Building with
-// GOEXPERIMENT=simd on Go 1.27+ automatically enables hardware NEON (arm64) or AVX2 (amd64)
-// acceleration while producing bit-identical compressed streams across all architectures.
+// Building with GOEXPERIMENT=simd on Go 1.26+ enables ARM64 NEON or runtime-detected
+// AMD64 AVX2 acceleration while producing bit-identical streams across all platforms.
 package zz
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +32,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"unsafe"
 
 	"github.com/townsendmerino/zz/internal/cdf"
 	"github.com/townsendmerino/zz/internal/delta"
@@ -34,26 +45,27 @@ import (
 
 // Compression levels.
 const (
-	LevelFast    = 1 // High-speed LZ77 + 4-way 11-bit table Huffman + filters
-	LevelDefault = 2 // Balanced multi-lane (WordDict/BWT/rANS, EXE/Delta filters, context-mixed LZ)
-	LevelBest    = 3 // Maximum compression (deep LZ + BWT/LZP race + FarIndex)
+	LevelFast    = 1 // High-speed LZ77 + 4-way 11-bit table Huffman + EXE/Delta pre-filters
+	LevelDefault = 2 // Balanced multi-lane (WordDict/LZP/BWT/rANS, EXE/Delta, context-mixed LZ)
+	LevelBest    = 3 // Maximum compression (deep LZ chains + BWT/LZ racing + FarIndex)
 )
 
 var (
-	// ErrCorrupt indicates malformed, truncated, or invalid compressed input.
+	// ErrCorrupt reports malformed, truncated, or invalid compressed data.
 	ErrCorrupt = errors.New("zz: corrupt or invalid compressed data")
-	// ErrChecksum indicates a block, file, index, or stream CRC-32C verification failure.
+	// ErrChecksum reports a CRC-32C verification failure.
 	ErrChecksum = errors.New("zz: checksum mismatch")
-	// ErrLimitExceeded indicates input or decoded data exceeded the configured memory safety limit.
+	// ErrLimitExceeded reports input or decoded output exceeding the configured memory cap.
 	ErrLimitExceeded = errors.New("zz: size or memory limit exceeded")
 )
 
 const (
-	frameMagic = "ZFRM\x00\x02"
+	frameMagic      = "ZFRM\x00\x02"
+	knownFrameFlags = uint64(0)
 
-	minBlockSize = 64 << 10
-	maxBlockSize = 16 << 20
-	defaultLimit = 1 << 30 // 1 GiB default untrusted decode cap (override via WithMaxMemory)
+	minBlockSize  = 64 << 10
+	maxBlockSize  = 16 << 20
+	defaultLimit  = 1 << 30
 	maxPoolRetain = 8 << 20
 
 	codecStored  uint8 = 0
@@ -67,8 +79,6 @@ const (
 	flagLZP      uint8 = 1 << 6
 )
 
-// crcTable uses Castagnoli (CRC-32C), which Go's standard library accelerates in hardware
-// (ARM64 CRC32CX and x86 SSE4.2 CRC32Q) at >25 GB/s with zero external dependencies.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 func checksum32(data []byte) uint32 {
@@ -81,16 +91,22 @@ type config struct {
 	blockSize int
 	openZips  bool
 	maxMemory int64
+	ctx       context.Context
 }
 
 func defaultConfig() config {
 	return config{
 		level:     LevelDefault,
 		workers:   runtime.NumCPU(),
-		blockSize: 0,
-		openZips:  false,
 		maxMemory: defaultLimit,
 	}
+}
+
+func (c *config) ctxErr() error {
+	if c.ctx == nil {
+		return nil
+	}
+	return c.ctx.Err()
 }
 
 func (c *config) effectiveBlockSize() int {
@@ -99,11 +115,11 @@ func (c *config) effectiveBlockSize() int {
 	}
 	switch {
 	case c.level <= LevelFast:
-		return 1 << 20 // 1 MiB
+		return 1 << 20
 	case c.level == LevelDefault:
-		return 2 << 20 // 2 MiB
+		return 2 << 20
 	default:
-		return 4 << 20 // 4 MiB
+		return 4 << 20
 	}
 }
 
@@ -122,6 +138,9 @@ func applyOptions(opts []Option) config {
 	if cfg.workers <= 0 {
 		cfg.workers = runtime.NumCPU()
 	}
+	if cfg.workers > 1024 {
+		cfg.workers = 1024
+	}
 	if cfg.maxMemory <= 0 {
 		cfg.maxMemory = defaultLimit
 	}
@@ -136,40 +155,64 @@ func WithLevel(level int) Option {
 	return func(c *config) { c.level = level }
 }
 
-// WithWorkers sets the maximum number of concurrent worker goroutines (<= 0 uses runtime.NumCPU()).
+// WithWorkers sets the maximum concurrent worker goroutines (<= 0 uses [runtime.NumCPU]).
 func WithWorkers(n int) Option {
 	return func(c *config) { c.workers = n }
 }
 
-// WithBlockSize sets the uncompressed block size (clamped to [64 KiB, 16 MiB]) for streaming and buffer frames.
+// WithBlockSize sets the uncompressed frame block size (clamped to [64 KiB, 16 MiB]).
 func WithBlockSize(bytes int) Option {
 	return func(c *config) { c.blockSize = bytes }
 }
 
-// WithZipOpen enables lossless RFC-1951 DEFLATE cracking and bit-exact container reconstruction
-// when packing .zip/.jar/.whl files in multi-file archives.
+// WithZipOpen enables lossless RFC-1951 DEFLATE cracking and bit-exact .zip/.jar/.whl
+// container reconstruction in multi-file archives.
 func WithZipOpen(enable bool) Option {
 	return func(c *config) { c.openZips = enable }
 }
 
-// WithMaxMemory sets the maximum uncompressed bytes permitted during [Decompress], [UnpackFiles],
-// [UnpackDir], or [OpenArchive] (default 1 GiB). Note that valid headers declaring uncompressed
-// sizes up to this limit may allocate up to this amount before payload decompression completes.
+// WithMaxMemory sets the maximum uncompressed bytes permitted for in-memory operations
+// ([Decompress], [PackFiles], [PackDir], [UnpackFiles], [UnpackDir], [OpenArchive]) and
+// the maximum single-block size permitted in streaming [Reader] (default 1 GiB).
 func WithMaxMemory(bytes int64) Option {
 	return func(c *config) { c.maxMemory = bytes }
 }
 
-// SIMDEnabled reports whether hardware SIMD acceleration (Go 1.27+ archsimd NEON or AVX2) is active.
+// WithContext binds a [context.Context] for cancellation across multi-block compression,
+// decompression, directory scanning, and archive packing or extraction.
+func WithContext(ctx context.Context) Option {
+	return func(c *config) { c.ctx = ctx }
+}
+
+// SIMDEnabled reports whether hardware SIMD acceleration (ARM64 NEON or AMD64 AVX2) is active.
 func SIMDEnabled() bool {
 	return cdf.SIMDEnabled()
 }
 
-// MaxCompressedLen returns a strict upper bound on the compressed byte length produced by [Compress]
-// for an input of n bytes. Because incompressible blocks automatically fall back to raw storage
-// (with at most 10 bytes of block header), [Compress] is guaranteed never to exceed this bound.
+// MaxCompressedLen returns a strict upper bound on the byte length written by [Compress]
+// for an input of n bytes. Incompressible blocks fall back to raw storage.
 func MaxCompressedLen(n int) int {
-	blocks := n/minBlockSize + 2
-	return len(frameMagic) + n + blocks*16 + 16
+	if n < 0 {
+		return 0
+	}
+	blocks := uint64(n)/uint64(minBlockSize) + 2
+	overhead := uint64(len(frameMagic)) + 2 + blocks*16 + 16
+	if uint64(n) > uint64(math.MaxInt)-overhead {
+		return math.MaxInt
+	}
+	return n + int(overhead)
+}
+
+func slicesOverlap(dst, src []byte) bool {
+	if cap(dst) == 0 || len(src) == 0 {
+		return false
+	}
+	dFull := dst[:cap(dst)]
+	dStart := uintptr(unsafe.Pointer(unsafe.SliceData(dFull)))
+	dEnd := dStart + uintptr(len(dFull))
+	sStart := uintptr(unsafe.Pointer(unsafe.SliceData(src)))
+	sEnd := sStart + uintptr(len(src))
+	return dStart < sEnd && sStart < dEnd
 }
 
 type laneWorkspace struct {
@@ -193,6 +236,10 @@ func releaseLaneWS(ws *laneWorkspace) {
 	if ws == nil {
 		return
 	}
+	ws.quickWS.Trim(maxPoolRetain)
+	ws.lzWS.Trim(maxPoolRetain)
+	ws.runWS.Trim(maxPoolRetain)
+	ws.bwtWS.Trim(maxPoolRetain)
 	if cap(ws.filtBuf) > maxPoolRetain {
 		ws.filtBuf = nil
 	}
@@ -264,40 +311,8 @@ func isLikelyText(sample []byte) bool {
 	return weird*100 <= total && printable*100 >= total*82
 }
 
-func shannonEntropy(sample []byte) float64 {
-	if len(sample) == 0 {
-		return 0
-	}
-	var h [256]int
-	total := 0
-	addWin := func(s []byte) {
-		for _, b := range s {
-			h[b]++
-		}
-		total += len(s)
-	}
-	if len(sample) <= 16384 {
-		addWin(sample)
-	} else {
-		const w = 4096
-		addWin(sample[:w])
-		addWin(sample[len(sample)/3 : len(sample)/3+w])
-		addWin(sample[2*len(sample)/3 : 2*len(sample)/3+w])
-		addWin(sample[len(sample)-w:])
-	}
-	inv := 1.0 / float64(total)
-	var ent float64
-	for _, c := range h {
-		if c > 0 {
-			p := float64(c) * inv
-			ent -= p * math.Log2(p)
-		}
-	}
-	return ent
-}
+const maxEntropyFastQ16 = 521011 // 7.95 * 65536
 
-// encodeStandaloneBlock compresses a standalone frame block using content-aware lane routing.
-// When scratchOnly is true, eb.payload may alias ws buffers (zero-alloc single-block fast path).
 func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOnly bool) encodedFrameBlock {
 	var eb encodedFrameBlock
 	eb.rawLen = uint32(len(chunk))
@@ -327,7 +342,6 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 
 	isTxt := isLikelyText(chunk)
 
-	// 1. LevelFast (-1): EXE/Delta pre-filter + fast Quick codec
 	if level == LevelFast {
 		if len(chunk) <= quick.MaxBlock {
 			work := chunk
@@ -345,7 +359,7 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 					dStride = ds
 				}
 			}
-			if shannonEntropy(work) <= 7.95 {
+			if delta.SampleEntropyQ16(work) <= maxEntropyFastQ16 {
 				var comp []byte
 				if scratchOnly {
 					comp = quick.EncodeScratch(work, &ws.quickWS)
@@ -364,7 +378,6 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		}
 	}
 
-	// 2. Executable pre-filter (ARM64 + x86-64)
 	if !isTxt {
 		spans := exe.DetectSpans(chunk)
 		if len(spans) > 0 {
@@ -380,7 +393,6 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		}
 	}
 
-	// 3. Text / structured code lane (WordDict + LZP + SA-IS BWT + 3-state rANS runs vs LZ)
 	if isTxt && level >= LevelDefault {
 		work := chunk
 		var dictBytes []byte
@@ -457,7 +469,6 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		}
 	}
 
-	// 4. Generic binary / Fixed-Stride Delta + LZ
 	work := chunk
 	var dStride uint8
 	if !isTxt {
@@ -467,7 +478,7 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			dStride = ds
 		}
 	}
-	if shannonEntropy(work) > 7.95 {
+	if delta.SampleEntropyQ16(work) > maxEntropyFastQ16 {
 		return storeRaw()
 	}
 
@@ -666,13 +677,20 @@ func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) 
 }
 
 // Compress appends the compressed form of src to dst and returns the extended slice.
-// The output uses the same self-framing format as [Writer], so it can be decoded by
-// either [Decompress] or [NewReader].
+// Output uses the same self-framing format as [Writer] and can be decoded by either
+// [Decompress] or [NewReader].
 func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	if slicesOverlap(dst, src) {
+		dst = slices.Clone(dst)
+	}
 	bSize := cfg.effectiveBlockSize()
 
 	dst = append(dst, frameMagic...)
+	dst = append(dst, 0)
 	if len(src) == 0 {
 		var tr [5]byte
 		tr[0] = 0
@@ -680,7 +698,6 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 		return append(dst, tr[:]...), nil
 	}
 
-	// Zero-goroutine, single-pass CRC32C fast path for single-block inputs!
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
@@ -701,6 +718,8 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 	}
 	close(jobCh)
 
+	var ctxErr error
+	var errOnce sync.Once
 	nW := min(cfg.workers, nBlocks)
 	var wg sync.WaitGroup
 	wg.Add(nW)
@@ -710,6 +729,10 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 			ws := acquireLaneWS()
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
+				if err := cfg.ctxErr(); err != nil {
+					errOnce.Do(func() { ctxErr = err })
+					return
+				}
 				s := idx * bSize
 				e := min(len(src), s+bSize)
 				blocks[idx] = encodeStandaloneBlock(src[s:e], cfg.level, ws, false)
@@ -717,6 +740,9 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 		}()
 	}
 	wg.Wait()
+	if ctxErr != nil {
+		return nil, ctxErr
+	}
 
 	for i := range blocks {
 		dst = serializeFrameBlock(dst, &blocks[i])
@@ -762,7 +788,7 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 	compLenU := rawLenU
 	if pb.codec != codecStored {
 		compLenU, ok = readUvarFromBytes(r)
-		if !ok || compLenU > maxBlockSize*2 {
+		if !ok || compLenU == 0 || compLenU >= rawLenU {
 			return pb, false, 0, ErrCorrupt
 		}
 	}
@@ -801,7 +827,7 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 	}
 	if (flags & flagWordDict) != 0 {
 		dLen, okD := readUvarFromBytes(r)
-		if !okD || dLen == 0 || dLen > 1<<20 || uint64(r.Len()) < dLen {
+		if !okD || dLen == 0 || dLen >= rawLenU || dLen > 1<<20 || uint64(r.Len()) < dLen {
 			return pb, false, 0, ErrCorrupt
 		}
 		curOff := len(src) - r.Len()
@@ -809,14 +835,21 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 		_, _ = r.Seek(int64(dLen), 1)
 
 		mLen, okM := readUvarFromBytes(r)
-		if !okM || mLen == 0 || mLen > maxBlockSize*2 {
+		if !okM || mLen == 0 || mLen >= rawLenU {
 			return pb, false, 0, ErrCorrupt
 		}
 		pb.midLen = uint32(mLen)
 	}
 	if (flags & flagLZP) != 0 {
+		if pb.codec != codecTextBWT {
+			return pb, false, 0, ErrCorrupt
+		}
+		upper := rawLenU
+		if (flags & flagWordDict) != 0 {
+			upper = uint64(pb.midLen)
+		}
 		lLen, okL := readUvarFromBytes(r)
-		if !okL || lLen == 0 || lLen >= (1<<24) {
+		if !okL || lLen == 0 || lLen >= upper || lLen >= (1<<24) {
 			return pb, false, 0, ErrCorrupt
 		}
 		pb.lzpLen = uint32(lLen)
@@ -831,40 +864,115 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 	return pb, false, 0, nil
 }
 
+type parsedFrame struct {
+	startIdx  int
+	endIdx    int
+	outOffset int
+	outLen    int
+	streamCRC uint32
+}
+
 // Decompress appends the decompressed form of src to dst and returns the extended slice.
-// Multi-block frames are automatically decoded in parallel across configured workers.
+// Back-to-back concatenated frames in src are decoded seamlessly, and multi-block inputs
+// are decoded concurrently across configured workers.
 func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 	cfg := applyOptions(opts)
-	if len(src) < len(frameMagic)+5 || string(src[:len(frameMagic)]) != frameMagic {
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	if len(src) < len(frameMagic)+6 {
 		return nil, ErrCorrupt
+	}
+	if slicesOverlap(dst, src) {
+		src = bytes.Clone(src)
 	}
 
 	r := bytes.NewReader(src)
-	_, _ = r.Seek(int64(len(frameMagic)), 0)
-
 	var blocks []parsedFrameBlock
+	var frames []parsedFrame
+	maxAdd := uint64(0)
+	if len(dst) < math.MaxInt-1024 {
+		maxAdd = uint64(math.MaxInt - 1024 - len(dst))
+	}
+
 	var totalOut uint64
-	var wantStreamCRC uint32
-	gotEOF := false
 
 	for r.Len() > 0 {
-		pb, isEOF, sCRC, err := parseNextFrameBlock(r, src)
-		if err != nil {
-			return nil, err
+		if r.Len() < len(frameMagic)+6 {
+			return nil, ErrCorrupt
 		}
-		if isEOF {
-			wantStreamCRC = sCRC
-			gotEOF = true
-			break
+		var hdr [len(frameMagic)]byte
+		_, _ = r.Read(hdr[:])
+		if string(hdr[:]) != frameMagic {
+			return nil, ErrCorrupt
 		}
-		totalOut += uint64(pb.rawLen)
-		if totalOut > uint64(cfg.maxMemory) || totalOut > uint64(math.MaxInt-len(dst)) {
-			return nil, fmt.Errorf("%w: %d > %d", ErrLimitExceeded, totalOut, cfg.maxMemory)
+		fFlags, okF := readUvarFromBytes(r)
+		if !okF || (fFlags&^knownFrameFlags) != 0 {
+			return nil, ErrCorrupt
 		}
-		blocks = append(blocks, pb)
+
+		fStartIdx := len(blocks)
+		fOutOff := int(totalOut)
+		var fOut uint64
+		var wantCRC uint32
+		gotEOF := false
+
+		for r.Len() > 0 {
+			pb, isEOF, sCRC, err := parseNextFrameBlock(r, src)
+			if err != nil {
+				return nil, err
+			}
+			if isEOF {
+				wantCRC = sCRC
+				gotEOF = true
+				break
+			}
+			fOut += uint64(pb.rawLen)
+			totalOut += uint64(pb.rawLen)
+			var metaOverhead uint64
+			if len(blocks) >= 8 {
+				metaOverhead = uint64(len(blocks)-7) * 128
+			}
+			if totalOut > uint64(cfg.maxMemory) || totalOut > maxAdd || metaOverhead > uint64(cfg.maxMemory)-totalOut {
+				return nil, fmt.Errorf("%w: %d > %d", ErrLimitExceeded, totalOut+metaOverhead, cfg.maxMemory)
+			}
+			blocks = append(blocks, pb)
+		}
+		if !gotEOF {
+			return nil, ErrCorrupt
+		}
+		frames = append(frames, parsedFrame{
+			startIdx:  fStartIdx,
+			endIdx:    len(blocks),
+			outOffset: fOutOff,
+			outLen:    int(fOut),
+			streamCRC: wantCRC,
+		})
 	}
-	if !gotEOF || r.Len() != 0 {
-		return nil, ErrCorrupt
+
+	if len(blocks) == 0 {
+		emptyCRC := checksum32(nil)
+		for _, fr := range frames {
+			if fr.streamCRC != emptyCRC {
+				return nil, ErrChecksum
+			}
+		}
+		return dst, nil
+	}
+
+	eagerPreallocCap := uint64(4 << 20)
+	if uint64(len(src)) <= math.MaxUint64/64 {
+		if scaled := uint64(len(src)) * 64; scaled > eagerPreallocCap {
+			eagerPreallocCap = scaled
+		}
+	} else {
+		eagerPreallocCap = math.MaxUint64
+	}
+
+	// Progressive batch path when declared uncompressed size is disproportionately larger than src,
+	// preventing crafted small payloads from pre-allocating gigabytes before block 0 fails decode.
+	if totalOut > eagerPreallocCap {
+		return decompressProgressive(dst, blocks, frames, &cfg)
 	}
 
 	baseLen := len(dst)
@@ -874,22 +982,14 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 	dst = dst[:needLen]
 	outSlice := dst[baseLen:needLen:needLen]
 
-	if len(blocks) == 0 {
-		if checksum32(nil) != wantStreamCRC {
-			return nil, ErrChecksum
-		}
-		return dst, nil
-	}
-
-	// Single-block zero-goroutine fast path (block CRC32C already computed inside decodeStandaloneBlock!)
-	if len(blocks) == 1 {
+	if len(blocks) == 1 && len(frames) == 1 {
 		ws := acquireLaneWS()
 		_, err := decodeStandaloneBlock(&blocks[0], outSlice, ws)
 		releaseLaneWS(ws)
 		if err != nil {
 			return nil, err
 		}
-		if blocks[0].crc32 != wantStreamCRC {
+		if blocks[0].crc32 != frames[0].streamCRC {
 			return nil, ErrChecksum
 		}
 		return dst, nil
@@ -919,9 +1019,12 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 			ws := acquireLaneWS()
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
+				if err := cfg.ctxErr(); err != nil {
+					errOnce.Do(func() { decErr = err })
+					return
+				}
 				s := offsets[idx]
 				e := s + int(blocks[idx].rawLen)
-				// Three-index slice prevents any decoder bug from writing into neighboring block memory!
 				if _, err := decodeStandaloneBlock(&blocks[idx], outSlice[s:e:e], ws); err != nil {
 					errOnce.Do(func() { decErr = err })
 					return
@@ -933,8 +1036,74 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 	if decErr != nil {
 		return nil, decErr
 	}
-	if checksum32(outSlice) != wantStreamCRC {
-		return nil, ErrChecksum
+
+	for _, fr := range frames {
+		fSlice := outSlice[fr.outOffset : fr.outOffset+fr.outLen]
+		if checksum32(fSlice) != fr.streamCRC {
+			return nil, ErrChecksum
+		}
+	}
+	return dst, nil
+}
+
+func decompressProgressive(dst []byte, blocks []parsedFrameBlock, frames []parsedFrame, cfg *config) ([]byte, error) {
+	baseLen := len(dst)
+	batchSize := max(1, min(cfg.workers, 8))
+	decoded := make([][]byte, batchSize)
+
+	for start := 0; start < len(blocks); start += batchSize {
+		if err := cfg.ctxErr(); err != nil {
+			return nil, err
+		}
+		count := min(batchSize, len(blocks)-start)
+		if count == 1 {
+			ws := acquireLaneWS()
+			b, err := decodeStandaloneBlock(&blocks[start], nil, ws)
+			releaseLaneWS(ws)
+			if err != nil {
+				return nil, err
+			}
+			dst = append(dst, b...)
+			continue
+		}
+
+		var decErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		wg.Add(count)
+		for k := range count {
+			go func(slot int) {
+				defer wg.Done()
+				if err := cfg.ctxErr(); err != nil {
+					errOnce.Do(func() { decErr = err })
+					return
+				}
+				ws := acquireLaneWS()
+				b, err := decodeStandaloneBlock(&blocks[start+slot], nil, ws)
+				releaseLaneWS(ws)
+				if err != nil {
+					errOnce.Do(func() { decErr = err })
+					return
+				}
+				decoded[slot] = b
+			}(k)
+		}
+		wg.Wait()
+		if decErr != nil {
+			return nil, decErr
+		}
+		for k := range count {
+			dst = append(dst, decoded[k]...)
+			decoded[k] = nil
+		}
+	}
+
+	outSlice := dst[baseLen:]
+	for _, fr := range frames {
+		fSlice := outSlice[fr.outOffset : fr.outOffset+fr.outLen]
+		if checksum32(fSlice) != fr.streamCRC {
+			return nil, ErrChecksum
+		}
 	}
 	return dst, nil
 }

@@ -1,3 +1,5 @@
+// Package runs implements a post-BWT run-length and order-1/order-2 recency-mixed
+// 3-state rANS entropy coder (high nibble, conditional low nibble, and run-length class).
 package runs
 
 import (
@@ -54,6 +56,16 @@ type Workspace struct {
 	col    cdf.Collector
 	raw    []byte
 	pad    []byte
+}
+
+func (ws *Workspace) Trim(maxBytes int) {
+	ws.col.Trim(maxBytes)
+	if cap(ws.raw) > maxBytes {
+		ws.raw = nil
+	}
+	if cap(ws.pad) > maxBytes {
+		ws.pad = nil
+	}
 }
 
 func log2Floor(v uint32) uint32 {

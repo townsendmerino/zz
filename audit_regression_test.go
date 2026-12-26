@@ -1,0 +1,552 @@
+package zz_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/flate"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/townsendmerino/zz"
+	"github.com/townsendmerino/zz/internal/lz"
+	"github.com/townsendmerino/zz/internal/text"
+)
+
+func putTestUvar(buf *bytes.Buffer, v uint64) {
+	var tmp [10]byte
+	n := binary.PutUvarint(tmp[:], v)
+	buf.Write(tmp[:n])
+}
+
+func buildRawIndexArchive(rawIndex []byte, payloads ...[]byte) []byte {
+	crcTab := crc32.MakeTable(crc32.Castagnoli)
+	var out bytes.Buffer
+	out.WriteString("ZARC\x00\x02")
+	out.WriteByte(0)
+	var hdr [12]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(rawIndex)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(rawIndex)))
+	binary.LittleEndian.PutUint32(hdr[8:12], crc32.Checksum(rawIndex, crcTab))
+	out.Write(hdr[:])
+	out.Write(rawIndex)
+	for _, p := range payloads {
+		out.Write(p)
+	}
+	return out.Bytes()
+}
+
+func TestAuditIndexAndHeaderMemoryBombs(t *testing.T) {
+	var hdrBomb [32]byte
+	copy(hdrBomb[:6], "ZARC\x00\x02")
+	hdrBomb[6] = 1
+	binary.LittleEndian.PutUint32(hdrBomb[7:11], 60<<20)
+	binary.LittleEndian.PutUint32(hdrBomb[11:15], 8)
+	if _, err := zz.OpenArchive(hdrBomb[:], zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded on oversized rawIdxLen, got %v", err)
+	}
+	if _, err := zz.ListArchive(bytes.NewReader(hdrBomb[:]), zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded from ListArchive, got %v", err)
+	}
+	if _, err := zz.UnpackFiles(bytes.NewReader(hdrBomb[:]), zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded from UnpackFiles, got %v", err)
+	}
+
+	var idxCopies bytes.Buffer
+	putTestUvar(&idxCopies, 0)
+	putTestUvar(&idxCopies, 2048)
+	putTestUvar(&idxCopies, 2048)
+	putTestUvar(&idxCopies, 0)
+	putTestUvar(&idxCopies, 500)
+	for range 500 {
+		putTestUvar(&idxCopies, 0)
+		putTestUvar(&idxCopies, 0)
+		putTestUvar(&idxCopies, 0)
+	}
+	putTestUvar(&idxCopies, 0)
+	putTestUvar(&idxCopies, 0)
+	putTestUvar(&idxCopies, 0)
+	archCopies := buildRawIndexArchive(idxCopies.Bytes())
+	if _, err := zz.OpenArchive(archCopies, zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on zero-length copyExtent bomb, got %v", err)
+	}
+
+	var fBomb bytes.Buffer
+	fBomb.WriteString("ZFRM\x00\x02")
+	putTestUvar(&fBomb, 0)
+	putTestUvar(&fBomb, 16)
+	fBomb.WriteByte(2 | (1 << 5))
+	putTestUvar(&fBomb, 15)
+	putTestUvar(&fBomb, 16000000)
+	fBomb.Write(make([]byte, 4))
+	fBomb.Write(make([]byte, 15))
+	putTestUvar(&fBomb, 0)
+	if _, err := zz.Decompress(nil, fBomb.Bytes(), zz.WithMaxMemory(65536)); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on frame lzpLen bomb, got %v", err)
+	}
+	zr, err := zz.NewReader(bytes.NewReader(fBomb.Bytes()), zz.WithMaxMemory(65536))
+	if err == nil {
+		_, err = io.ReadAll(zr)
+	}
+	if !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt from Reader on frame lzpLen bomb, got %v", err)
+	}
+
+	var idxBWT bytes.Buffer
+	putTestUvar(&idxBWT, 0)
+	putTestUvar(&idxBWT, 32)
+	putTestUvar(&idxBWT, 32)
+	putTestUvar(&idxBWT, 0)
+	putTestUvar(&idxBWT, 0)
+	putTestUvar(&idxBWT, 0)
+	putTestUvar(&idxBWT, 0)
+	putTestUvar(&idxBWT, 1)
+	idxBWT.WriteByte(1 | (1 << 5))
+	putTestUvar(&idxBWT, 32)
+	putTestUvar(&idxBWT, 32)
+	putTestUvar(&idxBWT, 16000000)
+	putTestUvar(&idxBWT, 24)
+	idxBWT.Write(make([]byte, 4))
+	archBWT := buildRawIndexArchive(idxBWT.Bytes(), make([]byte, 24))
+	if _, err := zz.OpenArchive(archBWT, zz.WithMaxMemory(65536)); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on archive block lzpLen bomb, got %v", err)
+	}
+
+	var manyBlocks bytes.Buffer
+	manyBlocks.WriteString("ZFRM\x00\x02")
+	putTestUvar(&manyBlocks, 0)
+	crcA := crc32.Checksum([]byte{'a'}, crc32.MakeTable(crc32.Castagnoli))
+	var crcABytes [4]byte
+	binary.LittleEndian.PutUint32(crcABytes[:], crcA)
+	for range 4000 {
+		putTestUvar(&manyBlocks, 1)
+		manyBlocks.WriteByte(0)
+		manyBlocks.Write(crcABytes[:])
+		manyBlocks.WriteByte('a')
+	}
+	putTestUvar(&manyBlocks, 0)
+	manyBlocks.Write(make([]byte, 4))
+	if _, err := zz.Decompress(nil, manyBlocks.Bytes(), zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded on 1-byte block metadata bomb, got %v", err)
+	}
+}
+
+func TestAuditDisjointStreamExtents(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	crc := crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli))
+	var crcB [4]byte
+	binary.LittleEndian.PutUint32(crcB[:], crc)
+
+	var idx bytes.Buffer
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 16)
+	putTestUvar(&idx, 16)
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 2)
+	for _, name := range []string{"f1.txt", "f2.txt"} {
+		putTestUvar(&idx, uint64(len(name)))
+		idx.WriteString(name)
+		putTestUvar(&idx, 0644)
+		idx.WriteByte(0)
+		putTestUvar(&idx, 0)
+		putTestUvar(&idx, 16)
+		idx.Write(crcB[:])
+	}
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 1)
+	idx.WriteByte(0)
+	putTestUvar(&idx, 16)
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 0)
+	putTestUvar(&idx, 16)
+	idx.Write(crcB[:])
+
+	arch := buildRawIndexArchive(idx.Bytes(), payload)
+	if _, err := zz.OpenArchive(arch); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on overlapping file stream extents, got %v", err)
+	}
+}
+
+func TestAuditPathPortabilityAndSlashFirstConflict(t *testing.T) {
+	deepParts := make([]string, 130)
+	for i := range deepParts {
+		deepParts[i] = "d"
+	}
+	badPaths := []string{
+		strings.Join(deepParts, "/"),
+		strings.Repeat("x", 256) + ".txt",
+		"CON",
+		"sub/nul.txt",
+		"COM1.log",
+		"dir/lpt9",
+		"COM\u00b9",
+		"trailing /file.txt",
+		"trailing./file.txt",
+	}
+	for _, bp := range badPaths {
+		var buf bytes.Buffer
+		if err := zz.PackFiles(&buf, []zz.File{{Path: bp, Data: []byte("x")}}); !errors.Is(err, zz.ErrCorrupt) {
+			t.Fatalf("expected ErrCorrupt for non-portable path %q, got %v", bp, err)
+		}
+	}
+
+	var conflictBuf bytes.Buffer
+	err := zz.PackFiles(&conflictBuf, []zz.File{
+		{Path: "a", Data: []byte("file")},
+		{Path: "a.txt", Data: []byte("sibling")},
+		{Path: "a/b", Data: []byte("child")},
+	})
+	if !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt for file/dir conflict {a, a.txt, a/b}, got %v", err)
+	}
+
+	var validBuf bytes.Buffer
+	err = zz.PackFiles(&validBuf, []zz.File{
+		{Path: "a", Mode: fs.ModeDir | 0750},
+		{Path: "a.txt", Data: []byte("sibling")},
+		{Path: "a/b", Data: []byte("child")},
+	})
+	if err != nil {
+		t.Fatalf("expected valid explicit dir + sibling + child to succeed, got %v", err)
+	}
+}
+
+func TestAuditBWT32BitPrimaryIdxLargeLZAndAliasing(t *testing.T) {
+	for _, badIdx := range []uint32{0xFFFFFFFF, 0x80000000, 100} {
+		raw := make([]byte, 20+16)
+		binary.LittleEndian.PutUint32(raw[:4], badIdx)
+		var ws text.BWTWorkspace
+		if _, ok := text.BWTDecode(raw, nil, &ws); ok {
+			t.Fatalf("expected BWTDecode to reject primaryIdx=%#x", badIdx)
+		}
+	}
+
+	hiEnt := make([]byte, 160*1024)
+	_, _ = rand.Read(hiEnt)
+	lws := lz.AcquireWorkspace()
+	encLZ := lz.Encode(hiEnt, lws, 2)
+	decLZ, ok := lz.Decode(encLZ, len(hiEnt), nil, lws)
+	lz.ReleaseWorkspace(lws)
+	if !ok || !bytes.Equal(decLZ, hiEnt) {
+		t.Fatalf("multi-segment >65536 literal lz round-trip failed (ok=%v len=%d)", ok, len(decLZ))
+	}
+
+	blockA := makeSyntheticARM64Code(180 * 1024)
+	blockB := append(append([]byte(nil), blockA[:90*1024]...), makeSyntheticX86Code(90*1024)...)
+	var crossArch bytes.Buffer
+	if err := zz.PackFiles(&crossArch, []zz.File{
+		{Path: "one.bin", Data: blockA},
+		{Path: "two.bin", Data: blockB},
+	}, zz.WithLevel(zz.LevelBest), zz.WithBlockSize(128*1024)); err != nil {
+		t.Fatal(err)
+	}
+	unpackedCross, err := zz.UnpackBytes(crossArch.Bytes())
+	if err != nil || len(unpackedCross) != 2 || !bytes.Equal(unpackedCross[0].Data, blockA) || !bytes.Equal(unpackedCross[1].Data, blockB) {
+		t.Fatalf("cross-block DeferredCopy round-trip failed: err=%v", err)
+	}
+
+	if got := zz.MaxCompressedLen(math.MaxInt); got <= 0 {
+		t.Fatalf("MaxCompressedLen(math.MaxInt) wrapped negative: %d", got)
+	}
+
+	orig := makeSyntheticText(32 * 1024)
+	shared := make([]byte, zz.MaxCompressedLen(len(orig))+len(orig))
+	copy(shared, orig)
+	comp, err := zz.Compress(shared[:0], shared[:len(orig)], zz.WithLevel(zz.LevelFast), zz.WithWorkers(math.MaxInt))
+	if err != nil {
+		t.Fatalf("aliased Compress failed: %v", err)
+	}
+	decShared := make([]byte, max(len(comp), len(orig))+64)
+	copy(decShared, comp)
+	dec, err := zz.Decompress(decShared[:0], decShared[:len(comp)], zz.WithWorkers(math.MaxInt))
+	if err != nil || !bytes.Equal(dec, orig) {
+		t.Fatalf("aliased Decompress mismatch: err=%v", err)
+	}
+}
+
+func TestAuditFilesystemPermissionsFIFOAndCollisions(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		src := t.TempDir()
+		privDir := filepath.Join(src, "private")
+		roDir := filepath.Join(src, "readonly")
+		if err := os.MkdirAll(privDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(roDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(privDir, "key.pem"), []byte("secret-key"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roDir, "manifest.txt"), []byte("immutable"), 0444); err != nil {
+			t.Fatal(err)
+		}
+		mkfifoForTest(filepath.Join(src, "ignored.fifo"))
+		if err := os.Chmod(roDir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
+
+		var arch bytes.Buffer
+		if err := zz.PackDir(&arch, src); err != nil {
+			t.Fatalf("PackDir with 0700/0555 dirs and FIFO failed: %v", err)
+		}
+
+		dst := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(dst, "readonly"), 0755) })
+		if err := zz.UnpackDir(bytes.NewReader(arch.Bytes()), dst); err != nil {
+			t.Fatalf("UnpackDir with 0555 dir + child failed: %v", err)
+		}
+		stPriv, err := os.Stat(filepath.Join(dst, "private"))
+		if err != nil || stPriv.Mode().Perm() != 0700 {
+			t.Fatalf("expected non-empty dir perm 0700 preserved, got %v (err=%v)", stPriv.Mode().Perm(), err)
+		}
+		stRO, err := os.Stat(filepath.Join(dst, "readonly"))
+		if err != nil || stRO.Mode().Perm() != 0555 {
+			t.Fatalf("expected read-only dir perm 0555 preserved, got %v (err=%v)", stRO.Mode().Perm(), err)
+		}
+		gotRO, err := os.ReadFile(filepath.Join(dst, "readonly", "manifest.txt"))
+		if err != nil || string(gotRO) != "immutable" {
+			t.Fatalf("readonly child mismatch: %q err=%v", string(gotRO), err)
+		}
+		if _, err := os.Lstat(filepath.Join(dst, "ignored.fifo")); !os.IsNotExist(err) {
+			t.Fatalf("expected FIFO to be skipped, got err=%v", err)
+		}
+
+		if err := zz.UnpackDir(bytes.NewReader(arch.Bytes()), dst); err != nil {
+			t.Fatalf("second UnpackDir overwrite failed: %v", err)
+		}
+	}
+
+	probeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probeDir, "ProbeCase"), []byte("1"), 0644); err == nil {
+		if _, errLower := os.Stat(filepath.Join(probeDir, "probECASE")); errLower == nil {
+			dest := t.TempDir()
+			err := zz.ExtractDir(dest, []zz.File{
+				{Path: "Config.yml", Data: []byte("upper")},
+				{Path: "config.yml", Data: []byte("lower")},
+			}, zz.WithWorkers(4))
+			if !errors.Is(err, zz.ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt on case-colliding ExtractDir paths, got %v", err)
+			}
+		}
+	}
+}
+
+func TestAuditDeterministicZipBudgetAndCrossISADeterminism(t *testing.T) {
+	makeZip := func(seed string, n int) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+			return flate.NewWriter(out, 6)
+		})
+		fw, err := zw.Create(seed + ".txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(bytes.Repeat([]byte(seed+"-content-line\n"), n))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	files := []zz.File{
+		{Path: "a.zip", Data: makeZip("alpha", 1500)},
+		{Path: "b.zip", Data: makeZip("bravo", 1600)},
+		{Path: "c.zip", Data: makeZip("charlie", 1700)},
+		{Path: "d.zip", Data: makeZip("delta", 1800)},
+	}
+	const tightBudget = 110 * 1024
+	var out1, out8 bytes.Buffer
+	if err := zz.PackFiles(&out1, files, zz.WithZipOpen(true), zz.WithWorkers(1), zz.WithMaxMemory(tightBudget)); err != nil {
+		t.Fatalf("PackFiles -j 1: %v", err)
+	}
+	if err := zz.PackFiles(&out8, files, zz.WithZipOpen(true), zz.WithWorkers(8), zz.WithMaxMemory(tightBudget)); err != nil {
+		t.Fatalf("PackFiles -j 8: %v", err)
+	}
+	if !bytes.Equal(out1.Bytes(), out8.Bytes()) {
+		t.Fatal("PackFiles WithZipOpen produced non-deterministic output under tight WithMaxMemory across worker counts")
+	}
+
+	if os.Getenv("ZZ_PRINT_ISA_DIGEST") == "1" {
+		h := sha256.New()
+		periodic := make([]byte, 64*1024)
+		for i := 0; i < len(periodic); i += 4 {
+			v := uint16((i/4)*37 + 1000)
+			binary.LittleEndian.PutUint16(periodic[i:], v)
+			binary.LittleEndian.PutUint16(periodic[i+2:], v^0x55AA)
+		}
+		txt := makeSyntheticText(96 * 1024)
+		arm := makeSyntheticARM64Code(64 * 1024)
+		x86 := makeSyntheticX86Code(64 * 1024)
+		for _, lvl := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
+			for _, blob := range [][]byte{periodic, txt, arm, x86} {
+				c, err := zz.Compress(nil, blob, zz.WithLevel(lvl), zz.WithWorkers(2))
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.Write(c)
+			}
+			var ab bytes.Buffer
+			if err := zz.PackFiles(&ab, []zz.File{
+				{Path: "p.pcm", Data: periodic},
+				{Path: "t.go", Data: txt},
+				{Path: "a.bin", Data: arm},
+				{Path: "x.bin", Data: x86},
+			}, zz.WithLevel(lvl), zz.WithWorkers(2)); err != nil {
+				t.Fatal(err)
+			}
+			h.Write(ab.Bytes())
+		}
+		os.Stdout.WriteString("DIGEST=" + hex.EncodeToString(h.Sum(nil)) + "\n")
+		return
+	}
+
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		cmdArm := exec.Command("go", "test", "-v", "-run", "^TestAuditDeterministicZipBudgetAndCrossISADeterminism$", ".")
+		cmdArm.Env = append(os.Environ(), "GOWORK=off", "ZZ_PRINT_ISA_DIGEST=1", "GOARCH=arm64")
+		outArm, errArm := cmdArm.CombinedOutput()
+		if errArm != nil {
+			t.Fatalf("arm64 digest subprocess failed: %v\n%s", errArm, string(outArm))
+		}
+
+		cmdAmd := exec.Command("go", "test", "-v", "-run", "^TestAuditDeterministicZipBudgetAndCrossISADeterminism$", ".")
+		cmdAmd.Env = append(os.Environ(), "GOWORK=off", "ZZ_PRINT_ISA_DIGEST=1", "GOARCH=amd64")
+		outAmd, errAmd := cmdAmd.CombinedOutput()
+		if errAmd == nil {
+			extractDigest := func(b []byte) string {
+				for _, line := range strings.Split(string(b), "\n") {
+					if strings.HasPrefix(line, "DIGEST=") {
+						return strings.TrimSpace(line)
+					}
+				}
+				return ""
+			}
+			dArm, dAmd := extractDigest(outArm), extractDigest(outAmd)
+			if dArm == "" || dArm != dAmd {
+				t.Fatalf("cross-ISA compressed output drift: arm64=%q vs amd64=%q", dArm, dAmd)
+			}
+		}
+	}
+}
+
+func TestCLIAndMmapFastPath(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "zz")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/zz")
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./cmd/zz failed: %v\n%s", err, string(out))
+	}
+
+	runZZ := func(args ...string) (string, error) {
+		cmd := exec.Command(binPath, args...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	if out, err := runZZ("--version"); err != nil || !strings.Contains(out, "zz ") {
+		t.Fatalf("--version failed: err=%v out=%q", err, out)
+	}
+	if out, err := runZZ("--help"); err != nil || !strings.Contains(out, "Archive commands:") {
+		t.Fatalf("--help failed: err=%v out=%q", err, out)
+	}
+
+	work := t.TempDir()
+	bigPayload := make([]byte, 9<<20)
+	_, _ = rand.Read(bigPayload[:(8<<20)+(256<<10)])
+	copy(bigPayload[(8<<20)+(256<<10):], makeSyntheticText(768<<10))
+	wantSum := sha256.Sum256(bigPayload)
+
+	bigFile := filepath.Join(work, "big.bin")
+	if err := os.WriteFile(bigFile, bigPayload, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	streamZZ := filepath.Join(work, "big.bin.zz")
+	if err := os.WriteFile(streamZZ, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runZZ("s", "-1", "-q", bigFile, streamZZ); err != nil {
+		t.Fatalf("zz s mmap failed: %v\n%s", err, out)
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(streamZZ); err != nil || st.Mode().Perm() != 0600 {
+			t.Fatalf("expected existing 0600 mode preserved on streamZZ, got %v (err=%v)", st.Mode().Perm(), err)
+		}
+	}
+	restoredStream := filepath.Join(work, "big.restored")
+	if out, err := runZZ("d", "-q", streamZZ, restoredStream); err != nil {
+		t.Fatalf("zz d mmap failed: %v\n%s", err, out)
+	}
+	gotBytes, err := os.ReadFile(restoredStream)
+	if err != nil || sha256.Sum256(gotBytes) != wantSum {
+		t.Fatalf("zz s -> zz d 9 MiB mmap round-trip SHA-256 mismatch (err=%v)", err)
+	}
+
+	inDir := filepath.Join(work, "tree")
+	if err := os.MkdirAll(filepath.Join(inDir, "keep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(inDir, "skip"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "keep", "big.bin"), bigPayload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "skip", "other.txt"), []byte("do not extract"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	singleArch := filepath.Join(work, "single.zz")
+	if out, err := runZZ("c", "-1", "-q", singleArch, bigFile); err != nil {
+		t.Fatalf("zz c single >= 8 MiB mmap failed: %v\n%s", err, out)
+	}
+	if out, err := runZZ("t", "-q", singleArch); err != nil {
+		t.Fatalf("zz t single >= 8 MiB mmap failed: %v\n%s", err, out)
+	}
+
+	treeArch := filepath.Join(work, "tree.zz")
+	if out, err := runZZ("c", "-1", "-q", treeArch, inDir); err != nil {
+		t.Fatalf("zz c tree failed: %v\n%s", err, out)
+	}
+	listOut, err := runZZ("l", treeArch)
+	if err != nil || !strings.Contains(listOut, "keep/big.bin") {
+		t.Fatalf("zz l failed: err=%v out=%q", err, listOut)
+	}
+	if out, err := runZZ("t", "-q", treeArch); err != nil {
+		t.Fatalf("zz t tree >= 8 MiB mmap failed: %v\n%s", err, out)
+	}
+
+	if _, err := runZZ("x", treeArch, filepath.Join(work, "bad_extract"), ""); err == nil {
+		t.Fatal("expected empty filter argument to zz x to fail")
+	}
+
+	extractOut := filepath.Join(work, "extracted")
+	if out, err := runZZ("x", "-q", treeArch, extractOut, "keep"); err != nil {
+		t.Fatalf("zz x filtered >= 8 MiB mmap failed: %v\n%s", err, out)
+	}
+	gotKeep, err := os.ReadFile(filepath.Join(extractOut, "keep", "big.bin"))
+	if err != nil || sha256.Sum256(gotKeep) != wantSum {
+		t.Fatalf("filtered zz x keep/big.bin mismatch (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(extractOut, "skip", "other.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected skip/other.txt excluded by filter, got err=%v", err)
+	}
+}

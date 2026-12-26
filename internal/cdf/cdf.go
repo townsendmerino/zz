@@ -1,5 +1,6 @@
-// Package cdf implements 16-lane adaptive cumulative distribution functions (Cdf16)
-// and a 4-state interleaved 32-bit rANS entropy coder with bit-identical pure-Go,
+// Package cdf implements 16-symbol adaptive cumulative distribution functions (Cdf16),
+// integer fixed-point online EM probability mixing, and a 4-way interleaved 32-bit rANS
+// entropy coder (Duda, Asymmetric Numeral Systems) with bit-identical pure-Go,
 // ARM64 NEON, and AMD64 AVX2 backends.
 package cdf
 
@@ -10,9 +11,9 @@ import (
 
 const (
 	ProbBits  = 15
-	ProbOne   = 1 << ProbBits // 32768
+	ProbOne   = 1 << ProbBits
 	Floor     = 16
-	WeightSum = 65536 - 2*16*Floor // 64512
+	WeightSum = 65536 - 2*16*Floor
 	RansLow   = 1 << 16
 	Slack     = 64
 	rawBase   = 0x7ff0
@@ -113,15 +114,13 @@ func AdaptWarmScalar(m *Cdf16, s uint32, steady uint8) {
 	AdaptScalar(m, s, r)
 }
 
-// Weights holds pure-integer fixed-point EM mixture weights for up to 4 Cdf16 models.
-// Using 100% integer arithmetic guarantees bit-identical model adaptation across arm64,
-// amd64 (v1..v4, with or without FMA), 386, riscv64, s390x, and wasm (fixes C1).
+// Weights holds integer fixed-point EM mixture weights for up to 4 Cdf16 models.
 type Weights struct {
 	W [4]uint16
 	N int
 }
 
-const totalWeight = uint32(WeightSum - 16) // 64496
+const totalWeight = uint32(WeightSum - 16)
 
 func NewWeights(n int) Weights {
 	var w Weights
@@ -203,7 +202,6 @@ func (w *Weights) Learn4(m0, m1, m2, m3 *Cdf16, s uint32, rateShift uint32) {
 	w.W[3] = uint16(w3)
 }
 
-// Fast encoder-side 2-border scalar interval mixers (when s is already known, only 2 borders are needed).
 func mix2At(m0, m1 *Cdf16, w0, w1, idx uint32) uint32 {
 	if idx == 0 {
 		return 0
@@ -331,6 +329,13 @@ func (c *Collector) EnsureCap(maxEvents int) {
 	}
 }
 
+func (c *Collector) Trim(maxBytes int) {
+	if cap(c.Events)*4 > maxBytes {
+		c.Events = nil
+		c.Pos = 0
+	}
+}
+
 func (c *Collector) Reset() {
 	c.Pos = 0
 }
@@ -410,7 +415,11 @@ func (r *RansReader) Init(paddedBuf []byte, size, states int) bool {
 		return false
 	}
 	for i := range states {
-		r.X[i] = binary.LittleEndian.Uint32(paddedBuf[4*i:])
+		x := binary.LittleEndian.Uint32(paddedBuf[4*i:])
+		if x < RansLow {
+			return false
+		}
+		r.X[i] = x
 	}
 	base := unsafe.Pointer(unsafe.SliceData(paddedBuf))
 	r.ptr = unsafe.Add(base, 4*states)
@@ -421,7 +430,6 @@ func (r *RansReader) Init(paddedBuf []byte, size, states int) bool {
 
 func (r *RansReader) refill(state int, x uint32) {
 	if x < RansLow {
-		// Endian-safe, alignment-safe little-endian uint16 load
 		word := uint32(*(*byte)(r.ptr)) | uint32(*(*byte)(unsafe.Add(r.ptr, 1)))<<8
 		x = (x << 16) | word
 		r.ptr = unsafe.Add(r.ptr, 2)

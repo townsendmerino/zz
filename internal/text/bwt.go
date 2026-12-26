@@ -1,3 +1,7 @@
+// Package text implements text preprocessing and block-sorting transforms:
+// linear-time SA-IS Burrows-Wheeler Transform (Nong-Zhang-Chan 2009) with 4-way
+// interleaved LF-mapping checkpoints, 48-bit hash LZP, and frequency-ranked WordDict
+// token substitution.
 package text
 
 import "encoding/binary"
@@ -8,6 +12,15 @@ type BWTWorkspace struct {
 	sa  []int32
 	tmp [512]int32
 	lf  []uint32
+}
+
+func (ws *BWTWorkspace) Trim(maxBytes int) {
+	if cap(ws.sa)*4 > maxBytes {
+		ws.sa = nil
+	}
+	if cap(ws.lf)*4 > maxBytes {
+		ws.lf = nil
+	}
 }
 
 // BWTEncode computes the Burrows-Wheeler Transform of src (len < 16 MiB) using linear-time SA-IS
@@ -87,7 +100,7 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 	cp1 := binary.LittleEndian.Uint32(src[8:12])
 	cp2 := binary.LittleEndian.Uint32(src[12:16])
 	cp3 := binary.LittleEndian.Uint32(src[16:20])
-	if primaryIdx == 0 || int(primaryIdx) > n || n >= 1<<24 {
+	if n <= 0 || n >= 1<<24 || primaryIdx == 0 || uint64(primaryIdx) > uint64(n) {
 		return nil, false
 	}
 	maxRow := uint32(n)

@@ -1,5 +1,6 @@
-// Package deflate implements a universal RFC-1951 lossless DEFLATE cracker and bit-exact replayer
-// upgraded with lazy-lookahead caching and hash-chain hop-rank distance residual coding.
+// Package deflate implements lossless RFC-1951 .zip DEFLATE container decomposition
+// and bit-exact stream reconstruction using deterministic lazy-LZ77 prediction and
+// hash-chain hop-rank distance residual coding.
 package deflate
 
 import (
@@ -280,9 +281,7 @@ func distToCode(dist int) (sym uint16, extra uint32, nbits int) {
 	return 0, 0, 0
 }
 
-// lzPredictor implements dual-manner deterministic LZ77 prediction with go-rankflate inspired:
-//   1. cachePos lazy-lookahead caching (cuts hash-chain walks in half!)
-//   2. 1..15 hash-chain hop-rank distance residual coding (1 byte instead of 2..3 bytes!)
+// lzPredictor models deterministic lazy-lookahead LZ77 with 1..15 hash-chain hop-rank residuals.
 type lzPredictor struct {
 	head       [32768]int32
 	prev       [32768]int32
@@ -376,7 +375,6 @@ func (p *lzPredictor) bestAt(raw []byte, pos int) (bestL, bestD int) {
 	return bestL, bestD
 }
 
-// findHop checks if targetDist appears within the first 15 hops of head[hash(pos)] BEFORE pos is inserted.
 func (p *lzPredictor) findHop(raw []byte, pos, targetDist int) int {
 	h, ok := p.hashAt(raw, pos)
 	if !ok {
@@ -393,7 +391,6 @@ func (p *lzPredictor) findHop(raw []byte, pos, targetDist int) int {
 	return 0
 }
 
-// distAtHop returns pos - cur at 1-based hop (1..15) BEFORE pos is inserted.
 func (p *lzPredictor) distAtHop(raw []byte, pos, hop int) (int, bool) {
 	h, ok := p.hashAt(raw, pos)
 	if !ok {
@@ -410,8 +407,6 @@ func (p *lzPredictor) distAtHop(raw []byte, pos, hop int) (int, bool) {
 	return pos - cur, true
 }
 
-// predictAndStep predicts (len, dist) at pos, optionally looking up hop BEFORE inserting pos,
-// and caches pos+1 lookahead so literal deferral never re-walks pos+1!
 func (p *lzPredictor) predictAt(raw []byte, pos int) (int, int) {
 	if pos > 0 {
 		p.insertOnce(raw, pos-1)
@@ -432,7 +427,6 @@ func (p *lzPredictor) predictAt(raw []byte, pos int) (int, int) {
 	return l, d
 }
 
-// finishPredict runs lazy pos+1 lookahead (after any hop lookup on pre-insert head[hash(pos)]) and caches pos+1.
 func (p *lzPredictor) finishPredict(raw []byte, pos, l0, d0 int) (int, int) {
 	p.insertOnce(raw, pos)
 	if l0 == 1 {
@@ -471,18 +465,20 @@ func readUvarint(r *bytes.Reader) (uint64, bool) {
 	return v, err == nil
 }
 
+type blockEv struct {
+	btype     uint8
+	bfinal    uint8
+	padBits   uint8
+	padCount  uint8
+	storedLen uint16
+	hdrBitOff int
+	hdrBitLen int
+}
+
 type tokenEv struct {
-	isBlockEnd bool
-	btype      uint8
-	bfinal     uint8
-	hdrBitOff  int
-	hdrBitLen  int
-	padBits    uint8
-	padCount   uint8
-	storedLen  uint16
-	length     int
-	dist       int
-	use284     bool
+	length uint16
+	dist   uint16
+	use284 bool
 }
 
 // CrackDeflate parses a raw DEFLATE stream into uncompressed raw bytes + compact replay notes.
@@ -492,6 +488,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 	}
 	r := bitReader{data: comp}
 	raw := make([]byte, 0, min(expectedRawLen, max(1024, len(comp)*2)))
+	blocks := make([]blockEv, 0, 8)
 	events := make([]tokenEv, 0, min(expectedRawLen/3+16, max(256, len(comp))))
 	hasLen3 := false
 
@@ -511,19 +508,19 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 				return nil, nil, false
 			}
 			byteOff := r.bitPos >> 3
-			if byteOff+int(lenVal) > len(comp) || len(raw)+int(lenVal) > expectedRawLen {
+			if int(lenVal) > len(comp)-byteOff || int(lenVal) > expectedRawLen-len(raw) {
 				return nil, nil, false
 			}
 			raw = append(raw, comp[byteOff:byteOff+int(lenVal)]...)
 			r.bitPos += int(lenVal) * 8
-			events = append(events, tokenEv{
-				isBlockEnd: true,
-				btype:      0,
-				bfinal:     uint8(bfinal),
-				padBits:    padB,
-				padCount:   padC,
-				storedLen:  uint16(lenVal),
+			blocks = append(blocks, blockEv{
+				btype:     0,
+				bfinal:    uint8(bfinal),
+				padBits:   padB,
+				padCount:  padC,
+				storedLen: uint16(lenVal),
 			})
+			events = append(events, tokenEv{length: 0})
 		} else {
 			var litH, distH *huffCodec
 			var dynLit, dynDist huffCodec
@@ -608,13 +605,13 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 				distH = &dynDist
 			}
 			hdrEnd := r.bitPos
-			events = append(events, tokenEv{
-				isBlockEnd: true,
-				btype:      uint8(btype),
-				bfinal:     uint8(bfinal),
-				hdrBitOff:  hdrStart,
-				hdrBitLen:  hdrEnd - hdrStart,
+			blocks = append(blocks, blockEv{
+				btype:     uint8(btype),
+				bfinal:    uint8(bfinal),
+				hdrBitOff: hdrStart,
+				hdrBitLen: hdrEnd - hdrStart,
 			})
+			events = append(events, tokenEv{length: 0})
 
 			for {
 				sym, okS := litH.decode(&r)
@@ -622,7 +619,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 					return nil, nil, false
 				}
 				if sym < 256 {
-					if len(raw)+1 > expectedRawLen {
+					if 1 > expectedRawLen-len(raw) {
 						return nil, nil, false
 					}
 					raw = append(raw, byte(sym))
@@ -653,7 +650,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 						return nil, nil, false
 					}
 					dist := distBase[dSym] + int(deb)
-					if dist <= 0 || dist > len(raw) || len(raw)+ml > expectedRawLen {
+					if dist <= 0 || dist > len(raw) || dist > 32768 || ml > expectedRawLen-len(raw) {
 						return nil, nil, false
 					}
 					o := len(raw)
@@ -671,7 +668,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 							raw[o+k] = raw[from+k]
 						}
 					}
-					events = append(events, tokenEv{length: ml, dist: dist, use284: use284})
+					events = append(events, tokenEv{length: uint16(ml), dist: uint16(dist), use284: use284})
 				}
 			}
 		}
@@ -694,19 +691,14 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 
 	var nb bytes.Buffer
 	nb.WriteByte(manner)
-
-	var numBlocks uint64
-	for _, ev := range events {
-		if ev.isBlockEnd {
-			numBlocks++
-		}
-	}
-	putUvarint(&nb, numBlocks)
+	putUvarint(&nb, uint64(len(blocks)))
 
 	rawPos := 0
 	evIdx := 0
+	blkIdx := 0
 	for evIdx < len(events) {
-		blk := events[evIdx]
+		blk := blocks[blkIdx]
+		blkIdx++
 		evIdx++
 		nb.WriteByte((blk.bfinal & 1) | ((blk.btype & 3) << 1))
 		if blk.btype == 0 {
@@ -726,7 +718,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 		nb.Write(hdrW.flushBytes())
 
 		tokStart := evIdx
-		for evIdx < len(events) && !events[evIdx].isBlockEnd {
+		for evIdx < len(events) && events[evIdx].length != 0 {
 			evIdx++
 		}
 		blockToks := events[tokStart:evIdx]
@@ -737,41 +729,42 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 		var mismatchCnt uint64
 
 		for _, tk := range blockToks {
+			tkLen := int(tk.length)
+			tkDist := int(tk.dist)
 			l0, d0 := pred.predictAt(raw, rawPos)
-			// Check hop BEFORE finishPredict inserts rawPos!
 			hop := 0
-			if tk.length > 1 {
-				hop = pred.findHop(raw, rawPos, tk.dist)
+			if tkLen > 1 {
+				hop = pred.findHop(raw, rawPos, tkDist)
 			}
 			pLen, pDist := pred.finishPredict(raw, rawPos, l0, d0)
 
-			if !tk.use284 && tk.length == pLen && (tk.length == 1 || tk.dist == pDist) {
+			if !tk.use284 && tkLen == pLen && (tkLen == 1 || tkDist == pDist) {
 				okRun++
 			} else {
 				mismatchCnt++
 				putUvarint(&mismatchBuf, okRun)
 				okRun = 0
 				encodeDistCode := func() {
-					if tk.dist == d0 && d0 != 0 {
+					if tkDist == d0 && d0 != 0 {
 						putUvarint(&mismatchBuf, 0)
 					} else if hop > 0 {
-						putUvarint(&mismatchBuf, uint64(hop)) // 1..15 = 1-byte varint!
+						putUvarint(&mismatchBuf, uint64(hop))
 					} else {
-						putUvarint(&mismatchBuf, uint64(15+tk.dist))
+						putUvarint(&mismatchBuf, uint64(15+tkDist))
 					}
 				}
-				if tk.length == 1 {
+				if tkLen == 1 {
 					putUvarint(&mismatchBuf, 0)
 				} else if tk.use284 {
 					putUvarint(&mismatchBuf, 1)
 					encodeDistCode()
 				} else {
-					putUvarint(&mismatchBuf, uint64(tk.length-1))
+					putUvarint(&mismatchBuf, uint64(tkLen-1))
 					encodeDistCode()
 				}
 			}
-			pred.advance(raw, rawPos, tk.length)
-			rawPos += tk.length
+			pred.advance(raw, rawPos, tkLen)
+			rawPos += tkLen
 		}
 		putUvarint(&nb, mismatchCnt)
 		nb.Write(mismatchBuf.Bytes())
@@ -784,15 +777,15 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 		return nil, nil, false
 	}
 
-	rebuilt, okR := ReplayDeflate(raw, notesBytes, pred)
+	rebuilt, okR := ReplayDeflate(raw, notesBytes, len(comp), pred, nil)
 	if !okR || !bytes.Equal(rebuilt, comp) {
 		return nil, nil, false
 	}
 	return raw, notesBytes, true
 }
 
-// ReplayDeflate reconstructs the 100% bit-exact original DEFLATE stream from raw bytes + notes.
-func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
+// ReplayDeflate reconstructs the bit-exact original DEFLATE stream from raw bytes + notes.
+func ReplayDeflate(raw []byte, notes []byte, maxCompBytes int, pred *lzPredictor, cancelFn func() bool) ([]byte, bool) {
 	nr := bytes.NewReader(notes)
 	manner, err := nr.ReadByte()
 	if err != nil || manner > 1 {
@@ -805,16 +798,26 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 
 	pred.reset(manner)
 	var w bitWriter
-	w.buf = make([]byte, 0, len(raw)/2+64)
+	initCap := len(raw)/2 + 64
+	if maxCompBytes > 0 && initCap > maxCompBytes+16 {
+		initCap = maxCompBytes + 16
+	}
+	w.buf = make([]byte, 0, initCap)
 	rawPos := 0
 
 	for range numBlocks {
+		if cancelFn != nil && cancelFn() {
+			return nil, false
+		}
 		tag, err := nr.ReadByte()
 		if err != nil {
 			return nil, false
 		}
 		bfinal := tag & 1
 		btype := (tag >> 1) & 3
+		if btype == 3 {
+			return nil, false
+		}
 		if btype == 0 {
 			padCByte, err1 := nr.ReadByte()
 			padBByte, err2 := nr.ReadByte()
@@ -826,7 +829,7 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 				return nil, false
 			}
 			sLen := int(binary.LittleEndian.Uint16(sl[:]))
-			if rawPos+sLen > len(raw) {
+			if sLen > len(raw)-rawPos {
 				return nil, false
 			}
 			w.writeBits(uint32(bfinal), 1)
@@ -837,6 +840,9 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 			w.writeBits(uint32(sLen), 16)
 			w.writeBits(uint32(sLen)^0xFFFF, 16)
 			_ = w.flushBytes()
+			if maxCompBytes > 0 && sLen > maxCompBytes-len(w.buf) {
+				return nil, false
+			}
 			w.buf = append(w.buf, raw[rawPos:rawPos+sLen]...)
 			w.bitLen += sLen * 8
 			pred.advance(raw, rawPos, sLen)
@@ -936,7 +942,7 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 
 		numToks, ok1 := readUvarint(nr)
 		numMis, ok2 := readUvarint(nr)
-		if !ok1 || !ok2 || numMis > numToks {
+		if !ok1 || !ok2 || numMis > numToks || numToks > uint64(len(raw)-rawPos) {
 			return nil, false
 		}
 
@@ -951,7 +957,15 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 			hasNextMis = true
 		}
 
-		for range numToks {
+		for tokIdx := range numToks {
+			if (tokIdx & 2047) == 0 {
+				if cancelFn != nil && cancelFn() {
+					return nil, false
+				}
+				if maxCompBytes > 0 && len(w.buf) > maxCompBytes {
+					return nil, false
+				}
+			}
 			if rawPos >= len(raw) {
 				return nil, false
 			}
@@ -1028,7 +1042,7 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 					return nil, false
 				}
 			} else {
-				if rawPos+useLen > len(raw) || useDist <= 0 || useDist > rawPos {
+				if useLen > len(raw)-rawPos || useDist <= 0 || useDist > rawPos {
 					return nil, false
 				}
 				var lSym uint16
@@ -1069,7 +1083,11 @@ func ReplayDeflate(raw []byte, notes []byte, pred *lzPredictor) ([]byte, bool) {
 	if tailCByte > 0 {
 		w.writeBits(uint32(tailBByte), int(tailCByte))
 	}
-	return w.flushBytes(), true
+	out := w.flushBytes()
+	if maxCompBytes > 0 && len(out) > maxCompBytes {
+		return nil, false
+	}
+	return out, true
 }
 
 // MemberRecord records one cracked DEFLATE stream inside a .zip file.
@@ -1090,6 +1108,45 @@ type OpenedZip struct {
 	Notes    []byte
 	Members  []MemberRecord
 	OrigSize uint32
+}
+
+// EstimateZipRawBytes scans zipBytes's central directory and returns the maximum raw+working
+// byte budget needed to crack eligible DEFLATE members (up to capBytes), or 0 if ineligible.
+func EstimateZipRawBytes(zipBytes []byte, capBytes int64) (rawCap int64, peakExtra int64) {
+	if capBytes <= 0 || len(zipBytes) < 30 || uint64(len(zipBytes)) > 1<<30 || binary.LittleEndian.Uint32(zipBytes[:4]) != 0x04034b50 {
+		return 0, 0
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil || len(zr.File) == 0 {
+		return 0, 0
+	}
+	var sumRaw int64
+	var maxMember int64
+	count := 0
+	for _, f := range zr.File {
+		if count >= MaxZipMembers {
+			break
+		}
+		if f.Method != zip.Deflate || f.CompressedSize64 < 48 || f.UncompressedSize64 > 16*1024*1024 {
+			continue
+		}
+		u := int64(f.UncompressedSize64)
+		// Each member uses u bytes in RawData plus ~6 bytes/token transient during CrackDeflate.
+		if sumRaw+u > capBytes {
+			break
+		}
+		sumRaw += u
+		if u > maxMember {
+			maxMember = u
+		}
+		count++
+	}
+	if sumRaw == 0 {
+		return 0, 0
+	}
+	// Peak retained + transient budget: RawData (sumRaw) + Notes (~len(zip)) + transient tokenEv (~maxMember*6)
+	peak := sumRaw + int64(len(zipBytes)) + maxMember*6
+	return sumRaw, peak
 }
 
 func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
@@ -1176,32 +1233,35 @@ func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
 	}, true
 }
 
-func ReconstructZip(oz *OpenedZip) ([]byte, bool) {
+func ReconstructZip(oz *OpenedZip, cancelFn func() bool) ([]byte, bool) {
 	out := make([]byte, 0, oz.OrigSize)
 	skelPos := 0
 	origCursor := uint32(0)
 	var pred lzPredictor
 
 	for _, m := range oz.Members {
-		if m.CompOffset < origCursor {
+		if cancelFn != nil && cancelFn() {
+			return nil, false
+		}
+		if m.CompOffset < origCursor || m.CompOffset > oz.OrigSize || m.CompSize > oz.OrigSize-m.CompOffset {
 			return nil, false
 		}
 		gap := int(m.CompOffset - origCursor)
-		if skelPos+gap > len(oz.Skeleton) {
+		if gap > len(oz.Skeleton)-skelPos {
 			return nil, false
 		}
 		out = append(out, oz.Skeleton[skelPos:skelPos+gap]...)
 		skelPos += gap
 
-		if uint64(m.RawOffset)+uint64(m.RawSize) > uint64(len(oz.RawData)) ||
-			uint64(m.NoteOffset)+uint64(m.NoteSize) > uint64(len(oz.Notes)) {
+		if m.RawOffset > uint32(len(oz.RawData)) || m.RawSize > uint32(len(oz.RawData))-m.RawOffset ||
+			m.NoteOffset > uint32(len(oz.Notes)) || m.NoteSize > uint32(len(oz.Notes))-m.NoteOffset {
 			return nil, false
 		}
 		rawSlice := oz.RawData[m.RawOffset : m.RawOffset+m.RawSize]
 		noteSlice := oz.Notes[m.NoteOffset : m.NoteOffset+m.NoteSize]
 
-		compBytes, ok := ReplayDeflate(rawSlice, noteSlice, &pred)
-		if !ok || uint32(len(compBytes)) != m.CompSize {
+		compBytes, ok := ReplayDeflate(rawSlice, noteSlice, int(m.CompSize), &pred, cancelFn)
+		if !ok || uint64(len(compBytes)) != uint64(m.CompSize) {
 			return nil, false
 		}
 		out = append(out, compBytes...)
@@ -1209,11 +1269,11 @@ func ReconstructZip(oz *OpenedZip) ([]byte, bool) {
 	}
 
 	rem := int(oz.OrigSize - origCursor)
-	if skelPos+rem != len(oz.Skeleton) {
+	if rem != len(oz.Skeleton)-skelPos {
 		return nil, false
 	}
 	out = append(out, oz.Skeleton[skelPos:]...)
-	if uint32(len(out)) != oz.OrigSize {
+	if uint64(len(out)) != uint64(oz.OrigSize) {
 		return nil, false
 	}
 	return out, true

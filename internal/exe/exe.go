@@ -1,6 +1,6 @@
-// Package exe implements zero-expansion, 100% bijective in-place machine-code
-// PC-relative branch/page filters for both ARM64 (AArch64) and x86-64/x86 executables
-// across Mach-O, ELF, Windows PE, and raw tar/stream slices.
+// Package exe implements zero-expansion, bijective in-place PC-relative branch and page
+// target filters for ARM64 (B, BL, ADRP) and x86/x86-64 (E8 CALL, E9 JMP) across
+// Mach-O, ELF, Windows PE, and raw stream blocks.
 package exe
 
 import (
@@ -26,8 +26,7 @@ type CodeSpan struct {
 	Arch   uint8
 }
 
-// ValidateSpans verifies that untrusted decoded spans are strictly sorted, non-overlapping,
-// in-bounds for rawLen, and bounded by MaxSpans (fixes C5 and H2).
+// ValidateSpans verifies that spans are sorted, disjoint, aligned, in-bounds, and <= MaxSpans.
 func ValidateSpans(spans []CodeSpan, rawLen uint64) bool {
 	if len(spans) > MaxSpans {
 		return false
@@ -76,7 +75,6 @@ func sanitizeSpans(spans []CodeSpan, bufLen int) []CodeSpan {
 			}
 		}
 		if end >= start+64 {
-			// Coalesce adjacent same-arch sections (e.g. ELF -ffunction-sections) up to 16 MiB window
 			if len(out) > 0 {
 				last := &out[len(out)-1]
 				if last.Arch == sp.Arch && uint64(last.Offset)+uint64(last.Size) == start &&
@@ -105,7 +103,6 @@ func DetectSpans(data []byte) []CodeSpan {
 	magic32 := binary.LittleEndian.Uint32(data[:4])
 	magic16 := binary.LittleEndian.Uint16(data[:2])
 
-	// 1. Mach-O 64-bit / 32-bit
 	if magic32 == 0xFEEDFACF || magic32 == 0xFEEDFACE {
 		if f, err := macho.NewFile(bytes.NewReader(data)); err == nil {
 			var arch uint8
@@ -120,7 +117,7 @@ func DetectSpans(data []byte) []CodeSpan {
 				for _, sec := range f.Sections {
 					if (sec.Flags&(0x80000000|0x00000400)) != 0 && sec.Size >= 64 {
 						off := uint64(sec.Offset)
-						if off+64 <= uint64(len(data)) {
+						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
 							sz := min(sec.Size, uint64(len(data))-off)
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
@@ -135,7 +132,6 @@ func DetectSpans(data []byte) []CodeSpan {
 		}
 	}
 
-	// 2. ELF
 	if magic32 == 0x464C457F {
 		if f, err := elf.NewFile(bytes.NewReader(data)); err == nil {
 			var arch uint8
@@ -150,7 +146,7 @@ func DetectSpans(data []byte) []CodeSpan {
 				for _, sec := range f.Sections {
 					if sec.Type == elf.SHT_PROGBITS && (sec.Flags&elf.SHF_EXECINSTR) != 0 && sec.Size >= 64 {
 						off := sec.Offset
-						if off+64 <= uint64(len(data)) {
+						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
 							sz := min(sec.Size, uint64(len(data))-off)
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
@@ -165,7 +161,6 @@ func DetectSpans(data []byte) []CodeSpan {
 		}
 	}
 
-	// 3. Windows PE ("MZ" = 0x5A4D)
 	if magic16 == 0x5A4D {
 		if f, err := pe.NewFile(bytes.NewReader(data)); err == nil {
 			var arch uint8
@@ -178,10 +173,9 @@ func DetectSpans(data []byte) []CodeSpan {
 			if arch != 0 {
 				var spans []CodeSpan
 				for _, sec := range f.Sections {
-					// IMAGE_SCN_CNT_CODE (0x20) or IMAGE_SCN_MEM_EXECUTE (0x20000000)
 					if (sec.Characteristics&(0x00000020|0x20000000)) != 0 && sec.Size >= 64 {
 						off := uint64(sec.Offset)
-						if off+64 <= uint64(len(data)) {
+						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
 							sz := min(uint64(sec.Size), uint64(len(data))-off)
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
@@ -196,7 +190,6 @@ func DetectSpans(data []byte) []CodeSpan {
 		}
 	}
 
-	// 4. Heuristic 4 KiB window scanner for raw blocks sliced out of tar/streams
 	var spans []CodeSpan
 	const win = 4096
 	var curArch uint8
@@ -222,20 +215,19 @@ func DetectSpans(data []byte) []CodeSpan {
 }
 
 func detectWindowArch(chunk []byte) uint8 {
-	// Check canonical AArch64 instruction density first (fixed 32-bit width makes signature crisp)
 	var armHits int
 	for i := 0; i+4 <= len(chunk); i += 4 {
 		w := binary.LittleEndian.Uint32(chunk[i:])
 		switch {
-		case (w & 0xFC000000) == 0x94000000: // BL
+		case (w & 0xFC000000) == 0x94000000:
 			armHits += 3
-		case w == 0xD65F03C0: // RET
+		case w == 0xD65F03C0:
 			armHits += 4
-		case (w & 0x9F000000) == 0x90000000: // ADRP
+		case (w & 0x9F000000) == 0x90000000:
 			armHits += 2
-		case (w&0xFFC003FF) == 0xA98003FD || (w&0x7F800000) == 0x29000000: // STP/LDP
+		case (w&0xFFC003FF) == 0xA98003FD || (w&0x7F800000) == 0x29000000:
 			armHits++
-		case (w & 0xFF800000) == 0x91000000: // ADD Xd, Xn, #imm
+		case (w & 0xFF800000) == 0x91000000:
 			armHits++
 		}
 	}
@@ -243,8 +235,6 @@ func detectWindowArch(chunk []byte) uint8 {
 		return ArchARM64
 	}
 
-	// Check x86-64 code signature: E8 CALL rel32 with small signed displacement (0x00 or 0xFF high byte)
-	// plus REX.W (0x48) prefixes and 0xC3 RET instructions
 	var callValid, callInvalid, rexHits, retHits int
 	for i := 0; i+5 < len(chunk); i++ {
 		b := chunk[i]
@@ -275,9 +265,10 @@ func signExt26(v uint32) int32 { return int32(v<<6) >> 6 }
 func signExt21(v uint32) int32 { return int32(v<<11) >> 11 }
 
 // permuteForward is a mathematical bijection on ALL int32 values for any 0 <= pc < w:
-//   rel in [-pc, w - pc) -> rel + pc   in [0, w)   (in-range PC-relative target -> absolute target)
-//   rel in [w - pc, w)   -> rel - w    in [-pc, 0) (displaced values -> vacated negative slots)
-//   all other rel        -> unchanged
+//
+//	rel in [-pc, w - pc) -> rel + pc   in [0, w)   (in-range PC-relative target -> absolute target)
+//	rel in [w - pc, w)   -> rel - w    in [-pc, 0) (displaced values -> vacated negative slots)
+//	all other rel        -> unchanged
 func permuteForward(rel, pc, w int32) int32 {
 	if rel >= -pc && rel < w-pc {
 		return rel + pc

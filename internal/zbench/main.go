@@ -48,11 +48,48 @@ func dirBytes(root string) (int64, int) {
 	return sum, cnt
 }
 
-func runShell(cmd string) error {
-	c := exec.Command("zsh", "-c", cmd)
+func runCmd(name string, args ...string) error {
+	c := exec.Command(name, args...)
 	out, err := c.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%s failed: %v\n%s", cmd, err, string(out))
+		return fmt.Errorf("%s %v failed: %v\n%s", name, args, err, string(out))
+	}
+	return nil
+}
+
+func runPipe(leftName string, leftArgs []string, rightName string, rightArgs []string) error {
+	left := exec.Command(leftName, leftArgs...)
+	right := exec.Command(rightName, rightArgs...)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	left.Stdout = pw
+	right.Stdin = pr
+	var leftErr, rightOut strings.Builder
+	left.Stderr = &leftErr
+	right.Stdout = &rightOut
+	right.Stderr = &rightOut
+	if err := left.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return err
+	}
+	if err := right.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		_ = left.Wait()
+		return err
+	}
+	_ = pw.Close()
+	errL := left.Wait()
+	_ = pr.Close()
+	errR := right.Wait()
+	if errL != nil {
+		return fmt.Errorf("%s failed: %v (%s)", leftName, errL, leftErr.String())
+	}
+	if errR != nil {
+		return fmt.Errorf("%s failed: %v (%s)", rightName, errR, rightOut.String())
 	}
 	return nil
 }
@@ -69,14 +106,16 @@ func printTable(title string, rawBytes int64, fileCnt int, rows []benchRow) {
 	}
 }
 
-func benchZ(zBin string, label string, flags string, inPath string, rawBytes int64, workDir string) (benchRow, error) {
+func benchZZ(zzBin string, label string, flags []string, inPath string, rawBytes int64, workDir string) (benchRow, error) {
 	arch := filepath.Join(workDir, "test.zz")
-	outDir := filepath.Join(workDir, "out_z")
+	outDir := filepath.Join(workDir, "out_zz")
 	_ = os.Remove(arch)
 	_ = os.RemoveAll(outDir)
 
+	cArgs := append([]string{"c", "-q"}, flags...)
+	cArgs = append(cArgs, arch, inPath)
 	t0 := time.Now()
-	if err := runShell(fmt.Sprintf("%q c %s %q %q", zBin, flags, arch, inPath)); err != nil {
+	if err := runCmd(zzBin, cArgs...); err != nil {
 		return benchRow{}, err
 	}
 	packSec := time.Since(t0).Seconds()
@@ -86,7 +125,7 @@ func benchZ(zBin string, label string, flags string, inPath string, rawBytes int
 		return benchRow{}, err
 	}
 	t1 := time.Now()
-	if err := runShell(fmt.Sprintf("%q x %q %q", zBin, arch, outDir)); err != nil {
+	if err := runCmd(zzBin, "x", "-q", arch, outDir); err != nil {
 		return benchRow{}, err
 	}
 	unpackSec := time.Since(t1).Seconds()
@@ -119,14 +158,15 @@ func benchKanzi(kanziBin string, level int, inPath string, isDir bool, rawBytes 
 	_ = os.Remove(outTar)
 	_ = os.RemoveAll(outDir)
 
-	jobs := runtime.NumCPU()
+	jobs := fmt.Sprintf("%d", runtime.NumCPU())
+	lvl := fmt.Sprintf("%d", level)
 	t0 := time.Now()
 	if isDir {
-		if err := runShell(fmt.Sprintf("tar -cf %q -C %q .", tarFile, inPath)); err != nil {
+		if err := runCmd("tar", "-cf", tarFile, "-C", inPath, "."); err != nil {
 			return benchRow{}, err
 		}
 	}
-	if err := runShell(fmt.Sprintf("%q -c -i %q -o %q -l %d -j %d -v 0 -f", kanziBin, tarFile, knz, level, jobs)); err != nil {
+	if err := runCmd(kanziBin, "-c", "-i", tarFile, "-o", knz, "-l", lvl, "-j", jobs, "-v", "0", "-f"); err != nil {
 		return benchRow{}, err
 	}
 	packSec := time.Since(t0).Seconds()
@@ -137,12 +177,12 @@ func benchKanzi(kanziBin string, level int, inPath string, isDir bool, rawBytes 
 	}
 
 	t1 := time.Now()
-	if err := runShell(fmt.Sprintf("%q -d -i %q -o %q -j %d -v 0 -f", kanziBin, knz, outTar, jobs)); err != nil {
+	if err := runCmd(kanziBin, "-d", "-i", knz, "-o", outTar, "-j", jobs, "-v", "0", "-f"); err != nil {
 		return benchRow{}, err
 	}
 	if isDir {
 		_ = os.MkdirAll(outDir, 0755)
-		if err := runShell(fmt.Sprintf("tar -xf %q -C %q", outTar, outDir)); err != nil {
+		if err := runCmd("tar", "-xf", outTar, "-C", outDir); err != nil {
 			return benchRow{}, err
 		}
 	}
@@ -177,13 +217,14 @@ func benchZstd(level int, inPath string, isDir bool, rawBytes int64, workDir str
 	_ = os.Remove(outFile)
 	_ = os.RemoveAll(outTarget)
 
+	lvlFlag := fmt.Sprintf("-%d", level)
 	t0 := time.Now()
 	if isDir {
-		if err := runShell(fmt.Sprintf("tar -cf - -C %q . | zstd -%d -T0 -q -f -o %q", inPath, level, outFile)); err != nil {
+		if err := runPipe("tar", []string{"-cf", "-", "-C", inPath, "."}, "zstd", []string{lvlFlag, "-T0", "-q", "-f", "-o", outFile}); err != nil {
 			return benchRow{}, err
 		}
 	} else {
-		if err := runShell(fmt.Sprintf("zstd -%d -T0 -q -f %q -o %q", level, inPath, outFile)); err != nil {
+		if err := runCmd("zstd", lvlFlag, "-T0", "-q", "-f", inPath, "-o", outFile); err != nil {
 			return benchRow{}, err
 		}
 	}
@@ -196,11 +237,11 @@ func benchZstd(level int, inPath string, isDir bool, rawBytes int64, workDir str
 	t1 := time.Now()
 	if isDir {
 		_ = os.MkdirAll(outTarget, 0755)
-		if err := runShell(fmt.Sprintf("zstd -d -q -c %q | tar -xf - -C %q", outFile, outTarget)); err != nil {
+		if err := runPipe("zstd", []string{"-d", "-q", "-c", outFile}, "tar", []string{"-xf", "-", "-C", outTarget}); err != nil {
 			return benchRow{}, err
 		}
 	} else {
-		if err := runShell(fmt.Sprintf("zstd -d -q -f %q -o %q", outFile, outTarget)); err != nil {
+		if err := runCmd("zstd", "-d", "-q", "-f", outFile, "-o", outTarget); err != nil {
 			return benchRow{}, err
 		}
 	}
@@ -225,7 +266,7 @@ func benchZstd(level int, inPath string, isDir bool, rawBytes int64, workDir str
 }
 
 func main() {
-	zBin := flag.String("z", "./z-bin", "path to z CLI binary")
+	zzBin := flag.String("zz", "./zz", "path to zz CLI binary")
 	kanziBin := flag.String("kanzi", "", "optional path to kanzi-go CLI binary")
 	fastOnly := flag.Bool("fast", false, "skip slow zstd -19")
 	flag.Parse()
@@ -245,19 +286,29 @@ func main() {
 		goroot = resolved
 	}
 
-	// Prepare Dataset 1: ARM64 binaries (go + pkg/tool/darwin_arm64)
 	binDir := filepath.Join(workDir, "arm64_bins")
 	_ = os.MkdirAll(binDir, 0755)
-	_ = runShell(fmt.Sprintf("cp %q/bin/go %q/bin/gofmt %q/pkg/tool/darwin_arm64/{compile,link,asm,cgo,pprof,trace,vet} %q/", goroot, goroot, goroot, binDir))
+	toolDir := filepath.Join(goroot, "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH)
+	for _, src := range []string{
+		filepath.Join(goroot, "bin", "go"),
+		filepath.Join(goroot, "bin", "gofmt"),
+		filepath.Join(toolDir, "compile"),
+		filepath.Join(toolDir, "link"),
+		filepath.Join(toolDir, "asm"),
+		filepath.Join(toolDir, "cgo"),
+		filepath.Join(toolDir, "pprof"),
+		filepath.Join(toolDir, "trace"),
+		filepath.Join(toolDir, "vet"),
+	} {
+		if b, err := os.ReadFile(src); err == nil {
+			_ = os.WriteFile(filepath.Join(binDir, filepath.Base(src)), b, 0755)
+		}
+	}
 
-	// Prepare Dataset 2: GOROOT/src
 	srcDir := filepath.Join(goroot, "src")
-
-	// Prepare Dataset 3: Single 141 MB go-src.tar
 	srcTar := filepath.Join(workDir, "go-src.tar")
-	_ = runShell(fmt.Sprintf("tar -cf %q -C %q .", srcTar, srcDir))
+	_ = runCmd("tar", "-cf", srcTar, "-C", srcDir, ".")
 
-	// Prepare Dataset 4: GOMODCACHE .zip corpus (~36 MB)
 	gomodOut, _ := exec.Command("go", "env", "GOMODCACHE").Output()
 	gomod := strings.TrimSpace(string(gomodOut))
 	zipDir := filepath.Join(workDir, "zips")
@@ -297,19 +348,28 @@ func main() {
 		rawBytes, cnt := dirBytes(ds.path)
 		var rows []benchRow
 
-		zFlags := []struct{ lbl, fl string }{
-			{"z -1 (Fast)", "-1"},
-			{"z -2 (Default)", "-2"},
-			{"z -3 (Best)", "-3"},
+		zFlags := []struct {
+			lbl string
+			fl  []string
+		}{
+			{"zz -1 (Fast)", []string{"-1"}},
+			{"zz -2 (Default)", []string{"-2"}},
+			{"zz -3 (Best)", []string{"-3"}},
 		}
 		if ds.isZip {
 			zFlags = append(zFlags,
-				struct{ lbl, fl string }{"z -2 -z (ZipOpen)", "-2 -z"},
-				struct{ lbl, fl string }{"z -3 -z (ZipOpen)", "-3 -z"},
+				struct {
+					lbl string
+					fl  []string
+				}{"zz -2 -z (ZipOpen)", []string{"-2", "-z"}},
+				struct {
+					lbl string
+					fl  []string
+				}{"zz -3 -z (ZipOpen)", []string{"-3", "-z"}},
 			)
 		}
 		for _, zf := range zFlags {
-			r, err := benchZ(*zBin, zf.lbl, zf.fl, ds.path, rawBytes, workDir)
+			r, err := benchZZ(*zzBin, zf.lbl, zf.fl, ds.path, rawBytes, workDir)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "benchZ(%s) error: %v\n", zf.lbl, err)
 				continue

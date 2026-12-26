@@ -1,8 +1,96 @@
-// Package delta implements a fast fixed-stride ZigZag delta pre-filter
-// (strides 1, 2, 3, 4, 8) for structured multimedia, audio, image, and numeric tables.
+// Package delta implements an entropy-probed fixed-stride (1, 2, 3, 4, 8-byte)
+// multi-channel delta and ZigZag residual filter for structured numeric and PCM data,
+// using pure-integer Q16 binary-squaring entropy for cross-architecture bit-identity.
 package delta
 
-import "math"
+import "math/bits"
+
+// log2FracQ16[k] = floor(65536 * log2(1 + k/256)) computed via pure integer binary squaring.
+var log2FracQ16 = func() [256]uint16 {
+	var tab [256]uint16
+	for k := range 256 {
+		m := uint64(256+k) << 24 // Q32 value in [1.0, 2.0)
+		var frac uint16
+		for b := 15; b >= 0; b-- {
+			m = (m * m) >> 32
+			if m >= (uint64(2) << 32) {
+				frac |= 1 << uint(b)
+				m >>= 1
+			}
+		}
+		tab[k] = frac
+	}
+	return tab
+}()
+
+func ulog2Q16(x uint32) uint64 {
+	if x <= 1 {
+		return 0
+	}
+	e := uint32(31 - bits.LeadingZeros32(x))
+	var idx, rem uint32
+	if e >= 8 {
+		shift := e - 8
+		idx = (x >> shift) & 0xff
+		if shift > 0 {
+			rem = (x & ((1 << shift) - 1)) << (8 - shift)
+		}
+	} else {
+		idx = (x << (8 - e)) & 0xff
+	}
+	f0 := uint32(log2FracQ16[idx])
+	var f1 uint32 = 65536
+	if idx < 255 {
+		f1 = uint32(log2FracQ16[idx+1])
+	}
+	frac := f0 + (((f1 - f0) * rem) >> 8)
+	return (uint64(e) << 16) + uint64(frac)
+}
+
+// EntropyQ16 computes the first-order Shannon entropy of hist (with sum == total)
+// in Q16 fixed-point bits/byte (65536 == 1.0 bit/byte; max 524288 == 8.0 bits/byte).
+func EntropyQ16(hist *[256]int, total int) uint32 {
+	if total <= 1 {
+		return 0
+	}
+	var sumCLogC uint64
+	for _, c := range hist {
+		if c > 1 {
+			sumCLogC += uint64(c) * ulog2Q16(uint32(c))
+		}
+	}
+	totLog := ulog2Q16(uint32(total))
+	mean := sumCLogC / uint64(total)
+	if mean >= totLog {
+		return 0
+	}
+	return uint32(totLog - mean)
+}
+
+// SampleEntropyQ16 returns the sampled first-order Shannon entropy of sample in Q16 bits/byte.
+func SampleEntropyQ16(sample []byte) uint32 {
+	if len(sample) == 0 {
+		return 0
+	}
+	var h [256]int
+	total := 0
+	addWin := func(s []byte) {
+		for _, b := range s {
+			h[b]++
+		}
+		total += len(s)
+	}
+	if len(sample) <= 16384 {
+		addWin(sample)
+	} else {
+		const w = 4096
+		addWin(sample[:w])
+		addWin(sample[len(sample)/3 : len(sample)/3+w])
+		addWin(sample[2*len(sample)/3 : 2*len(sample)/3+w])
+		addWin(sample[len(sample)-w:])
+	}
+	return EntropyQ16(&h, total)
+}
 
 func zigzagByte(cur, prev byte) byte {
 	d := cur - prev
@@ -18,13 +106,13 @@ func ValidStride(s uint8) bool {
 }
 
 // DetectStride samples 3 windows across src (len >= 1024) and returns the best stride in {1, 2, 3, 4, 8}
-// if ZigZag delta reduces sampled first-order entropy by at least 0.45 bits/byte; otherwise returns 0.
+// if ZigZag delta reduces sampled first-order entropy by at least 0.45 bits/byte (29491 in Q16).
 func DetectStride(src []byte) uint8 {
 	n := len(src)
 	if n < 1024 {
 		return 0
 	}
-	var h [6][256]int // 0=raw, 1=s1, 2=s2, 3=s3, 4=s4, 5=s8
+	var h [6][256]int
 	win := min(2048, (n-16)/3)
 	if win < 256 {
 		return 0
@@ -45,30 +133,19 @@ func DetectStride(src []byte) uint8 {
 		total += win
 	}
 
-	inv := 1.0 / float64(total)
-	entOf := func(hist *[256]int) float64 {
-		var e float64
-		for _, c := range hist {
-			if c > 0 {
-				p := float64(c) * inv
-				e -= p * math.Log2(p)
-			}
-		}
-		return e
-	}
-
-	rawEnt := entOf(&h[0])
+	rawEnt := EntropyQ16(&h[0], total)
 	bestIdx := 0
 	bestEnt := rawEnt
 	strides := [6]uint8{0, 1, 2, 3, 4, 8}
 	for k := 1; k < 6; k++ {
-		e := entOf(&h[k])
+		e := EntropyQ16(&h[k], total)
 		if e < bestEnt {
 			bestEnt = e
 			bestIdx = k
 		}
 	}
-	if bestIdx == 0 || rawEnt-bestEnt < 0.45 {
+	const minGainQ16 = 29491 // 0.45 * 65536
+	if bestIdx == 0 || rawEnt-bestEnt < minGainQ16 {
 		return 0
 	}
 	return strides[bestIdx]

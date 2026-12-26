@@ -958,7 +958,6 @@ func sais_32(text []int32, textMax int, sa, tmp []int32) {
 	tmp[0] = -1
 }
 
-
 func freq_32(text []int32, freq, bucket []int32) []int32 {
 	if freq != nil && freq[0] >= 0 {
 		return freq // already computed
@@ -974,7 +973,6 @@ func freq_32(text []int32, freq, bucket []int32) []int32 {
 	return freq
 }
 
-
 func bucketMin_32(text []int32, freq, bucket []int32) {
 	freq = freq_32(text, freq, bucket)
 	total := int32(0)
@@ -984,7 +982,6 @@ func bucketMin_32(text []int32, freq, bucket []int32) {
 	}
 }
 
-
 func bucketMax_32(text []int32, freq, bucket []int32) {
 	freq = freq_32(text, freq, bucket)
 	total := int32(0)
@@ -993,7 +990,6 @@ func bucketMax_32(text []int32, freq, bucket []int32) {
 		bucket[i] = total
 	}
 }
-
 
 func placeLMS_32(text []int32, sa, freq, bucket []int32) int {
 	bucketMax_32(text, freq, bucket)
@@ -1059,7 +1055,6 @@ func placeLMS_32(text []int32, sa, freq, bucket []int32) int {
 	}
 	return numLMS
 }
-
 
 func induceSubL_32(text []int32, sa, freq, bucket []int32) {
 	// Initialize positions for left side of character buckets.
@@ -1138,7 +1133,6 @@ func induceSubL_32(text []int32, sa, freq, bucket []int32) {
 	}
 }
 
-
 func induceSubS_32(text []int32, sa, freq, bucket []int32) {
 	// Initialize positions for right side of character buckets.
 	bucketMax_32(text, freq, bucket)
@@ -1202,7 +1196,6 @@ func induceSubS_32(text []int32, sa, freq, bucket []int32) {
 	}
 }
 
-
 func length_32(text []int32, sa []int32, numLMS int) {
 	end := 0 // index of current LMS-substring end (0 indicates final LMS-substring)
 
@@ -1249,7 +1242,6 @@ func length_32(text []int32, sa []int32, numLMS int) {
 	}
 }
 
-
 func assignID_32(text []int32, sa []int32, numLMS int) int {
 	id := 0
 	lastLen := int32(-1) // impossible
@@ -1286,7 +1278,6 @@ func assignID_32(text []int32, sa []int32, numLMS int) int {
 	return id
 }
 
-
 func unmap_32(text []int32, sa []int32, numLMS int) {
 	unmap := sa[len(sa)-numLMS:]
 	j := len(unmap)
@@ -1312,7 +1303,6 @@ func unmap_32(text []int32, sa []int32, numLMS int) {
 		sa[i] = unmap[sa[i]]
 	}
 }
-
 
 func expand_32(text []int32, freq, bucket, sa []int32, numLMS int) {
 	bucketMax_32(text, freq, bucket)
@@ -1344,7 +1334,6 @@ func expand_32(text []int32, freq, bucket, sa []int32, numLMS int) {
 		}
 	}
 }
-
 
 func induceL_32(text []int32, sa, freq, bucket []int32) {
 	// Initialize positions for left side of character buckets.
@@ -1406,7 +1395,6 @@ func induceL_32(text []int32, sa, freq, bucket []int32) {
 	}
 }
 
-
 func induceS_32(text []int32, sa, freq, bucket []int32) {
 	// Initialize positions for right side of character buckets.
 	bucketMax_32(text, freq, bucket)
@@ -1450,4 +1438,3 @@ func induceS_32(text []int32, sa, freq, bucket []int32) {
 		sa[b] = int32(k)
 	}
 }
-

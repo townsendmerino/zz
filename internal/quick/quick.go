@@ -1,6 +1,6 @@
-// Package quick implements the high-speed LevelFast (-1) compression codec:
-// a step-skipping, repeat-offset LZ77 parser paired with 4-way interleaved
-// 11-bit canonical table-Huffman coding over columnar token/literal/distance streams.
+// Package quick implements the LevelFast (-1) codec: a 2-way associative 4-byte hash
+// LZ77 match finder with a 3-entry repeat-offset cache and 2-queue length-limited
+// (11-bit) canonical table-Huffman coding over 4-way interleaved symbol streams.
 package quick
 
 import (
@@ -12,14 +12,14 @@ import (
 )
 
 const (
-	MaxBlock    = 2 << 20  // 2 MiB max standalone quick block
-	segmentSize = 256 << 10 // 256 KiB Huffman adaptation segment
+	MaxBlock    = 2 << 20
+	segmentSize = 256 << 10
 	huffMaxBits = 11
-	huffTabSize = 1 << huffMaxBits // 2048 entries (4 KiB L1-resident)
+	huffTabSize = 1 << huffMaxBits
 	huffTabMask = huffTabSize - 1
 	minNewMatch = 4
 	minRepMatch = 3
-	distClasses = 84 // covers distances up to 4 MiB with 2-bit alignment preserved
+	distClasses = 84
 	padSlack    = 16
 )
 
@@ -84,8 +84,24 @@ func AcquireWorkspace() *Workspace {
 	return wsPool.Get().(*Workspace)
 }
 
+func (ws *Workspace) Trim(maxBytes int) {
+	if cap(ws.hashTab)*8 > maxBytes {
+		ws.hashTab = nil
+	}
+	for _, sp := range []*[]byte{
+		&ws.outBuf, &ws.tokens, &ws.litRests, &ws.lenRests,
+		&ws.literals, &ws.distCls, &ws.extraBytes, &ws.huffScratch,
+		&ws.decPad, &ws.decToks, &ws.decLitR, &ws.decLenR, &ws.decLits, &ws.decDCls,
+	} {
+		if cap(*sp) > maxBytes {
+			*sp = nil
+		}
+	}
+}
+
 func ReleaseWorkspace(ws *Workspace) {
 	if ws != nil {
+		ws.Trim(8 << 20)
 		wsPool.Put(ws)
 	}
 }
@@ -161,7 +177,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 		return n, 0
 	}
 
-	// Sort ascending by freq for linear-time 2-queue Huffman tree construction
 	active := syms[:n]
 	slices.SortFunc(active, func(a, b symFreq) int {
 		if c := cmp.Compare(a.freq, b.freq); c != 0 {
@@ -170,7 +185,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 		return cmp.Compare(a.sym, b.sym)
 	})
 
-	// Build parent pointers over 2*n - 1 nodes using two monotone queues (O(n))
 	var parent [512]uint16
 	var leafFreq [256]uint64
 	for i, sf := range active {
@@ -212,7 +226,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 	root := uint16(n + intTail - 1)
 	var depth [512]uint8
 	maxD := uint8(0)
-	// Process internal nodes top-down from root-1 down to 0
 	for nd := int(root) - 1; nd >= n; nd-- {
 		d := depth[parent[nd]] + 1
 		depth[nd] = d
@@ -227,7 +240,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 	}
 
 	if maxD > huffMaxBits {
-		// Clamp to huffMaxBits and rebalance Kraft sum == 2048
 		kraft := 0
 		for i := range n {
 			if rawLen[i] > huffMaxBits {
@@ -235,8 +247,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 			}
 			kraft += 1 << (huffMaxBits - rawLen[i])
 		}
-		// active is sorted ascending (0 = least frequent, n-1 = most frequent)
-		// 1. Reduce excess Kraft weight by lengthening least-frequent symbols first
 		for kraft > huffTabSize {
 			changed := false
 			for i := 0; i < n && kraft > huffTabSize; i++ {
@@ -250,7 +260,6 @@ func buildLimitedLengths(hist *[256]uint32, lengths *[256]uint8) (activeCount in
 				break
 			}
 		}
-		// 2. Fill remaining Kraft slack by shortening most-frequent symbols first
 		for kraft < huffTabSize {
 			for i := n - 1; i >= 0 && kraft < huffTabSize; i-- {
 				if rawLen[i] > 1 {
@@ -355,11 +364,12 @@ func encodeBitSlice(dst []byte, src []byte, codes *[256]uint16, lengths *[256]ui
 }
 
 // encodeHuffStream appends a compressed representation of src to dst:
-//   tag = (len(src) << 2) | mode
-//   mode 0: raw uncompressed bytes
-//   mode 1: single RLE byte (1 byte follows when len(src) > 0)
-//   mode 2: single-stream 11-bit canonical Huffman
-//   mode 3: 4-way interleaved 11-bit canonical Huffman (for len(src) >= 256)
+//
+//	tag = (len(src) << 2) | mode
+//	mode 0: raw uncompressed bytes
+//	mode 1: single RLE byte (1 byte follows when len(src) > 0)
+//	mode 2: single-stream 11-bit canonical Huffman
+//	mode 3: 4-way interleaved 11-bit canonical Huffman (for len(src) >= 256)
 func encodeHuffStream(dst []byte, src []byte, scratch *[]byte) []byte {
 	n := len(src)
 	if n < 32 {
@@ -455,7 +465,6 @@ func decodeSingleBitSlice(padded []byte, start, compLen int, out []byte, tab *[h
 	var nbits uint
 	n := len(out)
 	i := 0
-	// Fast interior path when >= 4 bytes remain in this substream
 	for ; i+2 <= n && p+4 <= end; i += 2 {
 		if nbits < 32 {
 			acc |= uint64(binary.LittleEndian.Uint32(padded[p:])) << nbits
@@ -474,7 +483,6 @@ func decodeSingleBitSlice(padded []byte, start, compLen int, out []byte, tab *[h
 		acc >>= s1
 		nbits -= s1
 	}
-	// Exact bounded tail path (never reads past end, fixes C2!)
 	for ; i < n; i++ {
 		for p < end && nbits <= 56 {
 			acc |= uint64(padded[p]) << nbits
@@ -588,7 +596,6 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 			return out, pos + cLen, true
 		}
 
-		// mode 3: 4-way interleaved 2-symbols-per-refill hot loop (8 Huffman symbols per iteration!)
 		if n < 256 {
 			return nil, pos, false
 		}
@@ -621,7 +628,6 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		var b0, b1, b2, b3 uint
 
 		i := 0
-		// Fast 4-way unrolled interior loop only while >= 4 bytes remain in EVERY substream (fixes C2!)
 		for ; i+2 <= q && p0+4 <= s1Start && p1+4 <= s2Start && p2+4 <= s3Start && p3+4 <= nextAfter; i += 2 {
 			if b0 < 32 {
 				a0 |= uint64(binary.LittleEndian.Uint32(padded[p0:])) << b0
@@ -689,7 +695,6 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 			b3 -= sh3b
 		}
 
-		// Exact bounded tail decode for each of the 4 substreams
 		finishSub := func(curP, endP int, acc uint64, nb uint, dstSub []byte, fromIdx int) bool {
 			for k := fromIdx; k < len(dstSub); k++ {
 				for curP < endP && nb <= 56 {
@@ -744,7 +749,6 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 		defer ReleaseWorkspace(ws)
 	}
 
-	// Dynamic 2-way L1/L2-friendly hash table (up to 32K x 2 entries = 256 KiB L2-resident on 1-2 MiB blocks)
 	tBits := min(15, max(9, bits.Len(uint(n))-2))
 	tSize := 1 << tBits
 	if cap(ws.hashTab) < tSize {
@@ -781,7 +785,6 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 			for s <= sLimit {
 				cv := binary.LittleEndian.Uint64(src[s:])
 
-				// 1. Fast check 3-byte repeat offset rep[0] at s+1 (minRepMatch == 3!)
 				if s+1 >= rep[0] && (uint32(cv>>8)&0xFFFFFF) == (binary.LittleEndian.Uint32(src[s+1-rep[0]:])&0xFFFFFF) {
 					base := s + 1
 					cand := base - rep[0]
@@ -814,7 +817,6 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 					if mh == 15 {
 						lenRests = appendRest(lenRests, uint32(ml-minRepMatch)-15)
 					}
-					// Update 2-way bucket at match start and end-2 for continuity
 					hb := hash4(binary.LittleEndian.Uint32(src[base:]), hashShift)
 					table[hb] = [2]uint32{table[hb][1], uint32(base)}
 					s = base + ml
@@ -826,7 +828,6 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 					continue
 				}
 
-				// 2. Multi-offset 2-way 4-byte hash lookup from single 64-bit load cv (zero extra cache misses!)
 				u0 := uint32(cv)
 				u1 := uint32(cv >> 8)
 				h0 := hash4(u0, hashShift)
@@ -868,19 +869,16 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				}
 
 				if !matched {
-					// Step 2 bytes normally, accelerating cleanly through incompressible runs!
 					s += 2 + ((s - nextEmit) >> 6)
 					continue
 				}
 
 				dist := matchBase - matchCand
-				// Backward extend up to nextEmit!
 				for matchBase > nextEmit && matchCand > 0 && src[matchBase-1] == src[matchCand-1] {
 					matchBase--
 					matchCand--
 				}
 
-				// Forward extend 8 bytes at a time via XOR + TrailingZeros64!
 				ml := 4
 				maxL := segEnd - matchBase
 				for ml+8 <= maxL {
@@ -896,7 +894,6 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				}
 
 			gotMatch:
-				// Skip noisy 4-byte matches > 24 KiB away that cost more bits than 4 literals
 				if ml == 4 && dist > 24576 {
 					s += 2
 					continue
@@ -1141,7 +1138,6 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			if dist >= matLen {
 				copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
 			} else {
-				// Geometric doubling non-overlapping SIMD copy (O(log(matLen/dist)) memcpys!)
 				copied := copy(dst[outPos:outPos+matLen], dst[from:outPos])
 				for copied < matLen {
 					copied += copy(dst[outPos+copied:outPos+matLen], dst[outPos:outPos+copied])

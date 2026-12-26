@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -29,11 +30,22 @@ import (
 )
 
 const (
-	archiveMagic  = "ZARC\x00\x02"
-	maxIndexBytes = 64 << 20
-	maxFilesCount = 1 << 20
-	maxPathLen    = 32768
-	cdcShardSize  = 2 << 20 // Fixed 2 MiB shard ensures deterministic archives across worker counts!
+	archiveMagic      = "ZARC\x00\x02"
+	knownArchiveFlags = uint64(0)
+	maxIndexBytes     = 64 << 20
+	maxFilesCount     = 1 << 20
+	maxPathLen        = 4096
+	maxPathDepth      = 128
+	maxComponentLen   = 255
+	cdcShardSize      = 2 << 20
+	maxEntropyArchQ16 = 520356 // 7.94 * 65536
+	minCDCCopyLen     = 1024
+
+	entryFlagCracked byte = 1 << 0
+	entryFlagExe     byte = 1 << 1
+	entryFlagModTime byte = 1 << 2
+	entryFlagDir     byte = 1 << 3
+	knownEntryFlags  byte = entryFlagCracked | entryFlagExe | entryFlagModTime | entryFlagDir
 
 	laneStored    uint8 = 0
 	laneTextBWT   uint8 = 1
@@ -43,11 +55,21 @@ const (
 	laneQuick     uint8 = 5
 )
 
-// File represents a single file in a multi-file archive.
+// File represents a file or directory in a multi-file archive.
 type File struct {
-	Path string      // Forward-slash relative path inside the archive
-	Data []byte      // Uncompressed file contents
-	Mode fs.FileMode // File permission bits (0 defaults to 0644)
+	Path    string      // Forward-slash relative path inside the archive
+	Data    []byte      // Uncompressed file contents (must be empty when Mode.IsDir())
+	Mode    fs.FileMode // Permission bits and optional fs.ModeDir (0 defaults to 0644)
+	ModTime time.Time   // Optional modification timestamp (UTC Unix seconds preserved)
+}
+
+// ArchiveEntry describes a single entry read from an archive's header index by [ListArchive].
+type ArchiveEntry struct {
+	Path    string
+	Size    int64
+	Mode    fs.FileMode
+	ModTime time.Time
+	CRC32   uint32
 }
 
 type copyExtent struct {
@@ -81,6 +103,8 @@ type archBlockMeta struct {
 	payload     []byte
 }
 
+// Gear-hash FastCDC content-defined chunking (Xia et al., USENIX ATC 2016)
+// partitioned into deterministic 2 MiB shards so archives are bit-identical across worker counts.
 var gearTable = func() [256]uint64 {
 	var t [256]uint64
 	x := uint64(0x9E3779B97F4A7C15)
@@ -117,7 +141,7 @@ type cdcChunk struct {
 
 func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 	const (
-		minChunk = 1024
+		minChunk = minCDCCopyLen
 		avgMask  = (1 << 9) - 1
 		maxChunk = 8192
 	)
@@ -157,9 +181,8 @@ func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyEx
 	if n < 8192 {
 		return stream, nil
 	}
-	const minChunk = 1024
+	const minChunk = minCDCCopyLen
 
-	// Fixed-size 2 MiB shards make FastCDC cutpoints 100% deterministic across worker counts!
 	numShards := (n + cdcShardSize - 1) / cdcShardSize
 	shardChunks := make([][]cdcChunk, numShards)
 	if numShards == 1 || workers <= 1 {
@@ -284,15 +307,42 @@ func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyEx
 	return live, copies
 }
 
-// sanitizeRelPath validates that p is a clean, valid UTF-8, fs.ValidPath-compliant relative path
-// without backslashes, control characters, traversal segments, drive prefixes, or excessive length.
+func isWindowsReservedName(comp string) bool {
+	stem := comp
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	stem = strings.TrimRight(stem, " ")
+	switch len(stem) {
+	case 3:
+		if strings.EqualFold(stem, "CON") || strings.EqualFold(stem, "PRN") ||
+			strings.EqualFold(stem, "AUX") || strings.EqualFold(stem, "NUL") {
+			return true
+		}
+	case 4:
+		p3 := stem[:3]
+		d := stem[3]
+		if (strings.EqualFold(p3, "COM") || strings.EqualFold(p3, "LPT")) && d >= '1' && d <= '9' {
+			return true
+		}
+	case 5:
+		p3 := stem[:3]
+		suf := stem[3:]
+		if (strings.EqualFold(p3, "COM") || strings.EqualFold(p3, "LPT")) &&
+			(suf == "\u00b9" || suf == "\u00b2" || suf == "\u00b3") {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeRelPath(p string) (string, error) {
 	if p == "" || len(p) > maxPathLen || !utf8.ValidString(p) {
 		return "", fmt.Errorf("%w: invalid path %q", ErrCorrupt, p)
 	}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
-		if c < 0x20 || c == 0x7f || c == '\\' {
+		if c < 0x20 || c == 0x7f || c == '\\' || c == ':' {
 			return "", fmt.Errorf("%w: unsafe character in path %q", ErrCorrupt, p)
 		}
 	}
@@ -300,12 +350,24 @@ func sanitizeRelPath(p string) (string, error) {
 		return "", fmt.Errorf("%w: invalid path %q", ErrCorrupt, p)
 	}
 	clean := path.Clean(p)
-	if clean == "." || !fs.ValidPath(clean) {
+	if clean != p || clean == "." || !fs.ValidPath(clean) {
 		return "", fmt.Errorf("%w: path traversal or non-canonical path rejected: %q", ErrCorrupt, p)
 	}
-	// Reject Windows drive letters, alternate data streams (a:b), and reserved device names on all platforms
-	if strings.ContainsRune(clean, ':') {
-		return "", fmt.Errorf("%w: colon not permitted in archive path %q", ErrCorrupt, p)
+	depth := 0
+	start := 0
+	for i := 0; i <= len(clean); i++ {
+		if i == len(clean) || clean[i] == '/' {
+			comp := clean[start:i]
+			depth++
+			if len(comp) == 0 || len(comp) > maxComponentLen || depth > maxPathDepth {
+				return "", fmt.Errorf("%w: path depth or component length exceeded: %q", ErrCorrupt, p)
+			}
+			last := comp[len(comp)-1]
+			if last == ' ' || last == '.' || isWindowsReservedName(comp) {
+				return "", fmt.Errorf("%w: non-portable path component %q in %q", ErrCorrupt, comp, p)
+			}
+			start = i + 1
+		}
 	}
 	if _, err := filepath.Localize(clean); err != nil {
 		return "", fmt.Errorf("%w: non-localizable path %q: %v", ErrCorrupt, p, err)
@@ -313,23 +375,75 @@ func sanitizeRelPath(p string) (string, error) {
 	return clean, nil
 }
 
-// validatePathSet rejects duplicate paths and file-vs-directory prefix collisions (e.g. "a" and "a/b").
-func validatePathSet(paths []string) error {
+type pathKind struct {
+	path  string
+	isDir bool
+}
+
+// compareSlashFirst orders '/' below every other byte so "a" immediately precedes "a/b"
+// even when siblings like "a.txt" or "a-" are present.
+func compareSlashFirst(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca == '/' {
+			return -1
+		}
+		if cb == '/' {
+			return 1
+		}
+		if ca < cb {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+func validateEntryPaths(paths []string, isDir []bool) error {
 	if len(paths) <= 1 {
 		return nil
 	}
-	sorted := slices.Clone(paths)
-	slices.Sort(sorted)
-	for i := 1; i < len(sorted); i++ {
-		prev, cur := sorted[i-1], sorted[i]
-		if prev == cur {
-			return fmt.Errorf("%w: duplicate archive path %q", ErrCorrupt, cur)
-		}
-		if len(cur) > len(prev) && cur[len(prev)] == '/' && strings.HasPrefix(cur, prev) {
-			return fmt.Errorf("%w: conflicting file and directory path %q vs %q", ErrCorrupt, prev, cur)
+	items := make([]pathKind, len(paths))
+	for i := range paths {
+		items[i] = pathKind{path: paths[i], isDir: isDir[i]}
+	}
+	slices.SortFunc(items, func(a, b pathKind) int {
+		return compareSlashFirst(a.path, b.path)
+	})
+	for i := 1; i < len(items); i++ {
+		if items[i-1].path == items[i].path {
+			return fmt.Errorf("%w: duplicate archive path %q", ErrCorrupt, items[i].path)
 		}
 	}
+	var stack []pathKind
+	for _, it := range items {
+		for len(stack) > 0 {
+			top := stack[len(stack)-1]
+			if len(it.path) > len(top.path) && it.path[len(top.path)] == '/' && strings.HasPrefix(it.path, top.path) {
+				if !top.isDir {
+					return fmt.Errorf("%w: conflicting file and directory path %q vs %q", ErrCorrupt, top.path, it.path)
+				}
+				break
+			}
+			stack = stack[:len(stack)-1]
+		}
+		stack = append(stack, it)
+	}
 	return nil
+}
+
+func encodeUnixSeconds(t time.Time) uint64 {
+	sec := t.Unix()
+	return uint64(sec<<1) ^ uint64(sec>>63)
+}
+
+func decodeUnixSeconds(v uint64) time.Time {
+	sec := int64(v>>1) ^ -int64(v&1)
+	return time.Unix(sec, 0).UTC()
 }
 
 func fileCategoryOrder(p string) int {
@@ -359,17 +473,30 @@ func getUvar(r *bytes.Reader) (uint64, bool) {
 	return v, err == nil
 }
 
-func saturatedLimit(maxMem int64) int64 {
-	const extra = int64(maxIndexBytes + 4096)
-	if maxMem > math.MaxInt64-extra {
-		return math.MaxInt64
+func satAddU64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
 	}
-	return maxMem + extra
+	return a + b
+}
+
+func effectiveIndexCap(maxMem int64) uint64 {
+	return min(uint64(maxIndexBytes), satAddU64(uint64(maxMem), 256<<10))
+}
+
+func maxSafeAllocUint64() uint64 {
+	const cap32 = uint64(math.MaxUint32)
+	maxInt := uint64(math.MaxInt - 1024)
+	return min(cap32, maxInt)
 }
 
 // PackFiles compresses a slice of [File] entries into a content-aware multi-file archive written to w.
 func PackFiles(w io.Writer, files []File, opts ...Option) error {
-	data, err := packArchiveBytes(files, applyOptions(opts))
+	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+	data, err := packArchiveBytes(files, cfg)
 	if err != nil {
 		return err
 	}
@@ -377,24 +504,131 @@ func PackFiles(w io.Writer, files []File, opts ...Option) error {
 	return err
 }
 
+// UnpackBytes verifies and decompresses an in-memory multi-file archive without copying the input slice.
+func UnpackBytes(archive []byte, opts ...Option) ([]File, error) {
+	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	return unpackArchiveBytes(archive, cfg)
+}
+
 // UnpackFiles reads and verifies a multi-file archive from r and returns its restored [File] entries.
 func UnpackFiles(r io.Reader, opts ...Option) ([]File, error) {
 	cfg := applyOptions(opts)
-	lim := saturatedLimit(cfg.maxMemory)
-	lr := io.LimitReader(r, lim)
-	data, err := io.ReadAll(lr)
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	var hdr [19]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ErrCorrupt
+		}
+		return nil, err
+	}
+	if string(hdr[:6]) != archiveMagic {
+		return nil, ErrCorrupt
+	}
+	rawIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[7:11]))
+	compIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[11:15]))
+	idxCap := effectiveIndexCap(cfg.maxMemory)
+	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes {
+		return nil, ErrCorrupt
+	}
+	if rawIdxLenU > idxCap || compIdxLenU > idxCap {
+		return nil, ErrLimitExceeded
+	}
+
+	remCap := uint64(math.MaxInt - 1024)
+	if allowed := satAddU64(uint64(cfg.maxMemory), idxCap+4096); allowed < remCap {
+		remCap = allowed
+	}
+	readCap := int64(remCap)
+	if readCap < math.MaxInt64 {
+		readCap++
+	}
+	rest, err := io.ReadAll(io.LimitReader(r, readCap))
 	if err != nil {
 		return nil, err
 	}
+	if uint64(len(rest)) > remCap {
+		return nil, ErrLimitExceeded
+	}
+	data := make([]byte, 19+len(rest))
+	copy(data[:19], hdr[:])
+	copy(data[19:], rest)
 	return unpackArchiveBytes(data, cfg)
 }
 
-// PackDir scans root (a single regular file or directory tree of regular files), groups files by
-// content similarity, and writes a compressed archive to w. Symlinks inside directories are skipped
-// so archives never follow untrusted links outside root.
+// ListArchive reads and verifies only the archive header and entry index from r without
+// reading or decompressing payload data blocks.
+func ListArchive(r io.Reader, opts ...Option) ([]ArchiveEntry, error) {
+	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	var hdr [19]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ErrCorrupt
+		}
+		return nil, err
+	}
+	if string(hdr[:6]) != archiveMagic {
+		return nil, ErrCorrupt
+	}
+	idxFlag := hdr[6]
+	rawIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[7:11]))
+	compIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[11:15]))
+	wantIdxCRC := binary.LittleEndian.Uint32(hdr[15:19])
+	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes {
+		return nil, ErrCorrupt
+	}
+	idxCap := effectiveIndexCap(cfg.maxMemory)
+	if rawIdxLenU > idxCap || compIdxLenU > idxCap {
+		return nil, ErrLimitExceeded
+	}
+	compIdx, err := readSliceBounded(r, int(compIdxLenU))
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ErrCorrupt
+		}
+		return nil, err
+	}
+	if checksum32(compIdx) != wantIdxCRC {
+		return nil, ErrChecksum
+	}
+	rawIndex, err := decodeIndexPayload(idxFlag, compIdx, int(rawIdxLenU))
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := parseArchiveIndex(rawIndex, cfg, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ArchiveEntry, len(parsed.entries))
+	for i, e := range parsed.entries {
+		out[i] = ArchiveEntry{
+			Path:    e.path,
+			Size:    int64(e.size),
+			Mode:    e.mode,
+			ModTime: e.modTime,
+			CRC32:   e.crc,
+		}
+	}
+	return out, nil
+}
+
+// PackDir scans root (a single regular file or directory tree), preserves file and directory
+// permissions, modification timestamps, and empty subdirectories, groups files by content
+// similarity, and writes a compressed archive to w. Symlinks and special files inside
+// directories are skipped; all directory reads are confined to root via [os.Root].
 func PackDir(w io.Writer, root string, opts ...Option) error {
 	cfg := applyOptions(opts)
-	files, err := loadDirFiles(root, cfg.workers, cfg.maxMemory)
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+	files, err := loadDirFiles(root, &cfg)
 	if err != nil {
 		return err
 	}
@@ -406,66 +640,134 @@ func PackDir(w io.Writer, root string, opts ...Option) error {
 	return err
 }
 
-// UnpackDir reads and verifies a multi-file archive from r and writes all files safely under destDir
-// using kernel-confined [os.Root] operations so no path or symlink can escape destDir.
+// ExtractDir writes verified [File] entries safely under destDir using kernel-confined [os.Root]
+// handles so no path or symlink can escape destDir.
+func ExtractDir(destDir string, files []File, opts ...Option) error {
+	cfg := applyOptions(opts)
+	return writeDirFiles(destDir, files, &cfg)
+}
+
+// UnpackDir reads and verifies a multi-file archive from r and extracts all directories and files
+// safely under destDir using kernel-confined [os.Root] handles.
 func UnpackDir(r io.Reader, destDir string, opts ...Option) error {
 	cfg := applyOptions(opts)
 	files, err := UnpackFiles(r, opts...)
 	if err != nil {
 		return err
 	}
-	return writeDirFiles(destDir, files, cfg.workers)
+	return writeDirFiles(destDir, files, &cfg)
 }
 
-func loadDirFiles(root string, workers int, maxBytes int64) ([]File, error) {
+func readRegularCapped(f *os.File, budget *atomic.Int64, safeMax uint64) ([]byte, fs.FileInfo, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: non-regular file %q", ErrCorrupt, fi.Name())
+	}
+	rem := budget.Load()
+	if rem < 0 || fi.Size() > rem || uint64(fi.Size()) > safeMax {
+		return nil, nil, ErrLimitExceeded
+	}
+	readLim := min(uint64(rem), safeMax)
+	lr := io.LimitReader(f, int64(readLim)+1)
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if uint64(len(b)) > readLim || budget.Add(-int64(len(b))) < 0 {
+		return nil, nil, ErrLimitExceeded
+	}
+	return b, fi, nil
+}
+
+func loadDirFiles(root string, cfg *config) ([]File, error) {
 	resolved, err := filepath.EvalSymlinks(root)
 	if err == nil {
 		root = resolved
 	}
-	info, err := os.Stat(root)
+	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, err
 	}
+	safeMax := maxSafeAllocUint64()
 	if !info.IsDir() {
-		if info.Size() > maxBytes || uint64(info.Size()) > math.MaxUint32 {
-			return nil, ErrLimitExceeded
-		}
-		b, err := os.ReadFile(root)
+		f, err := os.Open(root)
 		if err != nil {
 			return nil, err
 		}
-		return []File{{Path: filepath.Base(root), Data: b, Mode: info.Mode().Perm()}}, nil
+		defer f.Close()
+		var budget atomic.Int64
+		budget.Store(cfg.maxMemory)
+		b, fi, err := readRegularCapped(f, &budget, safeMax)
+		if err != nil {
+			return nil, err
+		}
+		return []File{{
+			Path:    filepath.Base(root),
+			Data:    b,
+			Mode:    fi.Mode().Perm(),
+			ModTime: fi.ModTime().UTC().Truncate(time.Second),
+		}}, nil
 	}
 
-	type pathItem struct {
-		rel  string
-		mode fs.FileMode
-		size int64
+	osRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
 	}
-	var items []pathItem
-	var totalSize int64
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	defer osRoot.Close()
+
+	type pathItem struct {
+		rel     string
+		mode    fs.FileMode
+		modTime time.Time
+		size    int64
+	}
+	var fileItems []pathItem
+	var dirEntries []File
+	var walkTotal int64
+
+	err = fs.WalkDir(osRoot.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.Type().IsRegular() {
-			// Skip temporary .zz-tmp-* files if an archive is being created inside root
-			if strings.HasPrefix(d.Name(), ".zz-tmp-") {
-				return nil
-			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return err
-			}
+		if err := cfg.ctxErr(); err != nil {
+			return err
+		}
+		if p == "." {
+			return nil
+		}
+		if len(fileItems)+len(dirEntries) >= maxFilesCount {
+			return ErrLimitExceeded
+		}
+		if d.IsDir() {
 			fi, err := d.Info()
 			if err != nil {
 				return err
 			}
-			if uint64(fi.Size()) > math.MaxUint32 || fi.Size() > maxBytes-totalSize {
+			dirEntries = append(dirEntries, File{
+				Path:    p,
+				Mode:    fs.ModeDir | fi.Mode().Perm(),
+				ModTime: fi.ModTime().UTC().Truncate(time.Second),
+			})
+			return nil
+		}
+		if d.Type().IsRegular() {
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if uint64(fi.Size()) > safeMax || fi.Size() > cfg.maxMemory-walkTotal {
 				return ErrLimitExceeded
 			}
-			totalSize += fi.Size()
-			items = append(items, pathItem{rel: filepath.ToSlash(rel), mode: fi.Mode().Perm(), size: fi.Size()})
+			walkTotal += fi.Size()
+			fileItems = append(fileItems, pathItem{
+				rel:     p,
+				mode:    fi.Mode().Perm(),
+				modTime: fi.ModTime().UTC().Truncate(time.Second),
+				size:    fi.Size(),
+			})
 		}
 		return nil
 	})
@@ -473,7 +775,7 @@ func loadDirFiles(root string, workers int, maxBytes int64) ([]File, error) {
 		return nil, err
 	}
 
-	slices.SortFunc(items, func(a, b pathItem) int {
+	slices.SortFunc(fileItems, func(a, b pathItem) int {
 		ca, cb := fileCategoryOrder(a.rel), fileCategoryOrder(b.rel)
 		if ca != cb {
 			return cmp.Compare(ca, cb)
@@ -485,64 +787,112 @@ func loadDirFiles(root string, workers int, maxBytes int64) ([]File, error) {
 		return cmp.Compare(a.rel, b.rel)
 	})
 
-	files := make([]File, len(items))
-	nW := min(workers*2, max(1, len(items)))
-	idxCh := make(chan int, len(items))
-	for i := range items {
-		idxCh <- i
-	}
-	close(idxCh)
+	files := make([]File, len(fileItems), len(fileItems)+len(dirEntries))
+	if len(fileItems) > 0 {
+		var budget atomic.Int64
+		budget.Store(cfg.maxMemory)
 
-	var readErr error
-	var errOnce sync.Once
-	var wg sync.WaitGroup
-	wg.Add(nW)
-	for range nW {
-		go func() {
-			defer wg.Done()
-			for idx := range idxCh {
-				full := filepath.Join(root, filepath.FromSlash(items[idx].rel))
-				b, err := os.ReadFile(full)
-				if err != nil {
-					errOnce.Do(func() { readErr = err })
-					return
+		nW := min(cfg.workers*2, len(fileItems))
+		idxCh := make(chan int, len(fileItems))
+		for i := range fileItems {
+			idxCh <- i
+		}
+		close(idxCh)
+
+		var readErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				for idx := range idxCh {
+					if err := cfg.ctxErr(); err != nil {
+						errOnce.Do(func() { readErr = err })
+						return
+					}
+					it := fileItems[idx]
+					f, err := osRoot.Open(filepath.FromSlash(it.rel))
+					if err != nil {
+						errOnce.Do(func() { readErr = err })
+						return
+					}
+					b, fi, err := readRegularCapped(f, &budget, safeMax)
+					_ = f.Close()
+					if err != nil {
+						errOnce.Do(func() { readErr = err })
+						return
+					}
+					files[idx] = File{
+						Path:    it.rel,
+						Data:    b,
+						Mode:    fi.Mode().Perm(),
+						ModTime: fi.ModTime().UTC().Truncate(time.Second),
+					}
 				}
-				files[idx] = File{Path: items[idx].rel, Data: b, Mode: items[idx].mode}
-			}
-		}()
+			}()
+		}
+		wg.Wait()
+		if readErr != nil {
+			return nil, readErr
+		}
 	}
-	wg.Wait()
-	if readErr != nil {
-		return nil, readErr
-	}
+	files = append(files, dirEntries...)
 	return files, nil
 }
 
-func writeDirFiles(destDir string, files []File, workers int) error {
+func writeDirFiles(destDir string, files []File, cfg *config) error {
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return err
 	}
-	// Kernel-level symlink-confined root handle (fixes C6 race-free across all path depths!)
 	root, err := os.OpenRoot(destDir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 
-	dirs := make(map[string]struct{}, len(files)/4+1)
+	dirs := make(map[string]fs.FileMode, len(files)/4+1)
+	explicitDir := make(map[string]bool)
+	dirTimes := make(map[string]time.Time)
 	cleanPaths := make([]string, len(files))
+	isDirFlags := make([]bool, len(files))
+
+	addAncestors := func(slashDir string) {
+		for cur := slashDir; cur != "." && cur != "/"; cur = path.Dir(cur) {
+			loc := filepath.FromSlash(cur)
+			if _, exists := dirs[loc]; !exists {
+				dirs[loc] = 0755
+			}
+		}
+	}
+
 	for i, f := range files {
 		cp, err := sanitizeRelPath(f.Path)
 		if err != nil {
 			return err
 		}
 		cleanPaths[i] = cp
-		d := filepath.Dir(filepath.FromSlash(cp))
-		if d != "." {
-			dirs[d] = struct{}{}
+		isDirFlags[i] = f.Mode.IsDir()
+		if f.Mode.IsDir() {
+			addAncestors(path.Dir(cp))
+			loc := filepath.FromSlash(cp)
+			perm := f.Mode.Perm()
+			if perm == 0 {
+				perm = 0755
+			}
+			dirs[loc] = perm
+			explicitDir[loc] = true
+			if !f.ModTime.IsZero() {
+				dirTimes[loc] = f.ModTime
+			}
+		} else {
+			addAncestors(path.Dir(cp))
 		}
 	}
-	if err := validatePathSet(cleanPaths); err != nil {
+	if err := validateEntryPaths(cleanPaths, isDirFlags); err != nil {
 		return err
 	}
 
@@ -552,54 +902,124 @@ func writeDirFiles(destDir string, files []File, workers int) error {
 	}
 	slices.Sort(dirList)
 	for _, d := range dirList {
-		if fi, err := root.Lstat(d); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
-			return fmt.Errorf("%w: refusing to traverse symlink directory %q", ErrCorrupt, d)
+		workPerm := (dirs[d] & 0777) | 0700
+		if fi, err := root.Lstat(d); err == nil {
+			if (fi.Mode() & os.ModeSymlink) != 0 {
+				return fmt.Errorf("%w: refusing to traverse symlink directory %q", ErrCorrupt, d)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%w: destination path %q exists and is not a directory", ErrCorrupt, d)
+			}
+			if (fi.Mode().Perm() & 0700) != 0700 {
+				_ = root.Chmod(d, workPerm)
+			}
+			continue
 		}
-		if err := root.MkdirAll(d, 0755); err != nil {
+		if err := root.Mkdir(d, workPerm); err != nil {
 			return err
 		}
 	}
 
-	ch := make(chan int, len(files))
-	for i := range files {
-		ch <- i
+	var regIndices []int
+	for i, f := range files {
+		if !f.Mode.IsDir() {
+			regIndices = append(regIndices, i)
+		}
 	}
-	close(ch)
 
-	var writeErr error
-	var errOnce sync.Once
-	var wg sync.WaitGroup
-	nW := min(workers*2, max(1, len(files)))
-	wg.Add(nW)
-	for range nW {
-		go func() {
-			defer wg.Done()
-			for i := range ch {
-				relLocal := filepath.FromSlash(cleanPaths[i])
-				if fi, err := root.Lstat(relLocal); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
-					errOnce.Do(func() { writeErr = fmt.Errorf("%w: refusing to overwrite symlink %q", ErrCorrupt, relLocal) })
-					return
-				}
-				perm := files[i].Mode.Perm()
-				if perm == 0 {
-					perm = 0644
-				}
-				if err := root.WriteFile(relLocal, files[i].Data, perm); err != nil {
-					errOnce.Do(func() { writeErr = err })
-					return
-				}
+	// Serial pre-pass removes pre-existing regular files so parallel O_CREATE|O_EXCL workers
+	// never race or silently lose files on case-insensitive or Unicode-normalizing filesystems.
+	for _, i := range regIndices {
+		relLocal := filepath.FromSlash(cleanPaths[i])
+		if fi, err := root.Lstat(relLocal); err == nil {
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("%w: refusing to overwrite non-regular file %q", ErrCorrupt, relLocal)
 			}
-		}()
+			if err := root.Remove(relLocal); err != nil {
+				return err
+			}
+		}
 	}
-	wg.Wait()
-	return writeErr
+
+	if len(regIndices) > 0 {
+		ch := make(chan int, len(regIndices))
+		for _, idx := range regIndices {
+			ch <- idx
+		}
+		close(ch)
+
+		var writeErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		nW := min(cfg.workers*2, len(regIndices))
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					if err := cfg.ctxErr(); err != nil {
+						errOnce.Do(func() { writeErr = err })
+						return
+					}
+					relLocal := filepath.FromSlash(cleanPaths[i])
+					perm := files[i].Mode.Perm()
+					if perm == 0 {
+						perm = 0644
+					}
+					outF, err := root.OpenFile(relLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+					if err != nil {
+						errOnce.Do(func() {
+							if os.IsExist(err) {
+								writeErr = fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, cleanPaths[i], err)
+							} else {
+								writeErr = err
+							}
+						})
+						return
+					}
+					_, wErr := outF.Write(files[i].Data)
+					cErr := outF.Close()
+					if wErr != nil {
+						errOnce.Do(func() { writeErr = wErr })
+						return
+					}
+					if cErr != nil {
+						errOnce.Do(func() { writeErr = cErr })
+						return
+					}
+					if !files[i].ModTime.IsZero() {
+						_ = root.Chtimes(relLocal, files[i].ModTime, files[i].ModTime)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if writeErr != nil {
+			return writeErr
+		}
+	}
+
+	for i := len(dirList) - 1; i >= 0; i-- {
+		d := dirList[i]
+		finalPerm := dirs[d] & 0777
+		workPerm := finalPerm | 0700
+		if explicitDir[d] || finalPerm != workPerm {
+			_ = root.Chmod(d, finalPerm)
+		}
+		if mt, ok := dirTimes[d]; ok {
+			_ = root.Chtimes(d, mt, mt)
+		}
+	}
+	return nil
 }
 
 func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	if len(files) > maxFilesCount {
 		return nil, fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
 	}
+	safeMax := maxSafeAllocUint64()
 	cleanRel := make([]string, len(files))
+	isDirFlags := make([]bool, len(files))
 	var rawInputSum int64
 	for i, f := range files {
 		cp, err := sanitizeRelPath(f.Path)
@@ -607,12 +1027,16 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 			return nil, err
 		}
 		cleanRel[i] = cp
-		if uint64(len(f.Data)) > math.MaxUint32 || int64(len(f.Data)) > cfg.maxMemory-rawInputSum {
+		isDirFlags[i] = f.Mode.IsDir()
+		if f.Mode.IsDir() && len(f.Data) != 0 {
+			return nil, fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
+		}
+		if uint64(len(f.Data)) > safeMax || int64(len(f.Data)) > cfg.maxMemory-rawInputSum {
 			return nil, fmt.Errorf("%w: input exceeds memory or 4 GiB file limit", ErrLimitExceeded)
 		}
 		rawInputSum += int64(len(f.Data))
 	}
-	if err := validatePathSet(cleanRel); err != nil {
+	if err := validateEntryPaths(cleanRel, isDirFlags); err != nil {
 		return nil, err
 	}
 
@@ -621,44 +1045,77 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		ok bool
 	}
 	cracked := make([]crackedItem, len(files))
-	if cfg.openZips {
-		var usedExtra atomic.Int64
-		maxExtra := cfg.maxMemory - rawInputSum
-		var wg sync.WaitGroup
-		ch := make(chan int, len(files))
-		for i, f := range files {
-			if len(f.Data) >= 128 && binary.LittleEndian.Uint32(f.Data[:4]) == 0x04034b50 {
-				ch <- i
-			}
+	if cfg.openZips && len(files) > 0 {
+		remBudget := cfg.maxMemory - rawInputSum
+		type zipPlan struct {
+			idx    int
+			rawCap int64
 		}
-		close(ch)
-		wCnt := min(cfg.workers, max(1, len(files)))
-		wg.Add(wCnt)
-		for range wCnt {
-			go func() {
-				defer wg.Done()
-				for i := range ch {
-					rem := maxExtra - usedExtra.Load()
-					if rem <= int64(len(files[i].Data)) {
-						continue
-					}
-					if oz, ok := deflate.TryOpenZip(files[i].Data, rem); ok {
-						added := int64(len(oz.RawData)) + int64(len(oz.Skeleton)) + int64(len(oz.Notes)) - int64(len(files[i].Data))
-						if usedExtra.Add(added) <= maxExtra {
-							cracked[i] = crackedItem{oz: oz, ok: true}
-						} else {
-							usedExtra.Add(-added)
+		var plans []zipPlan
+		var maxPeakTransient int64
+		var retainedSum int64
+		for i, f := range files {
+			if f.Mode.IsDir() || len(f.Data) < 128 || binary.LittleEndian.Uint32(f.Data[:4]) != 0x04034b50 {
+				continue
+			}
+			avail := remBudget - retainedSum
+			if avail <= int64(len(f.Data)) {
+				continue
+			}
+			rawCap, peak := deflate.EstimateZipRawBytes(f.Data, avail)
+			if rawCap <= 0 {
+				continue
+			}
+			// Ensure retained RawData + concurrent worker transient tokenEv slices fit within remBudget.
+			transient := peak - rawCap
+			if retainedSum+rawCap+transient > remBudget {
+				continue
+			}
+			retainedSum += rawCap
+			if transient > maxPeakTransient {
+				maxPeakTransient = transient
+			}
+			plans = append(plans, zipPlan{idx: i, rawCap: rawCap})
+		}
+
+		if len(plans) > 0 {
+			wCnt := min(cfg.workers, len(plans))
+			if maxPeakTransient > 0 && retainedSum+int64(wCnt)*maxPeakTransient > remBudget {
+				availForWorkers := max(int64(0), remBudget-retainedSum)
+				wCnt = max(1, min(wCnt, int(availForWorkers/maxPeakTransient)))
+			}
+			ch := make(chan zipPlan, len(plans))
+			for _, pl := range plans {
+				ch <- pl
+			}
+			close(ch)
+			var wg sync.WaitGroup
+			wg.Add(wCnt)
+			for range wCnt {
+				go func() {
+					defer wg.Done()
+					for pl := range ch {
+						if cfg.ctxErr() != nil {
+							return
+						}
+						if oz, ok := deflate.TryOpenZip(files[pl.idx].Data, pl.rawCap); ok {
+							cracked[pl.idx] = crackedItem{oz: oz, ok: true}
 						}
 					}
-				}
-			}()
+				}()
+			}
+			wg.Wait()
+			if err := cfg.ctxErr(); err != nil {
+				return nil, err
+			}
 		}
-		wg.Wait()
 	}
 
 	type fileEntry struct {
 		path      string
 		mode      uint32
+		isDir     bool
+		modTime   time.Time
 		isCracked bool
 		streamOff uint64
 		size      uint32
@@ -667,25 +1124,38 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	}
 	entries := make([]fileEntry, len(files))
 	preFiltered := make([][]byte, len(files))
-	{
+	if len(files) > 0 {
 		var fwg sync.WaitGroup
 		fCh := make(chan int, len(files))
 		for i := range files {
 			fCh <- i
 		}
 		close(fCh)
-		wCnt := min(cfg.workers, max(1, len(files)))
+		wCnt := min(cfg.workers, len(files))
 		fwg.Add(wCnt)
 		for range wCnt {
 			go func() {
 				defer fwg.Done()
 				for i := range fCh {
-					entries[i].crc = checksum32(files[i].Data)
+					isDir := files[i].Mode.IsDir()
+					entries[i].isDir = isDir
+					if !files[i].ModTime.IsZero() {
+						entries[i].modTime = files[i].ModTime.UTC().Truncate(time.Second)
+					}
 					perm := uint32(files[i].Mode.Perm())
 					if perm == 0 {
-						perm = 0644
+						if isDir {
+							perm = 0755
+						} else {
+							perm = 0644
+						}
 					}
 					entries[i].mode = perm
+					if isDir {
+						entries[i].crc = checksum32(nil)
+						continue
+					}
+					entries[i].crc = checksum32(files[i].Data)
 					if !cracked[i].ok && len(files[i].Data) >= 64 {
 						m32 := binary.LittleEndian.Uint32(files[i].Data[:4])
 						m16 := binary.LittleEndian.Uint16(files[i].Data[:2])
@@ -707,6 +1177,9 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 	var totalVirtual int64
 	for i, f := range files {
+		if f.Mode.IsDir() {
+			continue
+		}
 		if cracked[i].ok {
 			oz := cracked[i].oz
 			totalVirtual += int64(len(oz.RawData)) + int64(len(oz.Skeleton)) + int64(len(oz.Notes))
@@ -714,12 +1187,16 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 			totalVirtual += int64(len(f.Data))
 		}
 	}
-	if totalVirtual > cfg.maxMemory || totalVirtual > int64(math.MaxInt-1024) {
+	if totalVirtual > cfg.maxMemory || uint64(totalVirtual) > safeMax {
 		return nil, fmt.Errorf("%w: expanded stream (%d bytes) exceeds maxMemory", ErrLimitExceeded, totalVirtual)
 	}
 
 	var textOrder, exeOrder, binOrder []int
 	for i, f := range files {
+		if f.Mode.IsDir() {
+			entries[i].path = cleanRel[i]
+			continue
+		}
 		if cracked[i].ok {
 			continue
 		}
@@ -736,7 +1213,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	var exeStreamStart, exeStreamEnd int
 	var recipes []zipRecipe
 
-	if len(files) == 1 && !cracked[0].ok && preFiltered[0] == nil {
+	if len(files) == 1 && !files[0].Mode.IsDir() && !cracked[0].ok && preFiltered[0] == nil {
 		stream = files[0].Data
 		entries[0].path = cleanRel[0]
 		entries[0].isCracked = false
@@ -885,188 +1362,200 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	}
 
 	metas := make([]archBlockMeta, len(rawBlocks))
-	jobCh := make(chan rawBlock, len(rawBlocks))
-	for _, rb := range rawBlocks {
-		jobCh <- rb
-	}
-	close(jobCh)
+	if len(rawBlocks) > 0 {
+		jobCh := make(chan rawBlock, len(rawBlocks))
+		for _, rb := range rawBlocks {
+			jobCh <- rb
+		}
+		close(jobCh)
 
-	effort := cfg.level
-	var wg sync.WaitGroup
-	nWorkers := min(cfg.workers, max(1, len(rawBlocks)))
-	wg.Add(nWorkers)
-	for range nWorkers {
-		go func() {
-			defer wg.Done()
-			ws := acquireLaneWS()
-			defer releaseLaneWS(ws)
+		var ctxErr error
+		var errOnce sync.Once
+		effort := cfg.level
+		var wg sync.WaitGroup
+		nWorkers := min(cfg.workers, len(rawBlocks))
+		wg.Add(nWorkers)
+		for range nWorkers {
+			go func() {
+				defer wg.Done()
+				ws := acquireLaneWS()
+				defer releaseLaneWS(ws)
 
-			for rb := range jobCh {
-				chunk := rb.data
-				var bm archBlockMeta
-				bm.rawLen = uint32(len(chunk))
-				bm.crc = checksum32(chunk)
-
-				if effort == LevelFast {
-					work := chunk
-					var spans []exe.CodeSpan
-					var ds uint8
-					if !rb.alreadyExeFilt && !rb.isText {
-						spans = exe.DetectSpans(chunk)
-						if len(spans) > 0 {
-							ws.filtBuf = append(ws.filtBuf[:0], chunk...)
-							exe.FilterForward(ws.filtBuf, spans)
-							work = ws.filtBuf
-						} else if d := delta.DetectStride(chunk); d != 0 {
-							ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], d)
-							work = ws.filtBuf
-							ds = d
-						}
+				for rb := range jobCh {
+					if err := cfg.ctxErr(); err != nil {
+						errOnce.Do(func() { ctxErr = err })
+						return
 					}
-					if shannonEntropy(work) <= 7.94 {
-						comp := quick.Encode(work, &ws.quickWS)
-						if len(comp) > 0 && len(comp) < len(chunk) {
-							bm.lane = laneQuick
-							bm.spans = spans
-							bm.deltaStride = ds
-							bm.payload = comp
-							metas[rb.idx] = bm
-							continue
-						}
-					}
-					bm.lane = laneStored
-					bm.payload = chunk
-					metas[rb.idx] = bm
-					continue
-				}
+					chunk := rb.data
+					var bm archBlockMeta
+					bm.rawLen = uint32(len(chunk))
+					bm.crc = checksum32(chunk)
 
-				if !rb.alreadyExeFilt && !rb.isText {
-					spans := exe.DetectSpans(chunk)
-					if len(spans) > 0 {
-						ws.filtBuf = append(ws.filtBuf[:0], chunk...)
-						exe.FilterForward(ws.filtBuf, spans)
-						comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
-						if len(comp) > 0 && len(comp) < len(chunk) {
-							bm.lane = laneExe
-							bm.spans = spans
-							bm.payload = comp
-							metas[rb.idx] = bm
-							continue
+					if effort == LevelFast {
+						work := chunk
+						var spans []exe.CodeSpan
+						var ds uint8
+						if !rb.alreadyExeFilt && !rb.isText {
+							spans = exe.DetectSpans(chunk)
+							if len(spans) > 0 {
+								ws.filtBuf = append(ws.filtBuf[:0], chunk...)
+								exe.FilterForward(ws.filtBuf, spans)
+								work = ws.filtBuf
+							} else if d := delta.DetectStride(chunk); d != 0 {
+								ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], d)
+								work = ws.filtBuf
+								ds = d
+							}
 						}
-					}
-				}
-
-				if rb.isText && effort >= LevelDefault {
-					work := chunk
-					if sharedDict != nil {
-						enc := sharedDict.Encode(chunk, nil)
-						if len(enc) < len(chunk) {
-							work = enc
-							bm.usedDict = true
+						if delta.SampleEntropyQ16(work) <= maxEntropyArchQ16 {
+							comp := quick.Encode(work, &ws.quickWS)
+							if len(comp) > 0 && len(comp) < len(chunk) {
+								bm.lane = laneQuick
+								bm.spans = spans
+								bm.deltaStride = ds
+								bm.payload = comp
+								metas[rb.idx] = bm
+								continue
+							}
 						}
-					}
-					bm.midLen = uint32(len(work))
-
-					tryBWT := true
-					tryStreamLZ := (effort >= LevelBest)
-					if effort == LevelDefault && len(work) >= 96*1024 {
-						mid := len(work) / 2
-						tSlice := work[mid-32768 : mid+32768]
-						tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
-						trun := runs.Encode(tbwt[20:], &ws.runWS)
-						tlz := lz.Encode(tSlice, &ws.lzWS, 1)
-						if len(tlz)*100 < len(trun)*102 {
-							tryBWT = false
-							tryStreamLZ = true
-						}
-					}
-
-					var bestPayload []byte
-					var bestLane uint8
-					var bestUsedDict, bestUsedLZP bool
-					var bestLzpLen uint32
-
-					if tryBWT && len(work) < (1<<24) {
-						bwtIn := work
-						usedL := false
-						if lzpOut, ok := text.LZPEncode(work, 48, nil, &ws.lzpWS); ok {
-							bwtIn = lzpOut
-							usedL = true
-						}
-						bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
-						runComp := runs.Encode(bwtOut[20:], &ws.runWS)
-						payload := make([]byte, 20+len(runComp))
-						copy(payload[:20], bwtOut[:20])
-						copy(payload[20:], runComp)
-						if len(payload) < len(chunk) {
-							bestPayload = payload
-							bestLane = laneTextBWT
-							bestUsedDict = bm.usedDict
-							bestUsedLZP = usedL
-							bestLzpLen = uint32(len(bwtIn))
-						}
-					}
-
-					if tryStreamLZ {
-						lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
-						if len(lzComp) > 0 && len(lzComp) < len(chunk) && (bestPayload == nil || len(lzComp) < len(bestPayload)) {
-							bestPayload = lzComp
-							bestLane = laneGenericLZ
-							bestUsedDict = false
-							bestUsedLZP = false
-							bestLzpLen = 0
-						}
-					}
-
-					if bestPayload != nil {
-						bm.lane = bestLane
-						bm.usedDict = bestUsedDict
-						bm.usedLZP = bestUsedLZP
-						bm.lzpLen = bestLzpLen
-						bm.payload = bestPayload
+						bm.lane = laneStored
+						bm.payload = chunk
 						metas[rb.idx] = bm
 						continue
 					}
-				}
 
-				if !rb.alreadyExeFilt && !rb.isText {
-					if ds := delta.DetectStride(chunk); ds != 0 {
-						ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
-						lzComp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
-						if len(lzComp) > 0 && len(lzComp) < len(chunk) {
-							bm.lane = laneTextLZ
-							bm.usedDict = false
-							bm.deltaStride = ds
-							bm.payload = lzComp
+					if !rb.alreadyExeFilt && !rb.isText {
+						spans := exe.DetectSpans(chunk)
+						if len(spans) > 0 {
+							ws.filtBuf = append(ws.filtBuf[:0], chunk...)
+							exe.FilterForward(ws.filtBuf, spans)
+							comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+							if len(comp) > 0 && len(comp) < len(chunk) {
+								bm.lane = laneExe
+								bm.spans = spans
+								bm.payload = comp
+								metas[rb.idx] = bm
+								continue
+							}
+						}
+					}
+
+					if rb.isText && effort >= LevelDefault {
+						work := chunk
+						usedD := false
+						if sharedDict != nil {
+							enc := sharedDict.Encode(chunk, nil)
+							if len(enc) < len(chunk) {
+								work = enc
+								usedD = true
+							}
+						}
+
+						tryBWT := true
+						tryStreamLZ := (effort >= LevelBest)
+						if effort == LevelDefault && len(work) >= 96*1024 {
+							mid := len(work) / 2
+							tSlice := work[mid-32768 : mid+32768]
+							tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
+							trun := runs.Encode(tbwt[20:], &ws.runWS)
+							tlz := lz.Encode(tSlice, &ws.lzWS, 1)
+							if len(tlz)*100 < len(trun)*102 {
+								tryBWT = false
+								tryStreamLZ = true
+							}
+						}
+
+						var bestPayload []byte
+						var bestLane uint8
+						var bestUsedDict, bestUsedLZP bool
+						var bestMidLen, bestLzpLen uint32
+
+						if tryBWT && len(work) < (1<<24) {
+							bwtIn := work
+							usedL := false
+							if lzpOut, ok := text.LZPEncode(work, 48, nil, &ws.lzpWS); ok {
+								bwtIn = lzpOut
+								usedL = true
+							}
+							bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
+							runComp := runs.Encode(bwtOut[20:], &ws.runWS)
+							payload := make([]byte, 20+len(runComp))
+							copy(payload[:20], bwtOut[:20])
+							copy(payload[20:], runComp)
+							if len(payload) < len(chunk) {
+								bestPayload = payload
+								bestLane = laneTextBWT
+								bestUsedDict = usedD
+								bestUsedLZP = usedL
+								if usedD || usedL {
+									bestMidLen = uint32(len(work))
+								}
+								bestLzpLen = uint32(len(bwtIn))
+							}
+						}
+
+						if tryStreamLZ {
+							lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+							if len(lzComp) > 0 && len(lzComp) < len(chunk) && (bestPayload == nil || len(lzComp) < len(bestPayload)) {
+								bestPayload = lzComp
+								bestLane = laneGenericLZ
+								bestUsedDict = false
+								bestUsedLZP = false
+								bestMidLen = 0
+								bestLzpLen = 0
+							}
+						}
+
+						if bestPayload != nil {
+							bm.lane = bestLane
+							bm.usedDict = bestUsedDict
+							bm.usedLZP = bestUsedLZP
+							bm.midLen = bestMidLen
+							bm.lzpLen = bestLzpLen
+							bm.payload = bestPayload
 							metas[rb.idx] = bm
 							continue
 						}
 					}
-				}
 
-				if shannonEntropy(chunk) > 7.94 {
-					bm.lane = laneStored
-					bm.usedDict = false
-					bm.payload = chunk
+					if !rb.alreadyExeFilt && !rb.isText {
+						if ds := delta.DetectStride(chunk); ds != 0 {
+							ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
+							lzComp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+							if len(lzComp) > 0 && len(lzComp) < len(chunk) {
+								bm.lane = laneTextLZ
+								bm.deltaStride = ds
+								bm.payload = lzComp
+								metas[rb.idx] = bm
+								continue
+							}
+						}
+					}
+
+					if delta.SampleEntropyQ16(chunk) > maxEntropyArchQ16 {
+						bm.lane = laneStored
+						bm.payload = chunk
+						metas[rb.idx] = bm
+						continue
+					}
+
+					lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+					if len(lzComp) > 0 && len(lzComp) < len(chunk) {
+						bm.lane = laneGenericLZ
+						bm.payload = lzComp
+					} else {
+						bm.lane = laneStored
+						bm.payload = chunk
+					}
 					metas[rb.idx] = bm
-					continue
 				}
-
-				lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
-				if len(lzComp) > 0 && len(lzComp) < len(chunk) {
-					bm.lane = laneGenericLZ
-					bm.usedDict = false
-					bm.payload = lzComp
-				} else {
-					bm.lane = laneStored
-					bm.usedDict = false
-					bm.payload = chunk
-				}
-				metas[rb.idx] = bm
-			}
-		}()
+			}()
+		}
+		wg.Wait()
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
-	wg.Wait()
 
 	anyUsedDict := false
 	for _, bm := range metas {
@@ -1080,6 +1569,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	}
 
 	var idxBuf bytes.Buffer
+	putUvar(&idxBuf, 0)
 	putUvar(&idxBuf, uint64(len(stream)))
 	putUvar(&idxBuf, uint64(len(live)))
 
@@ -1100,10 +1590,16 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		putUvar(&idxBuf, uint64(e.mode))
 		var eFlags byte
 		if e.isCracked {
-			eFlags |= 1
+			eFlags |= entryFlagCracked
 		}
 		if len(e.exeSpans) > 0 {
-			eFlags |= 2
+			eFlags |= entryFlagExe
+		}
+		if !e.modTime.IsZero() {
+			eFlags |= entryFlagModTime
+		}
+		if e.isDir {
+			eFlags |= entryFlagDir
 		}
 		idxBuf.WriteByte(eFlags)
 		putUvar(&idxBuf, e.streamOff)
@@ -1111,6 +1607,9 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		var crcBytes [4]byte
 		binary.LittleEndian.PutUint32(crcBytes[:], e.crc)
 		idxBuf.Write(crcBytes[:])
+		if !e.modTime.IsZero() {
+			putUvar(&idxBuf, encodeUnixSeconds(e.modTime))
+		}
 		if len(e.exeSpans) > 0 {
 			putUvar(&idxBuf, uint64(len(e.exeSpans)))
 			for _, sp := range e.exeSpans {
@@ -1223,68 +1722,90 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	return out, nil
 }
 
-func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
-	if len(archive) < 19 || string(archive[:6]) != archiveMagic {
-		return nil, ErrCorrupt
-	}
-	idxFlag := archive[6]
-	rawIdxLenU := binary.LittleEndian.Uint32(archive[7:11])
-	compIdxLenU := binary.LittleEndian.Uint32(archive[11:15])
-	wantIdxCRC := binary.LittleEndian.Uint32(archive[15:19])
+type parsedArchiveEntry struct {
+	path      string
+	mode      fs.FileMode
+	modTime   time.Time
+	isDir     bool
+	isCracked bool
+	streamOff uint64
+	size      uint32
+	crc       uint32
+	exeSpans  []exe.CodeSpan
+}
 
-	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes || uint64(compIdxLenU) > uint64(len(archive)-19) {
-		return nil, ErrCorrupt
-	}
-	rawIdxLen := int(rawIdxLenU)
-	compIdxLen := int(compIdxLenU)
-	idxSlice := archive[19 : 19+compIdxLen]
-	if checksum32(idxSlice) != wantIdxCRC {
-		return nil, ErrChecksum
-	}
-	payloadBase := 19 + compIdxLen
+type parsedArchiveJob struct {
+	idx     int
+	meta    archBlockMeta
+	liveOff int
+}
 
-	var rawIndex []byte
+type parsedArchiveIndex struct {
+	streamLen  int
+	liveLen    int
+	sharedDict *text.WordDict
+	copies     []copyExtent
+	entries    []parsedArchiveEntry
+	recipes    []zipRecipe
+	jobs       []parsedArchiveJob
+}
+
+func decodeIndexPayload(idxFlag byte, idxSlice []byte, rawIdxLen int) ([]byte, error) {
 	switch idxFlag {
 	case 0:
-		if compIdxLen != rawIdxLen {
+		if len(idxSlice) != rawIdxLen {
 			return nil, ErrCorrupt
 		}
-		rawIndex = idxSlice
+		return idxSlice, nil
 	case 1:
 		lws := lz.AcquireWorkspace()
-		var ok bool
-		rawIndex, ok = lz.Decode(idxSlice, rawIdxLen, nil, lws)
+		rawIndex, ok := lz.Decode(idxSlice, rawIdxLen, nil, lws)
 		lz.ReleaseWorkspace(lws)
 		if !ok {
 			return nil, ErrCorrupt
 		}
+		return rawIndex, nil
 	case 2:
 		if rawIdxLen > quick.MaxBlock {
 			return nil, ErrCorrupt
 		}
 		qws := quick.AcquireWorkspace()
-		var ok bool
-		rawIndex, ok = quick.Decode(idxSlice, rawIdxLen, nil, qws)
+		rawIndex, ok := quick.Decode(idxSlice, rawIdxLen, nil, qws)
 		quick.ReleaseWorkspace(qws)
 		if !ok {
 			return nil, ErrCorrupt
 		}
+		return rawIndex, nil
 	default:
 		return nil, ErrCorrupt
 	}
+}
 
+func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsedArchiveIndex, error) {
 	maxMemU := uint64(cfg.maxMemory)
+	safeMax := maxSafeAllocUint64()
+	metaBudget := satAddU64(maxMemU, 256<<10)
+	var metaUsed uint64
+	chargeMeta := func(bytes uint64) error {
+		if bytes > metaBudget-metaUsed {
+			return ErrLimitExceeded
+		}
+		metaUsed += bytes
+		return nil
+	}
+
 	ir := bytes.NewReader(rawIndex)
+	archFlags, ok0 := getUvar(ir)
 	streamLenU, ok1 := getUvar(ir)
 	liveLenU, ok2 := getUvar(ir)
 	dictLenU, ok3 := getUvar(ir)
-	if !ok1 || !ok2 || !ok3 {
+	if !ok0 || !ok1 || !ok2 || !ok3 || (archFlags&^knownArchiveFlags) != 0 {
 		return nil, ErrCorrupt
 	}
-	if streamLenU > maxMemU || streamLenU > uint64(math.MaxInt-1024) {
+	if streamLenU > maxMemU || streamLenU > safeMax {
 		return nil, ErrLimitExceeded
 	}
-	if liveLenU > streamLenU || dictLenU > 4<<20 || dictLenU > uint64(ir.Len()) {
+	if liveLenU > streamLenU || dictLenU > 4<<20 || dictLenU > uint64(ir.Len()) || dictLenU > streamLenU {
 		return nil, ErrCorrupt
 	}
 	streamLen := int(streamLenU)
@@ -1292,6 +1813,9 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 
 	var sharedDict *text.WordDict
 	if dictLenU > 0 {
+		if err := chargeMeta(dictLenU * 2); err != nil {
+			return nil, err
+		}
 		dictBytes := make([]byte, int(dictLenU))
 		if _, err := io.ReadFull(ir, dictBytes); err != nil {
 			return nil, ErrCorrupt
@@ -1304,42 +1828,60 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 	}
 
 	nCopiesU, ok := getUvar(ir)
-	if !ok || nCopiesU > uint64(ir.Len()/3+1) || nCopiesU > maxFilesCount*16 {
+	if !ok || nCopiesU > streamLenU/minCDCCopyLen || nCopiesU > uint64(ir.Len()/3+1) {
 		return nil, ErrCorrupt
 	}
+	if err := chargeMeta(nCopiesU * 24); err != nil {
+		return nil, err
+	}
 	copies := make([]copyExtent, int(nCopiesU))
+	var liveUsedU, streamBuiltU uint64
 	for i := range copies {
 		lb, ok1 := getUvar(ir)
 		so, ok2 := getUvar(ir)
 		ln, ok3 := getUvar(ir)
-		if !ok1 || !ok2 || !ok3 || lb > uint64(liveLen) || so > streamLenU || ln > streamLenU || so+ln > streamLenU {
+		if !ok1 || !ok2 || !ok3 || ln < minCDCCopyLen ||
+			lb > uint64(liveLen)-liveUsedU || lb > streamLenU-streamBuiltU {
 			return nil, ErrCorrupt
 		}
+		liveUsedU += lb
+		streamBuiltU += lb
+		if so > streamBuiltU || ln > streamBuiltU-so || ln > streamLenU-streamBuiltU {
+			return nil, ErrCorrupt
+		}
+		streamBuiltU += ln
 		copies[i] = copyExtent{liveBefore: uint32(lb), srcOffset: so, length: uint32(ln)}
 	}
-
-	type fileEntry struct {
-		path      string
-		mode      fs.FileMode
-		isCracked bool
-		streamOff uint64
-		size      uint32
-		crc       uint32
-		exeSpans  []exe.CodeSpan
+	if nCopiesU > 0 && uint64(liveLen)-liveUsedU != streamLenU-streamBuiltU {
+		return nil, ErrCorrupt
 	}
+
 	nFilesU, ok := getUvar(ir)
 	if !ok || nFilesU > maxFilesCount || nFilesU > uint64(ir.Len()/8+1) {
 		return nil, ErrCorrupt
 	}
-	entries := make([]fileEntry, int(nFilesU))
+	if err := chargeMeta(nFilesU * 144); err != nil {
+		return nil, err
+	}
+	entries := make([]parsedArchiveEntry, int(nFilesU))
 	entryPaths := make([]string, int(nFilesU))
+	entryIsDir := make([]bool, int(nFilesU))
 	var totalExtractedU uint64
 	crackedCount := 0
+
+	type streamInterval struct {
+		start uint64
+		end   uint64
+	}
+	var usedIntervals []streamInterval
 
 	for i := range entries {
 		pl, ok := getUvar(ir)
 		if !ok || pl == 0 || pl > maxPathLen || pl > uint64(ir.Len()) {
 			return nil, ErrCorrupt
+		}
+		if err := chargeMeta(pl); err != nil {
+			return nil, err
 		}
 		pb := make([]byte, int(pl))
 		if _, err := io.ReadFull(ir, pb); err != nil {
@@ -1357,29 +1899,55 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		sz, ok2 := getUvar(ir)
 		var crcBytes [4]byte
 		_, errCRC := io.ReadFull(ir, crcBytes[:])
-		if !okM || errF != nil || !ok1 || !ok2 || errCRC != nil || (ef&^3) != 0 {
+		if !okM || errF != nil || !ok1 || !ok2 || errCRC != nil || (ef&^knownEntryFlags) != 0 {
 			return nil, ErrCorrupt
 		}
-		if sz > math.MaxUint32 || sz > maxMemU || totalExtractedU > maxMemU-sz {
+		if sz > safeMax || sz > maxMemU || totalExtractedU > maxMemU-sz || totalExtractedU > safeMax-sz {
 			return nil, ErrLimitExceeded
 		}
 		totalExtractedU += sz
 
-		isCracked := (ef & 1) != 0
-		if isCracked {
+		var modTime time.Time
+		if (ef & entryFlagModTime) != 0 {
+			mtU, okT := getUvar(ir)
+			if !okT {
+				return nil, ErrCorrupt
+			}
+			modTime = decodeUnixSeconds(mtU)
+		}
+
+		isDir := (ef & entryFlagDir) != 0
+		isCracked := (ef & entryFlagCracked) != 0
+		hasExe := (ef & entryFlagExe) != 0
+		entryIsDir[i] = isDir
+
+		crc := binary.LittleEndian.Uint32(crcBytes[:])
+		if isDir {
+			if isCracked || hasExe || so != 0 || sz != 0 || crc != checksum32(nil) {
+				return nil, ErrCorrupt
+			}
+		} else if isCracked {
 			crackedCount++
-		} else if so > streamLenU || sz > streamLenU-so {
-			return nil, ErrCorrupt
+		} else {
+			if so > streamLenU || sz > streamLenU-so {
+				return nil, ErrCorrupt
+			}
+			if sz > 0 {
+				usedIntervals = append(usedIntervals, streamInterval{start: so, end: so + sz})
+			}
 		}
 
 		var spans []exe.CodeSpan
-		if (ef & 2) != 0 {
+		if hasExe {
 			if isCracked {
 				return nil, ErrCorrupt
 			}
 			ns, okS := getUvar(ir)
 			if !okS || ns == 0 || ns > exe.MaxSpans || ns > uint64(ir.Len()/3+1) {
 				return nil, ErrCorrupt
+			}
+			if err := chargeMeta(ns * 12); err != nil {
+				return nil, err
 			}
 			spans = make([]exe.CodeSpan, int(ns))
 			for k := range spans {
@@ -1395,23 +1963,39 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 				return nil, ErrCorrupt
 			}
 		}
-		entries[i] = fileEntry{
+
+		mode := fs.FileMode(modeU) & 0777
+		if isDir {
+			if mode == 0 {
+				mode = 0755
+			}
+			mode |= fs.ModeDir
+		} else if mode == 0 {
+			mode = 0644
+		}
+
+		entries[i] = parsedArchiveEntry{
 			path:      cleanPath,
-			mode:      fs.FileMode(modeU) & 0777,
+			mode:      mode,
+			modTime:   modTime,
+			isDir:     isDir,
 			isCracked: isCracked,
 			streamOff: so,
 			size:      uint32(sz),
-			crc:       binary.LittleEndian.Uint32(crcBytes[:]),
+			crc:       crc,
 			exeSpans:  spans,
 		}
 	}
-	if err := validatePathSet(entryPaths); err != nil {
+	if err := validateEntryPaths(entryPaths, entryIsDir); err != nil {
 		return nil, err
 	}
 
 	nRecU, ok := getUvar(ir)
 	if !ok || nRecU != uint64(crackedCount) {
 		return nil, ErrCorrupt
+	}
+	if err := chargeMeta(nRecU * 80); err != nil {
+		return nil, err
 	}
 	recipes := make([]zipRecipe, int(nRecU))
 	seenRecipeFile := make([]bool, len(entries))
@@ -1439,7 +2023,21 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			nmU == 0 || nmU > deflate.MaxZipMembers || nmU > uint64(ir.Len()/6+1) {
 			return nil, ErrCorrupt
 		}
+		if err := chargeMeta(nmU * 24); err != nil {
+			return nil, err
+		}
+		if slSz > 0 {
+			usedIntervals = append(usedIntervals, streamInterval{start: slOff, end: slOff + slSz})
+		}
+		if ntSz > 0 {
+			usedIntervals = append(usedIntervals, streamInterval{start: ntOff, end: ntOff + ntSz})
+		}
+		if rwSz > 0 {
+			usedIntervals = append(usedIntervals, streamInterval{start: rwOff, end: rwOff + rwSz})
+		}
+
 		mems := make([]deflate.MemberRecord, int(nmU))
+		var prevCompEnd, wantRawOff, wantNoteOff uint64
 		for k := range mems {
 			co, okA := getUvar(ir)
 			cs, okB := getUvar(ir)
@@ -1448,14 +2046,22 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			no, okE := getUvar(ir)
 			ns, okF := getUvar(ir)
 			if !okA || !okB || !okC || !okD || !okE || !okF ||
-				co > osSz || cs > osSz-co || ro > rwSz || rs > rwSz-ro || no > ntSz || ns > ntSz-no {
+				co < prevCompEnd || co > osSz || cs > osSz-co ||
+				ro != wantRawOff || rs > rwSz-ro ||
+				no != wantNoteOff || ns > ntSz-no {
 				return nil, ErrCorrupt
 			}
+			prevCompEnd = co + cs
+			wantRawOff += rs
+			wantNoteOff += ns
 			mems[k] = deflate.MemberRecord{
 				CompOffset: uint32(co), CompSize: uint32(cs),
 				RawOffset: uint32(ro), RawSize: uint32(rs),
 				NoteOffset: uint32(no), NoteSize: uint32(ns),
 			}
+		}
+		if wantRawOff != rwSz || wantNoteOff != ntSz {
+			return nil, ErrCorrupt
 		}
 		recipes[i] = zipRecipe{
 			fileIdx: uint32(fi), origSize: uint32(osSz),
@@ -1466,17 +2072,30 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		}
 	}
 
+	if len(usedIntervals) > 1 {
+		slices.SortFunc(usedIntervals, func(a, b streamInterval) int {
+			return cmp.Compare(a.start, b.start)
+		})
+		for i := 1; i < len(usedIntervals); i++ {
+			if usedIntervals[i].start < usedIntervals[i-1].end {
+				return nil, ErrCorrupt
+			}
+		}
+	}
+
 	nBlocksU, ok := getUvar(ir)
 	if !ok || nBlocksU > uint64(ir.Len()/5+1) || nBlocksU > 1<<20 {
 		return nil, ErrCorrupt
 	}
-	type decJob struct {
-		idx     int
-		meta    archBlockMeta
-		liveOff int
+	if err := chargeMeta(nBlocksU * 176); err != nil {
+		return nil, err
 	}
-	jobs := make([]decJob, int(nBlocksU))
-	pCursor := payloadBase
+	jobs := make([]parsedArchiveJob, int(nBlocksU))
+	pCursor := 0
+	if fullArchive != nil {
+		compIdxLen := int(binary.LittleEndian.Uint32(fullArchive[11:15]))
+		pCursor = 19 + compIdxLen
+	}
 	liveCursor := 0
 	for i := range jobs {
 		flags, err := ir.ReadByte()
@@ -1492,8 +2111,11 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		if !ok1 || !ok2 || !ok3 || !ok4 || errBCRC != nil {
 			return nil, ErrCorrupt
 		}
-		if rl > maxBlockSize || ml > maxBlockSize*2 || ll > maxBlockSize*2 ||
-			pl > uint64(len(archive)-pCursor) || rl > uint64(liveLen-liveCursor) {
+		if rl == 0 || rl > maxBlockSize || rl > uint64(liveLen-liveCursor) ||
+			pl == 0 || pl > rl || ml > rl || ll > rl {
+			return nil, ErrCorrupt
+		}
+		if fullArchive != nil && pl > uint64(len(fullArchive)-pCursor) {
 			return nil, ErrCorrupt
 		}
 		var bm archBlockMeta
@@ -1502,6 +2124,34 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		bm.usedLZP = (flags & (1 << 5)) != 0
 		hasSpans := (flags & (1 << 6)) != 0
 		hasDelta := (flags & (1 << 7)) != 0
+		if bm.lane == laneStored && pl != rl {
+			return nil, ErrCorrupt
+		}
+		if bm.usedDict && (sharedDict == nil || ml == 0 || ml >= rl) {
+			return nil, ErrCorrupt
+		}
+		if bm.usedLZP {
+			upper := rl
+			if bm.usedDict {
+				upper = ml
+			} else if ml != rl {
+				return nil, ErrCorrupt
+			}
+			if bm.lane != laneTextBWT || ll == 0 || ll >= upper || ll >= (1<<24) {
+				return nil, ErrCorrupt
+			}
+		} else if bm.lane == laneTextBWT {
+			wantL := rl
+			if bm.usedDict {
+				wantL = ml
+			}
+			if ll != wantL || ll >= (1<<24) {
+				return nil, ErrCorrupt
+			}
+		} else if ll != 0 || (!bm.usedDict && ml != 0) {
+			return nil, ErrCorrupt
+		}
+
 		bm.rawLen = uint32(rl)
 		bm.midLen = uint32(ml)
 		bm.lzpLen = uint32(ll)
@@ -1510,6 +2160,9 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			ns, okS := getUvar(ir)
 			if !okS || ns == 0 || ns > exe.MaxSpans || ns > uint64(ir.Len()/3+1) {
 				return nil, ErrCorrupt
+			}
+			if err := chargeMeta(ns * 12); err != nil {
+				return nil, err
 			}
 			bm.spans = make([]exe.CodeSpan, int(ns))
 			for k := range bm.spans {
@@ -1532,204 +2185,273 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			}
 			bm.deltaStride = ds
 		}
-		pEnd := pCursor + int(pl)
-		bm.payload = archive[pCursor:pEnd]
-		pCursor = pEnd
+		if fullArchive != nil {
+			pEnd := pCursor + int(pl)
+			bm.payload = fullArchive[pCursor:pEnd]
+			pCursor = pEnd
+		}
 
-		jobs[i] = decJob{idx: i, meta: bm, liveOff: liveCursor}
+		jobs[i] = parsedArchiveJob{idx: i, meta: bm, liveOff: liveCursor}
 		liveCursor += int(bm.rawLen)
 	}
-	if ir.Len() != 0 || liveCursor != liveLen || pCursor != len(archive) {
+	if ir.Len() != 0 || liveCursor != liveLen {
+		return nil, ErrCorrupt
+	}
+	if fullArchive != nil && pCursor != len(fullArchive) {
 		return nil, ErrCorrupt
 	}
 
+	return &parsedArchiveIndex{
+		streamLen:  streamLen,
+		liveLen:    liveLen,
+		sharedDict: sharedDict,
+		copies:     copies,
+		entries:    entries,
+		recipes:    recipes,
+		jobs:       jobs,
+	}, nil
+}
+
+func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
+	if len(archive) < 19 || string(archive[:6]) != archiveMagic {
+		return nil, ErrCorrupt
+	}
+	idxFlag := archive[6]
+	rawIdxLenU := uint64(binary.LittleEndian.Uint32(archive[7:11]))
+	compIdxLenU := uint64(binary.LittleEndian.Uint32(archive[11:15]))
+	wantIdxCRC := binary.LittleEndian.Uint32(archive[15:19])
+
+	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes || compIdxLenU > uint64(len(archive)-19) {
+		return nil, ErrCorrupt
+	}
+	idxCap := effectiveIndexCap(cfg.maxMemory)
+	if rawIdxLenU > idxCap || compIdxLenU > idxCap {
+		return nil, ErrLimitExceeded
+	}
+	idxSlice := archive[19 : 19+int(compIdxLenU)]
+	if checksum32(idxSlice) != wantIdxCRC {
+		return nil, ErrChecksum
+	}
+	rawIndex, err := decodeIndexPayload(idxFlag, idxSlice, int(rawIdxLenU))
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := parseArchiveIndex(rawIndex, cfg, archive)
+	if err != nil {
+		return nil, err
+	}
+
+	liveLen := parsed.liveLen
+	streamLen := parsed.streamLen
+	sharedDict := parsed.sharedDict
+	copies := parsed.copies
+	entries := parsed.entries
+	recipes := parsed.recipes
+	jobs := parsed.jobs
+
 	live := make([]byte, liveLen)
 	deferredPerBlock := make([][]lz.DeferredCopy, len(jobs))
-	jobCh := make(chan decJob, len(jobs))
-	for _, jb := range jobs {
-		jobCh <- jb
+	var defBudget atomic.Int64
+	defCapU := min(uint64(cfg.maxMemory)/4+65536, uint64(liveLen)/16+65536)
+	if defCapU > uint64(cfg.maxMemory) {
+		defCapU = uint64(cfg.maxMemory)
 	}
-	close(jobCh)
+	defBudget.Store(int64(defCapU))
 
-	var decErr error
-	var errOnce sync.Once
-	var wg sync.WaitGroup
-	nW := min(cfg.workers, max(1, len(jobs)))
-	wg.Add(nW)
-	for range nW {
-		go func() {
-			defer wg.Done()
-			ws := acquireLaneWS()
-			defer releaseLaneWS(ws)
+	if len(jobs) > 0 {
+		jobCh := make(chan parsedArchiveJob, len(jobs))
+		for _, jb := range jobs {
+			jobCh <- jb
+		}
+		close(jobCh)
 
-			for jb := range jobCh {
-				bm := jb.meta
-				rawL := int(bm.rawLen)
-				// Three-index cap prevents any block worker from touching neighboring block memory!
-				target := live[jb.liveOff : jb.liveOff+rawL : jb.liveOff+rawL]
-				hasDef := false
-				switch bm.lane {
-				case laneStored:
-					if len(bm.payload) != rawL {
-						errOnce.Do(func() { decErr = ErrCorrupt })
+		var decErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		nW := min(cfg.workers, len(jobs))
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				ws := acquireLaneWS()
+				defer releaseLaneWS(ws)
+
+				for jb := range jobCh {
+					if err := cfg.ctxErr(); err != nil {
+						errOnce.Do(func() { decErr = err })
 						return
 					}
-					copy(target, bm.payload)
-
-				case laneQuick:
-					if bm.usedDict {
-						if sharedDict == nil || bm.midLen == 0 || int(bm.midLen) > quick.MaxBlock {
+					bm := jb.meta
+					rawL := int(bm.rawLen)
+					target := live[jb.liveOff : jb.liveOff+rawL : jb.liveOff+rawL]
+					hasDef := false
+					switch bm.lane {
+					case laneStored:
+						if len(bm.payload) != rawL {
 							errOnce.Do(func() { decErr = ErrCorrupt })
 							return
 						}
-						dec, ok := quick.Decode(bm.payload, int(bm.midLen), nil, &ws.quickWS)
+						copy(target, bm.payload)
+
+					case laneQuick:
+						if bm.usedDict {
+							if sharedDict == nil || bm.midLen == 0 || int(bm.midLen) > quick.MaxBlock {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							dec, ok := quick.Decode(bm.payload, int(bm.midLen), nil, &ws.quickWS)
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							rest, okD := sharedDict.Decode(dec, target[:0:rawL], rawL)
+							if !okD || len(rest) != rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, rest)
+						} else {
+							dec, ok := quick.Decode(bm.payload, rawL, target, &ws.quickWS)
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							if len(bm.spans) > 0 {
+								exe.FilterInverse(dec, bm.spans)
+							}
+							copy(target, dec)
+						}
+
+					case laneExe:
+						dec, ok := lz.Decode(bm.payload, rawL, target, &ws.lzWS)
 						if !ok {
 							errOnce.Do(func() { decErr = ErrCorrupt })
 							return
 						}
-						rest, okD := sharedDict.Decode(dec, target[:0:rawL], rawL)
-						if !okD || len(rest) != rawL {
-							errOnce.Do(func() { decErr = ErrCorrupt })
+						exe.FilterInverse(dec, bm.spans)
+						copy(target, dec)
+
+					case laneGenericLZ:
+						dec, def, ok, limEx := lz.DecodeWindowBudget(bm.payload, jb.liveOff, rawL, target, &ws.lzWS, &defBudget)
+						if limEx {
+							errOnce.Do(func() { decErr = ErrLimitExceeded })
 							return
 						}
-						copy(target, rest)
-					} else {
-						dec, ok := quick.Decode(bm.payload, rawL, target, &ws.quickWS)
 						if !ok {
 							errOnce.Do(func() { decErr = ErrCorrupt })
 							return
 						}
-						if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						if len(bm.spans) > 0 {
-							exe.FilterInverse(dec, bm.spans)
-						}
 						copy(target, dec)
+						deferredPerBlock[jb.idx] = def
+						hasDef = len(def) > 0
+
+					case laneTextLZ:
+						midLen := rawL
+						if bm.usedDict {
+							midLen = int(bm.midLen)
+							if midLen <= 0 || midLen >= rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+						}
+						dec, ok := lz.Decode(bm.payload, midLen, nil, &ws.lzWS)
+						if !ok {
+							errOnce.Do(func() { decErr = ErrCorrupt })
+							return
+						}
+						if bm.usedDict {
+							if sharedDict == nil {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							rest, ok := sharedDict.Decode(dec, target[:0:rawL], rawL)
+							if !ok || len(rest) != rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, rest)
+						} else {
+							if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, dec)
+						}
+
+					case laneTextBWT:
+						if len(bm.payload) < 20 {
+							errOnce.Do(func() { decErr = ErrCorrupt })
+							return
+						}
+						bwtDataLen := int(bm.lzpLen)
+						if bwtDataLen <= 0 || bwtDataLen >= (1<<24) {
+							errOnce.Do(func() { decErr = ErrCorrupt })
+							return
+						}
+						decRuns, ok := runs.Decode(bm.payload[20:], bwtDataLen, nil, &ws.runWS)
+						if !ok {
+							errOnce.Do(func() { decErr = ErrCorrupt })
+							return
+						}
+						fullBWT := make([]byte, 20+len(decRuns))
+						copy(fullBWT[:20], bm.payload[:20])
+						copy(fullBWT[20:], decRuns)
+						afterBWT, ok := text.BWTDecode(fullBWT, nil, &ws.bwtWS)
+						if !ok {
+							errOnce.Do(func() { decErr = ErrCorrupt })
+							return
+						}
+						work := afterBWT
+						if bm.usedLZP {
+							if bm.midLen == 0 || int(bm.midLen) > rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							var okL bool
+							work, okL = text.LZPDecode(afterBWT, int(bm.midLen), nil, &ws.lzpWS)
+							if !okL || len(work) != int(bm.midLen) {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+						}
+						if bm.usedDict {
+							if sharedDict == nil {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							rest, okD := sharedDict.Decode(work, target[:0:rawL], rawL)
+							if !okD || len(rest) != rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, rest)
+						} else {
+							if len(work) != rawL {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, work)
+						}
+					default:
+						errOnce.Do(func() { decErr = ErrCorrupt })
+						return
 					}
 
-				case laneExe:
-					dec, ok := lz.Decode(bm.payload, rawL, target, &ws.lzWS)
-					if !ok {
-						errOnce.Do(func() { decErr = ErrCorrupt })
+					if !hasDef && checksum32(target) != bm.crc {
+						errOnce.Do(func() { decErr = ErrChecksum })
 						return
 					}
-					exe.FilterInverse(dec, bm.spans)
-					copy(target, dec)
-
-				case laneGenericLZ:
-					dec, def, ok := lz.DecodeWindow(bm.payload, jb.liveOff, rawL, target, &ws.lzWS)
-					if !ok {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					copy(target, dec)
-					deferredPerBlock[jb.idx] = def
-					hasDef = len(def) > 0
-
-				case laneTextLZ:
-					midLen := rawL
-					if bm.usedDict {
-						midLen = int(bm.midLen)
-						if midLen <= 0 || midLen > maxBlockSize*2 {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-					}
-					dec, ok := lz.Decode(bm.payload, midLen, nil, &ws.lzWS)
-					if !ok {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					if bm.usedDict {
-						if sharedDict == nil {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						rest, ok := sharedDict.Decode(dec, target[:0:rawL], rawL)
-						if !ok || len(rest) != rawL {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						copy(target, rest)
-					} else {
-						if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						copy(target, dec)
-					}
-
-				case laneTextBWT:
-					if len(bm.payload) < 20 {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					bwtDataLen := int(bm.lzpLen)
-					if bwtDataLen <= 0 || bwtDataLen >= (1<<24) {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					decRuns, ok := runs.Decode(bm.payload[20:], bwtDataLen, nil, &ws.runWS)
-					if !ok {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					fullBWT := make([]byte, 20+len(decRuns))
-					copy(fullBWT[:20], bm.payload[:20])
-					copy(fullBWT[20:], decRuns)
-					afterBWT, ok := text.BWTDecode(fullBWT, nil, &ws.bwtWS)
-					if !ok {
-						errOnce.Do(func() { decErr = ErrCorrupt })
-						return
-					}
-					work := afterBWT
-					if bm.usedLZP {
-						if bm.midLen == 0 || int(bm.midLen) > maxBlockSize*2 {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						var okL bool
-						work, okL = text.LZPDecode(afterBWT, int(bm.midLen), nil, &ws.lzpWS)
-						if !okL || len(work) != int(bm.midLen) {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-					}
-					if bm.usedDict {
-						if sharedDict == nil {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						rest, okD := sharedDict.Decode(work, target[:0:rawL], rawL)
-						if !okD || len(rest) != rawL {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						copy(target, rest)
-					} else {
-						if len(work) != rawL {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						copy(target, work)
-					}
-				default:
-					errOnce.Do(func() { decErr = ErrCorrupt })
-					return
 				}
-
-				if !hasDef && checksum32(target) != bm.crc {
-					errOnce.Do(func() { decErr = ErrChecksum })
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if decErr != nil {
-		return nil, decErr
+			}()
+		}
+		wg.Wait()
+		if decErr != nil {
+			return nil, decErr
+		}
 	}
 
 	for bIdx, defs := range deferredPerBlock {
@@ -1737,16 +2459,17 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			continue
 		}
 		for _, c := range defs {
-			if c.Src < 0 || c.Len < 0 || c.Src >= c.Dst || c.Dst > len(live)-c.Len {
+			cSrc, cDst, cLen := int(c.Src), int(c.Dst), int(c.Len)
+			if cSrc < 0 || cLen <= 0 || cSrc >= cDst || cLen > len(live)-cDst {
 				return nil, ErrCorrupt
 			}
-			dist := c.Dst - c.Src
-			if dist >= c.Len {
-				copy(live[c.Dst:c.Dst+c.Len], live[c.Src:c.Src+c.Len])
+			dist := cDst - cSrc
+			if dist >= cLen {
+				copy(live[cDst:cDst+cLen], live[cSrc:cSrc+cLen])
 			} else {
-				copied := copy(live[c.Dst:c.Dst+c.Len], live[c.Src:c.Dst])
-				for copied < c.Len {
-					copied += copy(live[c.Dst+copied:c.Dst+c.Len], live[c.Dst:c.Dst+copied])
+				copied := copy(live[cDst:cDst+cLen], live[cSrc:cDst])
+				for copied < cLen {
+					copied += copy(live[cDst+copied:cDst+cLen], live[cDst:cDst+copied])
 				}
 			}
 		}
@@ -1769,66 +2492,75 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		for _, c := range copies {
 			lb := int(c.liveBefore)
 			cLen := int(c.length)
-			if lb > len(live)-livePos || len(stream)+lb > streamLen {
+			if lb > len(live)-livePos || lb > streamLen-len(stream) {
 				return nil, ErrCorrupt
 			}
 			stream = append(stream, live[livePos:livePos+lb]...)
 			livePos += lb
 
 			sOff := int(c.srcOffset)
-			if sOff < 0 || cLen > len(stream)-sOff || len(stream)+cLen > streamLen {
+			if sOff < 0 || cLen > len(stream)-sOff || cLen > streamLen-len(stream) {
 				return nil, ErrCorrupt
 			}
 			stream = append(stream, stream[sOff:sOff+cLen]...)
 		}
 		remLive := len(live) - livePos
-		if len(stream)+remLive != streamLen {
+		if remLive != streamLen-len(stream) {
 			return nil, ErrCorrupt
 		}
 		stream = append(stream, live[livePos:]...)
 	}
 
 	outFiles := make([]File, len(entries))
+	for i, e := range entries {
+		if e.isDir {
+			outFiles[i] = File{Path: e.path, Mode: e.mode, ModTime: e.modTime}
+		}
+	}
+
 	{
 		var fwg sync.WaitGroup
 		fCh := make(chan int, len(entries))
+		regCount := 0
 		for i, e := range entries {
-			if !e.isCracked {
+			if !e.isDir && !e.isCracked {
 				fCh <- i
+				regCount++
 			}
 		}
 		close(fCh)
-		var fErr error
-		var fOnce sync.Once
-		wCnt := min(cfg.workers, max(1, len(entries)))
-		fwg.Add(wCnt)
-		for range wCnt {
-			go func() {
-				defer fwg.Done()
-				for i := range fCh {
-					e := entries[i]
-					s := int(e.streamOff)
-					end := s + int(e.size)
-					var data []byte
-					if len(e.exeSpans) > 0 {
-						cp := append([]byte(nil), stream[s:end]...)
-						exe.FilterInverse(cp, e.exeSpans)
-						data = cp[:len(cp):len(cp)]
-					} else {
-						// Three-index slice cap prevents caller append() from mutating adjacent files (fixes H4)!
-						data = stream[s:end:end]
+		if regCount > 0 {
+			var fErr error
+			var fOnce sync.Once
+			wCnt := min(cfg.workers, regCount)
+			fwg.Add(wCnt)
+			for range wCnt {
+				go func() {
+					defer fwg.Done()
+					for i := range fCh {
+						e := entries[i]
+						s := int(e.streamOff)
+						end := s + int(e.size)
+						var data []byte
+						if len(e.exeSpans) > 0 {
+							cp := append([]byte(nil), stream[s:end]...)
+							exe.FilterInverse(cp, e.exeSpans)
+							data = cp[:len(cp):len(cp)]
+						} else if end > s {
+							data = stream[s:end:end]
+						}
+						if checksum32(data) != e.crc {
+							fOnce.Do(func() { fErr = ErrChecksum })
+							return
+						}
+						outFiles[i] = File{Path: e.path, Data: data, Mode: e.mode, ModTime: e.modTime}
 					}
-					if checksum32(data) != e.crc {
-						fOnce.Do(func() { fErr = ErrChecksum })
-						return
-					}
-					outFiles[i] = File{Path: e.path, Data: data, Mode: e.mode}
-				}
-			}()
-		}
-		fwg.Wait()
-		if fErr != nil {
-			return nil, fErr
+				}()
+			}
+			fwg.Wait()
+			if fErr != nil {
+				return nil, fErr
+			}
 		}
 	}
 
@@ -1839,6 +2571,7 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 		}
 		close(recCh)
 
+		cancelFn := func() bool { return cfg.ctxErr() != nil }
 		var recErr error
 		var recOnce sync.Once
 		var rwg sync.WaitGroup
@@ -1848,6 +2581,10 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			go func() {
 				defer rwg.Done()
 				for rc := range recCh {
+					if err := cfg.ctxErr(); err != nil {
+						recOnce.Do(func() { recErr = err })
+						return
+					}
 					oz := &deflate.OpenedZip{
 						Skeleton: stream[rc.skelLiveOff : rc.skelLiveOff+uint64(rc.skelSize)],
 						Notes:    stream[rc.notesLiveOff : rc.notesLiveOff+uint64(rc.notesSize)],
@@ -1856,12 +2593,20 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 						OrigSize: rc.origSize,
 					}
 					e := entries[rc.fileIdx]
-					zb, ok := deflate.ReconstructZip(oz)
-					if !ok || checksum32(zb) != e.crc {
+					zb, ok := deflate.ReconstructZip(oz, cancelFn)
+					if !ok {
+						if err := cfg.ctxErr(); err != nil {
+							recOnce.Do(func() { recErr = err })
+						} else {
+							recOnce.Do(func() { recErr = ErrChecksum })
+						}
+						return
+					}
+					if checksum32(zb) != e.crc {
 						recOnce.Do(func() { recErr = ErrChecksum })
 						return
 					}
-					outFiles[rc.fileIdx] = File{Path: e.path, Data: zb[:len(zb):len(zb)], Mode: e.mode}
+					outFiles[rc.fileIdx] = File{Path: e.path, Data: zb[:len(zb):len(zb)], Mode: e.mode, ModTime: e.modTime}
 				}
 			}()
 		}
@@ -1874,57 +2619,104 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 	return outFiles, nil
 }
 
-// Archive provides read-only access to an unpacked zz archive and implements
-// [io/fs.FS], [io/fs.ReadFileFS], and [io/fs.StatFS] (including [io.ReadSeeker]
-// and [io.ReaderAt] on opened files for full [net/http.FS] support).
+// Archive provides read-only random access to an unpacked zz archive and implements
+// [io/fs.FS], [io/fs.ReadFileFS], and [io/fs.StatFS] (with [io.ReadSeeker] and
+// [io.ReaderAt] on opened files for full [net/http.FS] support).
+// Archive is safe for concurrent use by multiple goroutines.
 type Archive struct {
 	files    []File
 	byPath   map[string]int
+	dirInfos map[string]*memFileInfo
 	dirItems map[string][]fs.DirEntry
 }
 
 // OpenArchive decompresses and verifies an archive in memory and indexes its directory tree
-// for standard library [io/fs.FS] access (e.g., [io/fs.WalkDir], [net/http.FS], html/template).
+// for standard library [io/fs.FS] access.
 func OpenArchive(data []byte, opts ...Option) (*Archive, error) {
-	files, err := unpackArchiveBytes(data, applyOptions(opts))
+	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
+	files, err := unpackArchiveBytes(data, cfg)
 	if err != nil {
 		return nil, err
 	}
 	a := &Archive{
 		files:    files,
 		byPath:   make(map[string]int, len(files)),
+		dirInfos: make(map[string]*memFileInfo),
 		dirItems: make(map[string][]fs.DirEntry),
 	}
 	seenChild := make(map[string]map[string]bool)
-	addDirChild := func(parent, childName string, entry fs.DirEntry) {
+	addDirChild := func(parent, childName string, entry fs.DirEntry) bool {
 		m := seenChild[parent]
 		if m == nil {
 			m = make(map[string]bool)
 			seenChild[parent] = m
 		}
-		if !m[childName] {
-			m[childName] = true
-			a.dirItems[parent] = append(a.dirItems[parent], entry)
+		if m[childName] {
+			return false
 		}
+		m[childName] = true
+		a.dirItems[parent] = append(a.dirItems[parent], entry)
+		return true
 	}
 	a.dirItems["."] = nil
-	for i, f := range files {
-		a.byPath[f.Path] = i
-		cur := f.Path
-		fi := &memFileInfo{name: path.Base(cur), size: int64(len(f.Data)), mode: f.Mode.Perm()}
-		parent := path.Dir(cur)
-		addDirChild(parent, fi.name, fs.FileInfoToDirEntry(fi))
+	a.dirInfos["."] = &memFileInfo{name: ".", mode: fs.ModeDir | 0755}
 
+	for _, f := range files {
+		if f.Mode.IsDir() {
+			perm := f.Mode.Perm()
+			if perm == 0 {
+				perm = 0755
+			}
+			a.dirInfos[f.Path] = &memFileInfo{
+				name:    path.Base(f.Path),
+				mode:    fs.ModeDir | perm,
+				modTime: f.ModTime,
+			}
+			if _, exists := a.dirItems[f.Path]; !exists {
+				a.dirItems[f.Path] = nil
+			}
+		}
+	}
+
+	ensureAncestors := func(childPath string, childEntry fs.DirEntry) {
+		parent := path.Dir(childPath)
+		if !addDirChild(parent, childEntry.Name(), childEntry) {
+			return
+		}
 		for parent != "." && parent != "/" {
 			dirName := path.Base(parent)
 			grand := path.Dir(parent)
 			if _, exists := a.dirItems[parent]; !exists {
 				a.dirItems[parent] = nil
 			}
-			di := &memFileInfo{name: dirName, mode: fs.ModeDir | 0755}
-			addDirChild(grand, dirName, fs.FileInfoToDirEntry(di))
+			di := a.dirInfos[parent]
+			if di == nil {
+				di = &memFileInfo{name: dirName, mode: fs.ModeDir | 0755}
+				a.dirInfos[parent] = di
+			}
+			if !addDirChild(grand, dirName, fs.FileInfoToDirEntry(di)) {
+				break
+			}
 			parent = grand
 		}
+	}
+
+	for i, f := range files {
+		if f.Mode.IsDir() {
+			ensureAncestors(f.Path, fs.FileInfoToDirEntry(a.dirInfos[f.Path]))
+			continue
+		}
+		a.byPath[f.Path] = i
+		fi := &memFileInfo{
+			name:    path.Base(f.Path),
+			size:    int64(len(f.Data)),
+			mode:    f.Mode.Perm(),
+			modTime: f.ModTime,
+		}
+		ensureAncestors(f.Path, fs.FileInfoToDirEntry(fi))
 	}
 	for dir := range a.dirItems {
 		slices.SortFunc(a.dirItems[dir], func(x, y fs.DirEntry) int {
@@ -1934,14 +2726,15 @@ func OpenArchive(data []byte, opts ...Option) (*Archive, error) {
 	return a, nil
 }
 
-// Files returns a copy of all [File] descriptors in the archive with capacity-capped slices.
+// Files returns an independent copy of all [File] descriptors and their contents.
 func (a *Archive) Files() []File {
 	out := make([]File, len(a.files))
 	for i, f := range a.files {
 		out[i] = File{
-			Path: f.Path,
-			Data: f.Data[:len(f.Data):len(f.Data)],
-			Mode: f.Mode,
+			Path:    f.Path,
+			Data:    slices.Clone(f.Data),
+			Mode:    f.Mode,
+			ModTime: f.ModTime,
 		}
 	}
 	return out
@@ -1952,15 +2745,12 @@ func (a *Archive) Stat(name string) (fs.FileInfo, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
 	}
-	if name == "." {
-		return &memFileInfo{name: ".", mode: fs.ModeDir | 0755}, nil
-	}
 	if idx, ok := a.byPath[name]; ok {
 		f := a.files[idx]
-		return &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm()}, nil
+		return &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm(), modTime: f.ModTime}, nil
 	}
-	if _, ok := a.dirItems[name]; ok {
-		return &memFileInfo{name: path.Base(name), mode: fs.ModeDir | 0755}, nil
+	if di, ok := a.dirInfos[name]; ok {
+		return di, nil
 	}
 	return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
 }
@@ -1971,9 +2761,9 @@ func (a *Archive) ReadFile(name string) ([]byte, error) {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
 	if idx, ok := a.byPath[name]; ok {
-		return append([]byte(nil), a.files[idx].Data...), nil
+		return slices.Clone(a.files[idx].Data), nil
 	}
-	if _, ok := a.dirItems[name]; ok {
+	if _, ok := a.dirInfos[name]; ok {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
 	return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
@@ -1986,34 +2776,37 @@ func (a *Archive) Open(name string) (fs.File, error) {
 	}
 	if idx, ok := a.byPath[name]; ok {
 		f := a.files[idx]
-		info := &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm()}
+		info := &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm(), modTime: f.ModTime}
 		return &memFile{Reader: bytes.NewReader(f.Data), info: info}, nil
 	}
 	if entries, ok := a.dirItems[name]; ok {
-		dName := path.Base(name)
-		if name == "." {
-			dName = "."
+		info := a.dirInfos[name]
+		if info == nil {
+			dName := path.Base(name)
+			if name == "." {
+				dName = "."
+			}
+			info = &memFileInfo{name: dName, mode: fs.ModeDir | 0755}
 		}
-		info := &memFileInfo{name: dName, mode: fs.ModeDir | 0755}
 		return &memDir{entries: entries, info: info}, nil
 	}
 	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 }
 
 type memFileInfo struct {
-	name string
-	size int64
-	mode fs.FileMode
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
 }
 
 func (m *memFileInfo) Name() string       { return m.name }
 func (m *memFileInfo) Size() int64        { return m.size }
 func (m *memFileInfo) Mode() fs.FileMode  { return m.mode }
-func (m *memFileInfo) ModTime() time.Time { return time.Time{} }
+func (m *memFileInfo) ModTime() time.Time { return m.modTime }
 func (m *memFileInfo) IsDir() bool        { return m.mode.IsDir() }
 func (m *memFileInfo) Sys() any           { return nil }
 
-// memFile embeds *bytes.Reader so it satisfies fs.File, io.ReadSeeker, and io.ReaderAt (fixes H5 for net/http.FS).
 type memFile struct {
 	*bytes.Reader
 	info *memFileInfo

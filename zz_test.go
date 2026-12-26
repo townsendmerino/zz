@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/flate"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"runtime"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/townsendmerino/zz"
 )
@@ -180,7 +182,56 @@ func TestBufferAndStreamRoundTrips(t *testing.T) {
 	}
 }
 
-func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
+func TestMultistreamConcatenation(t *testing.T) {
+	p1 := makeSyntheticText(12000)
+	p2 := []byte(nil)
+	p3 := makeSyntheticARM64Code(16384)
+
+	c1, err := zz.Compress(nil, p1, zz.WithLevel(zz.LevelFast))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := zz.Compress(nil, p2, zz.WithLevel(zz.LevelDefault))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, err := zz.Compress(nil, p3, zz.WithLevel(zz.LevelBest))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	concat := slices_concat(c1, c2, c3)
+	want := slices_concat(p1, p2, p3)
+
+	gotBuf, err := zz.Decompress(nil, concat)
+	if err != nil || !bytes.Equal(gotBuf, want) {
+		t.Fatalf("Decompress multistream failed: err=%v len=%d want=%d", err, len(gotBuf), len(want))
+	}
+
+	zr, err := zz.NewReader(bytes.NewReader(concat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotStream, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !bytes.Equal(gotStream, want) {
+		t.Fatalf("Reader multistream failed: err=%v len=%d want=%d", err, len(gotStream), len(want))
+	}
+
+	if _, err := zz.Decompress(nil, append(append([]byte(nil), c1...), []byte("junk")...)); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on trailing garbage, got %v", err)
+	}
+}
+
+func slices_concat(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func TestArchiveFSHTTPMetadataAndListIndex(t *testing.T) {
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
@@ -198,16 +249,19 @@ func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
 	}
 	origZip := zipBuf.Bytes()
 
+	tModern := time.Date(2026, 12, 26, 15, 30, 45, 0, time.UTC)
+	tPre1970 := time.Date(1968, 7, 20, 20, 17, 40, 0, time.UTC)
+
 	files := []zz.File{
-		{Path: "README.md", Data: makeSyntheticText(16 * 1024), Mode: 0644},
-		{Path: "cmd/app/main.go", Data: makeSyntheticText(32 * 1024), Mode: 0644},
-		{Path: "bin/tool_arm64", Data: makeSyntheticARM64Code(64 * 1024), Mode: 0755},
+		{Path: "README.md", Data: makeSyntheticText(16 * 1024), Mode: 0644, ModTime: tModern},
+		{Path: "cmd/app/main.go", Data: makeSyntheticText(32 * 1024), Mode: 0644, ModTime: tPre1970},
+		{Path: "bin/tool_arm64", Data: makeSyntheticARM64Code(64 * 1024), Mode: 0755, ModTime: tModern},
 		{Path: "bin/tool_amd64", Data: makeSyntheticX86Code(64 * 1024), Mode: 0755},
 		{Path: "assets/audio.pcm", Data: makeSyntheticPCM16Stereo(16 * 1024), Mode: 0644},
-		{Path: "vendor/module.zip", Data: origZip, Mode: 0644},
+		{Path: "vendor/module.zip", Data: origZip, Mode: 0644, ModTime: tModern},
+		{Path: "empty/cache", Mode: fs.ModeDir | 0750, ModTime: tModern},
 	}
 
-	// Verify deterministic archive output across worker counts (1 vs 8)
 	var archW1, archW8 bytes.Buffer
 	if err := zz.PackFiles(&archW1, files, zz.WithLevel(zz.LevelDefault), zz.WithWorkers(1), zz.WithZipOpen(true)); err != nil {
 		t.Fatal(err)
@@ -219,13 +273,20 @@ func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
 		t.Fatal("PackFiles output differed between 1 worker and 8 workers")
 	}
 
+	rawArch := archW1.Bytes()
+	compIdxLen := int(binary.LittleEndian.Uint32(rawArch[11:15]))
+	headerAndIdxOnly := rawArch[:19+compIdxLen]
+	listed, err := zz.ListArchive(bytes.NewReader(headerAndIdxOnly))
+	if err != nil || len(listed) != len(files) {
+		t.Fatalf("ListArchive index-only failed: err=%v len=%d", err, len(listed))
+	}
+
 	for _, level := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
 		var archBuf bytes.Buffer
 		if err := zz.PackFiles(&archBuf, files, zz.WithLevel(level), zz.WithZipOpen(true)); err != nil {
 			t.Fatalf("L%d PackFiles: %v", level, err)
 		}
 
-		// Verify WithMaxMemory(math.MaxInt64) works without integer overflow!
 		unpackedMax, err := zz.UnpackFiles(bytes.NewReader(archBuf.Bytes()), zz.WithMaxMemory(math.MaxInt64))
 		if err != nil || len(unpackedMax) != len(files) {
 			t.Fatalf("L%d UnpackFiles(MaxInt64): err=%v len=%d", level, err, len(unpackedMax))
@@ -243,8 +304,19 @@ func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
 			t.Fatalf("L%d fstest.TestFS failed: %v", level, err)
 		}
 
-		// Verify H4: appending to Files()[0].Data does not overwrite Files()[1].Data,
-		// and mutating ReadDir results does not mutate Archive state!
+		stModern, err := arch.Stat("README.md")
+		if err != nil || !stModern.ModTime().Equal(tModern) {
+			t.Fatalf("L%d expected ModTime %v, got %v (err=%v)", level, tModern, stModern.ModTime(), err)
+		}
+		stPre, err := arch.Stat("cmd/app/main.go")
+		if err != nil || !stPre.ModTime().Equal(tPre1970) {
+			t.Fatalf("L%d expected pre-1970 ModTime %v, got %v (err=%v)", level, tPre1970, stPre.ModTime(), err)
+		}
+		stEmpty, err := arch.Stat("empty/cache")
+		if err != nil || !stEmpty.IsDir() || !stEmpty.ModTime().Equal(tModern) {
+			t.Fatalf("L%d empty dir stat failed: %+v err=%v", level, stEmpty, err)
+		}
+
 		flist := arch.Files()
 		origSecond := append([]byte(nil), flist[1].Data...)
 		_ = append(flist[0].Data, []byte("MUTATION_TEST_BYTES")...)
@@ -262,7 +334,6 @@ func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
 			t.Fatal("mutating fs.ReadDir slice corrupted internal Archive directory entries")
 		}
 
-		// Verify H5: net/http.FS serves extensionless files (MIME sniffing Seek) and HTTP Range requests!
 		srv := httptest.NewServer(http.FileServer(http.FS(arch)))
 		req, _ := http.NewRequest("GET", srv.URL+"/bin/tool_arm64", nil)
 		req.Header.Set("Range", "bytes=8-23")
@@ -272,11 +343,40 @@ func TestArchiveFSHTTPAndDeterminism(t *testing.T) {
 			t.Fatal(err)
 		}
 		rangeBody, _ := io.ReadAll(resp.Body)
+		lastMod := resp.Header.Get("Last-Modified")
 		_ = resp.Body.Close()
 		srv.Close()
 		if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(rangeBody, files[2].Data[8:24]) {
 			t.Fatalf("http.FS Range request failed: status=%d len=%d", resp.StatusCode, len(rangeBody))
 		}
+		if lastMod == "" {
+			t.Fatal("expected Last-Modified HTTP header from ModTime")
+		}
+	}
+
+	srcDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcDir, "empty_sub", "leaf"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(srcDir, "hello.txt")
+	if err := os.WriteFile(filePath, []byte("hello archive"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filePath, tModern, tModern)
+
+	var dirArch bytes.Buffer
+	if err := zz.PackDir(&dirArch, srcDir); err != nil {
+		t.Fatal(err)
+	}
+	dstDir := t.TempDir()
+	if err := zz.UnpackDir(bytes.NewReader(dirArch.Bytes()), dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(filepath.Join(dstDir, "empty_sub", "leaf")); err != nil || !st.IsDir() {
+		t.Fatalf("expected empty subdirectory unpacked on disk, got err=%v", err)
+	}
+	if st, err := os.Stat(filepath.Join(dstDir, "hello.txt")); err != nil || !st.ModTime().UTC().Truncate(time.Second).Equal(tModern) {
+		t.Fatalf("expected unpacked file ModTime %v, got %v (err=%v)", tModern, st.ModTime(), err)
 	}
 }
 
@@ -298,8 +398,7 @@ func (f *failingReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func TestSecurityAndReaderConventions(t *testing.T) {
-	// 1. Reject invalid, traversal, backslash, duplicate, and conflicting file/dir paths
+func TestSecurityContextAndReaderConventions(t *testing.T) {
 	for _, bad := range []string{"../evil", "/etc/passwd", "a/../../evil", "a\x00b", "a\\b", "c:foo", ""} {
 		var buf bytes.Buffer
 		err := zz.PackFiles(&buf, []zz.File{{Path: bad, Data: []byte("hi")}})
@@ -318,7 +417,6 @@ func TestSecurityAndReaderConventions(t *testing.T) {
 		}
 	}
 
-	// 2. Reject nested symlink escape sub/deep/x.txt via os.Root (C6)
 	if runtime.GOOS != "windows" {
 		var arch bytes.Buffer
 		if err := zz.PackFiles(&arch, []zz.File{{Path: "sub/deep/target.txt", Data: []byte("escape")}}); err != nil {
@@ -336,12 +434,40 @@ func TestSecurityAndReaderConventions(t *testing.T) {
 			t.Fatal("expected UnpackDir to block nested symlink escape sub/deep/target.txt")
 		}
 		if _, err := os.Stat(filepath.Join(outside, "deep", "target.txt")); !os.IsNotExist(err) {
-			t.Fatal("nested symlink escape wrote outside destDir!")
+			t.Fatal("nested symlink escape wrote outside destDir")
 		}
 	}
 
-	// 3. Reader io conventions (H6): preserves trailing bytes on bufio.Reader, doesn't hijack caller's bufio.Reader,
-	// maps truncated stream to io.ErrUnexpectedEOF, and preserves underlying I/O errors.
+	var bomb bytes.Buffer
+	bomb.WriteString("ZFRM\x00\x02")
+	bomb.WriteByte(0)
+	var uv [10]byte
+	n := binary.PutUvarint(uv[:], 16<<20)
+	bomb.Write(uv[:n])
+	bomb.WriteByte(1)
+	bomb.WriteByte(4)
+	bomb.Write([]byte{0, 0, 0, 0})
+	bomb.Write([]byte{0xff, 0xff, 0xff, 0xff})
+	bomb.Write([]byte{0, 0, 0, 0, 0})
+	if _, err := zz.Decompress(nil, bomb.Bytes(), zz.WithMaxMemory(512<<20)); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on crafted header bomb, got %v", err)
+	}
+	zeros := make([]byte, 8<<20)
+	zComp, err := zz.Compress(nil, zeros, zz.WithLevel(zz.LevelFast), zz.WithBlockSize(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zDec, err := zz.Decompress(nil, zComp)
+	if err != nil || !bytes.Equal(zDec, zeros) {
+		t.Fatalf("progressive high-ratio Decompress failed: err=%v len=%d", err, len(zDec))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := zz.Compress(nil, makeSyntheticText(64*1024), zz.WithContext(ctx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Compress, got %v", err)
+	}
+
 	payload := makeSyntheticText(8192)
 	comp, err := zz.Compress(nil, payload, zz.WithLevel(zz.LevelFast))
 	if err != nil {
@@ -353,6 +479,7 @@ func TestSecurityAndReaderConventions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	zr.Multistream(false)
 	out, err := io.ReadAll(zr)
 	if err != nil || !bytes.Equal(out, payload) {
 		t.Fatalf("Reader decode failed: %v", err)
@@ -361,7 +488,7 @@ func TestSecurityAndReaderConventions(t *testing.T) {
 	if err != nil || string(trailing) != "TRAILING_BYTES" {
 		t.Fatalf("expected exact trailing bytes preserved on caller bufio.Reader, got %q (err=%v)", string(trailing), err)
 	}
-	// Resetting zr to another reader must NOT redirect callerBR!
+
 	otherComp, _ := zz.Compress(nil, []byte("second"))
 	_ = zr.Reset(bytes.NewReader(otherComp))
 	out2, err := io.ReadAll(zr)
@@ -370,14 +497,12 @@ func TestSecurityAndReaderConventions(t *testing.T) {
 		t.Fatalf("Reader.Reset failed: %q %v", string(out2), err)
 	}
 
-	// Truncated stream -> io.ErrUnexpectedEOF
 	trReader, _ := zz.NewReader(bytes.NewReader(comp[:len(comp)/2]))
 	_, err = io.ReadAll(trReader)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected io.ErrUnexpectedEOF on truncated stream, got %v", err)
 	}
 
-	// Underlying transport error -> preserved, not masked as ErrCorrupt
 	failR, _ := zz.NewReader(&failingReader{data: comp[:10]})
 	_, err = io.ReadAll(failR)
 	if !errors.Is(err, customIOErr{}) {

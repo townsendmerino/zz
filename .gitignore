@@ -1,6 +1,7 @@
 /zz
 /zz-*
 *.zz
+!testdata/golden/*.zz
 *.zst
 *.knz
 *.xz
