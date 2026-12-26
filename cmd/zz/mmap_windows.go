@@ -26,7 +26,8 @@ func mmapReadOnly(f *os.File, size int64) ([]byte, func(), bool) {
 		_ = syscall.CloseHandle(h)
 		return nil, nil, false
 	}
-	s := unsafe.Slice((*byte)(unsafe.Pointer(addr)), int(size))
+	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+	s := unsafe.Slice((*byte)(ptr), int(size))
 	return s[:len(s):len(s)], func() {
 		_ = syscall.UnmapViewOfFile(addr)
 		_ = syscall.CloseHandle(h)

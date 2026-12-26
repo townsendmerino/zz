@@ -19,7 +19,8 @@ import (
 
 var updateGolden = flag.Bool("update-golden", false, "regenerate testdata/golden/*.zz backward-compatibility fixtures")
 
-func deterministicGoldenCorpus() (streamPayload []byte, archFiles []zz.File) {
+func deterministicGoldenCorpus(t *testing.T, goldenDir string) (streamPayload []byte, archFiles []zz.File) {
+	t.Helper()
 	textPart := makeSyntheticText(48 * 1024)
 	armPart := makeSyntheticARM64Code(32 * 1024)
 	x86Part := makeSyntheticX86Code(32 * 1024)
@@ -32,31 +33,53 @@ func deterministicGoldenCorpus() (streamPayload []byte, archFiles []zz.File) {
 
 	streamPayload = slices_concat(textPart, armPart, periodic)
 
-	var zipBuf bytes.Buffer
-	zw := zip.NewWriter(&zipBuf)
-	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-		return flate.NewWriter(out, 6)
-	})
-	fw, _ := zw.Create("pkg/data.go")
-	_, _ = fw.Write(textPart[:16*1024])
-	_ = zw.Close()
-
 	ts := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	depZipPath := filepath.Join(goldenDir, "dep.zip")
+	if *updateGolden {
+		if err := os.MkdirAll(goldenDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		var zipBuf bytes.Buffer
+		zw := zip.NewWriter(&zipBuf)
+		zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+			return flate.NewWriter(out, 6)
+		})
+		fw, err := zw.CreateHeader(&zip.FileHeader{
+			Name:     "pkg/data.go",
+			Method:   zip.Deflate,
+			Modified: ts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(textPart[:16*1024])
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(depZipPath, zipBuf.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	depZipBytes, err := os.ReadFile(depZipPath)
+	if err != nil {
+		t.Fatalf("missing golden zip fixture %s (run with -update-golden): %v", depZipPath, err)
+	}
+
 	archFiles = []zz.File{
 		{Path: "src/server.go", Data: textPart, Mode: 0644, ModTime: ts},
 		{Path: "src/server_copy.go", Data: textPart, Mode: 0644, ModTime: ts},
 		{Path: "bin/app_arm64", Data: armPart, Mode: 0755, ModTime: ts},
 		{Path: "bin/app_amd64", Data: x86Part, Mode: 0755, ModTime: ts},
 		{Path: "audio/clip.pcm", Data: periodic, Mode: 0644, ModTime: ts},
-		{Path: "vendor/dep.zip", Data: zipBuf.Bytes(), Mode: 0644, ModTime: ts},
+		{Path: "vendor/dep.zip", Data: depZipBytes, Mode: 0644, ModTime: ts},
 		{Path: "var/empty", Mode: fs.ModeDir | 0750, ModTime: ts},
 	}
 	return streamPayload, archFiles
 }
 
 func TestGoldenWireCompatibility(t *testing.T) {
-	streamPayload, archFiles := deterministicGoldenCorpus()
 	goldenDir := filepath.Join("testdata", "golden")
+	streamPayload, archFiles := deterministicGoldenCorpus(t, goldenDir)
 
 	streamCases := []struct {
 		file  string
@@ -77,9 +100,6 @@ func TestGoldenWireCompatibility(t *testing.T) {
 	}
 
 	if *updateGolden {
-		if err := os.MkdirAll(goldenDir, 0755); err != nil {
-			t.Fatal(err)
-		}
 		for _, sc := range streamCases {
 			c, err := zz.Compress(nil, streamPayload, zz.WithLevel(sc.level), zz.WithBlockSize(64*1024), zz.WithWorkers(2))
 			if err != nil {
