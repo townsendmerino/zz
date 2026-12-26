@@ -6,6 +6,28 @@
 
 `zz` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) lossless compression library and multi-file archiver. Instead of treating every file as an undifferentiated byte stream, `zz` classifies blocks and archive entries on the fly and routes them across specialized pre-filters and entropy coders—combining high-speed table-Huffman LZ77, context-mixed 16-lane rANS LZ, SA-IS Burrows-Wheeler + LZP + word-dictionary text modeling, bijective ARM64 & x86-64 machine-code branch filters, fixed-stride ZigZag delta filtering, gear-hash FastCDC deduplication, and bit-exact `.zip` DEFLATE container decomposition.
 
+## Table of Contents
+
+- [Introduction](#zz--content-aware-multi-lane-compression--archiving-in-pure-go)
+- [Highlights](#highlights)
+- [Installation](#installation)
+  - [Go Library](#go-library)
+  - [CLI (`zz`)](#cli-zz)
+- [Compression Levels & Algorithm Routing](#compression-levels--algorithm-routing)
+- [Go Library Usage](#go-library-usage)
+  - [1. In-Memory Buffers (`Compress` / `Decompress`)](#1-in-memory-buffers-compress--decompress)
+  - [2. Streaming `io.Writer` / `io.Reader`](#2-streaming-iowriter--ioreader)
+  - [3. Multi-File Archives, Index Inspection, & `io/fs.FS`](#3-multi-file-archives-index-inspection--iofsfs)
+  - [Configuration Options](#configuration-options)
+- [CLI Reference (`cmd/zz`)](#cli-reference-cmdzz)
+  - [Common CLI Examples](#common-cli-examples)
+- [Benchmarks](#benchmarks-apple-m1-pro-8-cores)
+  - [1. Multi-Dataset Overview (Disk-to-Disk)](#1-multi-dataset-overview-disk-to-disk)
+  - [2. Pure-Go Library Peers (In-Memory API)](#2-pure-go-library-peers-in-memory-api-8-cores-goexperimentsimd)
+  - [3. Standard CLI Compression Utilities (Disk-to-Disk)](#3-standard-cli-compression-utilities-disk-to-disk-8-cores)
+- [Documentation](#documentation)
+- [License](#license)
+
 ## Highlights
 
 - **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`). Compiles out of the box across macOS, Linux, Windows, BSD, and 32-bit or big-endian targets (`arm64`, `amd64`, `386`, `s390x`, `riscv64`).
