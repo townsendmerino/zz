@@ -718,18 +718,15 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		ws.col.Put(stL, frL, stateLow)
 
 		litCount++
-		if (litCount % weightEvery) == 0 {
+		if (litCount & (weightEvery - 1)) == 0 {
 			wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
 			wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
 		}
-		cdf.AdaptWarm(mExpH, hi, 5)
-		cdf.AdaptWarm(mBefH, hi, 5)
-		cdf.AdaptWarm(mAbvH, hi, 5)
-		cdf.AdaptWarm(mExpL, lo, 5)
-		cdf.AdaptWarm(mBefL, lo, 5)
-		cdf.AdaptWarm(mAbvL, lo, 5)
+		cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)
+		cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
 	}
 
+	tBytes := boolsAsBytes(taint)
 	hasBlockTaint := false
 	var segSeqs uint32
 	const flushCap = 256 * 1024
@@ -803,8 +800,7 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		if (segSeqs & 7) == 0 {
 			wTok.Learn2(tm1, tm2, tok, 4)
 		}
-		cdf.AdaptWarm(tm1, tok, 5)
-		cdf.AdaptWarm(tm2, tok, 5)
+		cdf.AdaptWarm2(tm1, tm2, tok, 5)
 
 		if s.litLen >= 3 {
 			encodeExtraLen(&ws.col, &m.litExtra, &m.litLog, s.litLen-3, stateTokB)
@@ -928,17 +924,12 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		if dist > pos {
 			hasBlockTaint = true
 			clear(pass1[pos : pos+ml])
-			for k := range ml {
-				taint[pos+k] = true
-			}
+			fillOnes(tBytes[pos : pos+ml])
 		} else if !hasBlockTaint {
 			copy(pass1[pos:pos+ml], block[pos:pos+ml])
 		} else {
-			from := pos - dist
-			for k := range ml {
-				pass1[pos+k] = pass1[from+k]
-				taint[pos+k] = taint[from+k]
-			}
+			copyOverlapBytes(pass1, pos, dist, ml)
+			copyOverlapBytes(tBytes, pos, dist, ml)
 		}
 
 		a, b, c, d := rep[0], rep[1], rep[2], rep[3]
@@ -1038,14 +1029,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 	}
 	taint := ws.taint
 	clear(taint)
-
-	if cap(ws.pad) < len(src)+cdf.Slack {
-		ws.pad = make([]byte, len(src)+cdf.Slack)
-	} else {
-		ws.pad = ws.pad[:len(src)+cdf.Slack]
-	}
-	copy(ws.pad, src)
-	clear(ws.pad[len(src):])
+	tBytes := boolsAsBytes(taint)
 
 	m := &ws.models
 	m.Reset()
@@ -1063,60 +1047,94 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 	outPos := 0
 	var rd cdf.RansReader
 
-	decodeLiteral := func(at int, place int) bool {
-		if at >= outLen {
+	decodeLiteralRun := func(startPos, count int) bool {
+		if count == 0 {
+			return true
+		}
+		endPos := startPos + count
+		if endPos > outLen {
 			return false
 		}
-		var before, above, expected uint32
-		if at > 0 {
-			before = uint32(dst[at-1])
-		}
-		if at >= stride {
-			above = uint32(dst[at-stride])
-		}
-		if at >= rep[0] {
-			expected = uint32(dst[at-rep[0]])
-		}
-		al := uint32(at & 3)
-		pl := uint32(min(place, 3))
-		first := uint32(0)
-		if place == 0 {
-			first = 1
-		}
+		_ = dst[endPos-1]
+		r0 := rep[0]
+		fastBounds := startPos >= stride && startPos >= r0 && startPos > 0
+		for i := range count {
+			at := startPos + i
+			var before, above, expected uint32
+			if fastBounds {
+				before = uint32(dst[at-1])
+				above = uint32(dst[at-stride])
+				expected = uint32(dst[at-r0])
+			} else {
+				if at > 0 {
+					before = uint32(dst[at-1])
+				}
+				if at >= stride {
+					above = uint32(dst[at-stride])
+				}
+				if at >= r0 {
+					expected = uint32(dst[at-r0])
+				}
+			}
+			al := uint32(at & 3)
+			pl := uint32(min(i, 3))
+			first := uint32(0)
+			if i == 0 {
+				first = 1
+			}
 
-		mExpH := &m.expHigh[(pl<<4)|(expected>>4)]
-		mBefH := &m.befHigh[(al<<8)|before]
-		mAbvH := &m.abvHigh[(al<<4)|(above>>4)]
-		hi := rd.Decode(stateHigh, cdf.Mix3(mExpH, mBefH, mAbvH, &wHi[first]))
+			mExpH := &m.expHigh[(pl<<4)|(expected>>4)]
+			mBefH := &m.befHigh[(al<<8)|before]
+			mAbvH := &m.abvHigh[(al<<4)|(above>>4)]
+			expAlt := 32 | (expected & 15)
+			abvAlt := 16 | (above & 15)
 
-		fits := uint32(0)
-		expCtx := hi
-		if (expected >> 4) == hi {
-			fits = 1
-			expCtx = 32 | (expected & 15)
+			litCount++
+			if (litCount & (weightEvery - 1)) != 0 {
+				hi := rd.DecodeMix3AdaptWarm3(stateHigh, mExpH, mBefH, mAbvH, &wHi[first], 5)
+				expMatch := (expected >> 4) == hi
+				fits := uint32(0)
+				expCtx := hi
+				if expMatch {
+					fits = 1
+					expCtx = expAlt
+				}
+				abvCtx := hi
+				if (above >> 4) == hi {
+					abvCtx = abvAlt
+				}
+				mExpL := &m.expLow[(first<<6)|expCtx]
+				mBefL := &m.befLow[(hi<<4)|(before>>4)]
+				mAbvL := &m.abvLow[(al<<5)|abvCtx]
+				lo := rd.DecodeMix3AdaptWarm3(stateLow, mExpL, mBefL, mAbvL, &wLo[fits], 5)
+				dst[at] = byte((hi << 4) | lo)
+			} else {
+				hi := rd.DecodeMix3(stateHigh, mExpH, mBefH, mAbvH, &wHi[first])
+				expMatch := (expected >> 4) == hi
+				fits := uint32(0)
+				expCtx := hi
+				if expMatch {
+					fits = 1
+					expCtx = expAlt
+				}
+				abvCtx := hi
+				if (above >> 4) == hi {
+					abvCtx = abvAlt
+				}
+				mExpL := &m.expLow[(first<<6)|expCtx]
+				mBefL := &m.befLow[(hi<<4)|(before>>4)]
+				mAbvL := &m.abvLow[(al<<5)|abvCtx]
+				lo := rd.DecodeMix3(stateLow, mExpL, mBefL, mAbvL, &wLo[fits])
+				dst[at] = byte((hi << 4) | lo)
+				wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
+				wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
+				cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)
+				cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
+				if rd.Overrun() {
+					return false
+				}
+			}
 		}
-		abvCtx := hi
-		if (above >> 4) == hi {
-			abvCtx = 16 | (above & 15)
-		}
-		mExpL := &m.expLow[(first<<6)|expCtx]
-		mBefL := &m.befLow[(hi<<4)|(before>>4)]
-		mAbvL := &m.abvLow[(al<<5)|abvCtx]
-		lo := rd.Decode(stateLow, cdf.Mix3(mExpL, mBefL, mAbvL, &wLo[fits]))
-
-		dst[at] = byte((hi << 4) | lo)
-
-		litCount++
-		if (litCount % weightEvery) == 0 {
-			wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
-			wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
-		}
-		cdf.AdaptWarm(mExpH, hi, 5)
-		cdf.AdaptWarm(mBefH, hi, 5)
-		cdf.AdaptWarm(mAbvH, hi, 5)
-		cdf.AdaptWarm(mExpL, lo, 5)
-		cdf.AdaptWarm(mBefL, lo, 5)
-		cdf.AdaptWarm(mAbvL, lo, 5)
 		return !rd.Overrun()
 	}
 
@@ -1125,9 +1143,9 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 		if inEnd-inPos < 11 {
 			return nil, nil, false, false
 		}
-		segSize := int(ws.pad[inPos]) | int(ws.pad[inPos+1])<<8 | int(ws.pad[inPos+2])<<16
-		nSeqs := binary.LittleEndian.Uint32(ws.pad[inPos+3 : inPos+7])
-		tailLits := binary.LittleEndian.Uint32(ws.pad[inPos+7 : inPos+11])
+		segSize := int(src[inPos]) | int(src[inPos+1])<<8 | int(src[inPos+2])<<16
+		nSeqs := binary.LittleEndian.Uint32(src[inPos+3 : inPos+7])
+		tailLits := binary.LittleEndian.Uint32(src[inPos+7 : inPos+11])
 		inPos += 11
 		if inEnd-inPos < segSize {
 			return nil, nil, false, false
@@ -1135,7 +1153,19 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 		if uint64(nSeqs)*uint64(minMatch)+uint64(tailLits) > uint64(outLen-outPos) {
 			return nil, nil, false, false
 		}
-		if !rd.Init(ws.pad[inPos:], segSize, numStates) {
+		segBuf := src[inPos:]
+		if inEnd-inPos < segSize+cdf.Slack {
+			needPad := segSize + cdf.Slack
+			if cap(ws.pad) < needPad {
+				ws.pad = make([]byte, needPad)
+			} else {
+				ws.pad = ws.pad[:needPad]
+			}
+			copy(ws.pad, src[inPos:inPos+segSize])
+			clear(ws.pad[segSize:])
+			segBuf = ws.pad
+		}
+		if !rd.Init(segBuf, segSize, numStates) {
 			return nil, nil, false, false
 		}
 		inPos += segSize
@@ -1144,36 +1174,52 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 			al := uint32(outPos & 3)
 			tm1 := &m.tokModel[lastKind*4+al]
 			tm2 := &m.tokModel2[lastLenClass*8+lastLitClass]
-			tok := rd.Decode(stateTokA, cdf.Mix2(tm1, tm2, &wTok))
-			if (seqNum & 7) == 0 {
+			var tok uint32
+			if (seqNum & 7) != 0 {
+				tok = rd.DecodeMix2AdaptWarm2(stateTokA, tm1, tm2, &wTok, 5)
+			} else {
+				tok = rd.DecodeMix2(stateTokA, tm1, tm2, &wTok)
 				wTok.Learn2(tm1, tm2, tok, 4)
+				cdf.AdaptWarm2(tm1, tm2, tok, 5)
 			}
-			cdf.AdaptWarm(tm1, tok, 5)
-			cdf.AdaptWarm(tm2, tok, 5)
 
 			litLen := tok >> 2
 			matGroup := tok & 3
 			if litLen == 3 {
-				extra, okE := decodeExtraLen(&rd, &m.litExtra, &m.litLog, stateTokB)
-				if !okE {
-					return nil, nil, false, false
+				sym := rd.DecodeAloneAdaptWarm(stateTokB, &m.litExtra[0], 5)
+				if sym < 15 {
+					litLen += sym
+				} else {
+					g := rd.DecodeAloneAdaptWarm(stateTokB, &m.litLog, 5)
+					if g == 15 {
+						g += rd.Bits(stateTokB, 4)
+					}
+					if g > 25 {
+						return nil, nil, false, false
+					}
+					var rest uint32
+					if g > 12 {
+						rest = rd.Bits(stateTokB, g-12) << 12
+					}
+					if g > 0 {
+						rest |= rd.Bits(stateTokB, min(g, 12))
+					}
+					litLen += 15 + ((uint32(1) << g) - 1) + rest
 				}
-				litLen += extra
 			}
 			if uint64(litLen) > uint64(outLen-outPos) {
 				return nil, nil, false, false
 			}
-			for i := range int(litLen) {
-				if !decodeLiteral(outPos+i, i) {
+			if litLen > 0 {
+				if !decodeLiteralRun(outPos, int(litLen)) {
 					return nil, nil, false, false
 				}
+				outPos += int(litLen)
 			}
-			outPos += int(litLen)
 
 			kind := matGroup
 			if matGroup == 3 {
-				olderSym := rd.Decode(stateTokB, cdf.Alone(&m.repOlder))
-				cdf.AdaptWarm(&m.repOlder, olderSym, 5)
+				olderSym := rd.DecodeAloneAdaptWarm(stateTokB, &m.repOlder, 5)
 				if olderSym > 1 {
 					return nil, nil, false, false
 				}
@@ -1182,8 +1228,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 
 			matAlign := uint32(outPos & 3)
 			mm := &m.matLenMod[kind*4+matAlign]
-			mlSym := rd.Decode(stateTokA, cdf.Alone(mm))
-			cdf.AdaptWarm(mm, mlSym, 5)
+			mlSym := rd.DecodeAloneAdaptWarm(stateTokA, mm, 5)
 
 			matLen := minMatch + mlSym
 			if mlSym == 15 {
@@ -1191,8 +1236,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 				if kind > 0 {
 					isRep = 1
 				}
-				g := rd.Decode(stateTokB, cdf.Alone(&m.matLog[isRep]))
-				cdf.AdaptWarm(&m.matLog[isRep], g, 5)
+				g := rd.DecodeAloneAdaptWarm(stateTokB, &m.matLog[isRep], 5)
 				if g == 15 {
 					g += rd.Bits(stateTokB, 4)
 				}
@@ -1214,25 +1258,20 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 			if kind == 0 {
 				lenCl := min(matLen-minMatch, 3)
 				mLow := &m.distLow[lenCl*8+uint32(outPos&7)]
-				low4 := rd.Decode(stateTokB, cdf.Alone(mLow))
-				cdf.AdaptWarm(mLow, low4, 5)
+				low4 := rd.DecodeAloneAdaptWarm(stateTokB, mLow, 5)
 
 				mSlot := &m.distSlot[lenCl*16]
-				slot := rd.Decode(stateTokA, cdf.Alone(mSlot))
-				cdf.AdaptWarm(mSlot, slot, 5)
+				slot := rd.DecodeAloneAdaptWarm(stateTokA, mSlot, 5)
 				if slot == 15 {
-					s2 := rd.Decode(stateTokA, cdf.Alone(&m.distSlot2[0]))
-					cdf.AdaptWarm(&m.distSlot2[0], s2, 5)
+					s2 := rd.DecodeAloneAdaptWarm(stateTokA, &m.distSlot2[0], 5)
 					if s2 < 15 {
 						slot = 15 + s2
 					} else {
-						s3 := rd.Decode(stateTokA, cdf.Alone(&m.distSlot2[1]))
-						cdf.AdaptWarm(&m.distSlot2[1], s3, 5)
+						s3 := rd.DecodeAloneAdaptWarm(stateTokA, &m.distSlot2[1], 5)
 						if s3 < 15 {
 							slot = 30 + s3
 						} else {
-							s4 := rd.Decode(stateTokA, cdf.Alone(&m.distSlot2[2]))
-							cdf.AdaptWarm(&m.distSlot2[2], s4, 5)
+							s4 := rd.DecodeAloneAdaptWarm(stateTokA, &m.distSlot2[2], 5)
 							slot = 45 + s4
 						}
 					}
@@ -1274,37 +1313,20 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 			if dist > outPos {
 				hasBlockTaint = true
 				clear(dst[outPos : outPos+ml])
-				for k := range ml {
-					taint[outPos+k] = true
-				}
+				fillOnes(tBytes[outPos : outPos+ml])
 				var okB bool
 				deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
 				if !okB {
 					return nil, nil, false, true
 				}
 			} else if !hasBlockTaint {
-				from := outPos - dist
-				if dist >= ml {
-					copy(dst[outPos:outPos+ml], dst[from:from+ml])
-				} else {
-					copied := copy(dst[outPos:outPos+ml], dst[from:outPos])
-					for copied < ml {
-						copied += copy(dst[outPos+copied:outPos+ml], dst[outPos:outPos+copied])
-					}
-				}
+				copyMatchFast(dst, outPos, dist, ml, outLen)
 			} else {
 				from := outPos - dist
-				anyTaint := false
-				for k := range ml {
-					b := dst[from+k]
-					t := taint[from+k]
-					dst[outPos+k] = b
-					taint[outPos+k] = t
-					if t {
-						anyTaint = true
-					}
-				}
-				if anyTaint {
+				copyMatchFast(dst, outPos, dist, ml, outLen)
+				checkLen := min(dist, ml)
+				if hasTaintByte(tBytes, from, checkLen) {
+					copyOverlapBytes(tBytes, outPos, dist, ml)
 					var okB bool
 					deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
 					if !okB {
@@ -1334,12 +1356,12 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 		if uint64(tailLits) > uint64(outLen-outPos) {
 			return nil, nil, false, false
 		}
-		for i := range int(tailLits) {
-			if !decodeLiteral(outPos+i, i) {
+		if tailLits > 0 {
+			if !decodeLiteralRun(outPos, int(tailLits)) {
 				return nil, nil, false, false
 			}
+			outPos += int(tailLits)
 		}
-		outPos += int(tailLits)
 
 		if !rd.FinishedCleanly() {
 			return nil, nil, false, false

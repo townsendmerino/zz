@@ -135,13 +135,13 @@ func NewWeights(n int) Weights {
 }
 
 func modelProbU64(m *Cdf16, s uint32) uint64 {
-	var lo, hi uint32
+	s &= 15
+	var lo uint32
 	if s > 0 {
 		lo = uint32(m.C[s])
 	}
-	if s == 15 {
-		hi = ProbOne
-	} else {
+	hi := uint32(ProbOne)
+	if s < 15 {
 		hi = uint32(m.C[s+1])
 	}
 	return uint64(hi - lo)
@@ -202,36 +202,6 @@ func (w *Weights) Learn4(m0, m1, m2, m3 *Cdf16, s uint32, rateShift uint32) {
 	w.W[3] = uint16(w3)
 }
 
-func mix2At(m0, m1 *Cdf16, w0, w1, idx uint32) uint32 {
-	if idx == 0 {
-		return 0
-	}
-	if idx == 16 {
-		return ProbOne
-	}
-	return ((uint32(m0.C[idx]) * w0) >> 16) + ((uint32(m1.C[idx]) * w1) >> 16) + idx*Floor
-}
-
-func mix3At(m0, m1, m2 *Cdf16, w0, w1, w2, idx uint32) uint32 {
-	if idx == 0 {
-		return 0
-	}
-	if idx == 16 {
-		return ProbOne
-	}
-	return ((uint32(m0.C[idx]) * w0) >> 16) + ((uint32(m1.C[idx]) * w1) >> 16) + ((uint32(m2.C[idx]) * w2) >> 16) + idx*Floor
-}
-
-func mix4At(m0, m1, m2, m3 *Cdf16, w0, w1, w2, w3, idx uint32) uint32 {
-	if idx == 0 {
-		return 0
-	}
-	if idx == 16 {
-		return ProbOne
-	}
-	return ((uint32(m0.C[idx]) * w0) >> 16) + ((uint32(m1.C[idx]) * w1) >> 16) + ((uint32(m2.C[idx]) * w2) >> 16) + ((uint32(m3.C[idx]) * w3) >> 16) + idx*Floor
-}
-
 func AloneInterval(m *Cdf16, s uint32) (start, freq uint32) {
 	s &= 15
 	if s > 0 {
@@ -239,7 +209,8 @@ func AloneInterval(m *Cdf16, s uint32) (start, freq uint32) {
 	}
 	end := uint32(ProbOne)
 	if s < 15 {
-		end = ((uint32(m.C[s+1]) * WeightSum) >> 16) + (s+1)*Floor
+		s1 := s + 1
+		end = ((uint32(m.C[s1]) * WeightSum) >> 16) + s1*Floor
 	}
 	return start, end - start
 }
@@ -247,22 +218,198 @@ func AloneInterval(m *Cdf16, s uint32) (start, freq uint32) {
 func Mix2Interval(m0, m1 *Cdf16, w *Weights, s uint32) (start, freq uint32) {
 	s &= 15
 	w0, w1 := uint32(w.W[0]), uint32(w.W[1])
-	st := mix2At(m0, m1, w0, w1, s)
-	return st, mix2At(m0, m1, w0, w1, s+1) - st
+	if s > 0 {
+		start = ((uint32(m0.C[s]) * w0) >> 16) + ((uint32(m1.C[s]) * w1) >> 16) + s*Floor
+	}
+	end := uint32(ProbOne)
+	if s < 15 {
+		s1 := s + 1
+		end = ((uint32(m0.C[s1]) * w0) >> 16) + ((uint32(m1.C[s1]) * w1) >> 16) + s1*Floor
+	}
+	return start, end - start
 }
 
 func Mix3Interval(m0, m1, m2 *Cdf16, w *Weights, s uint32) (start, freq uint32) {
 	s &= 15
 	w0, w1, w2 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2])
-	st := mix3At(m0, m1, m2, w0, w1, w2, s)
-	return st, mix3At(m0, m1, m2, w0, w1, w2, s+1) - st
+	if s > 0 {
+		start = ((uint32(m0.C[s]) * w0) >> 16) + ((uint32(m1.C[s]) * w1) >> 16) + ((uint32(m2.C[s]) * w2) >> 16) + s*Floor
+	}
+	end := uint32(ProbOne)
+	if s < 15 {
+		s1 := s + 1
+		end = ((uint32(m0.C[s1]) * w0) >> 16) + ((uint32(m1.C[s1]) * w1) >> 16) + ((uint32(m2.C[s1]) * w2) >> 16) + s1*Floor
+	}
+	return start, end - start
 }
 
 func Mix4Interval(m0, m1, m2, m3 *Cdf16, w *Weights, s uint32) (start, freq uint32) {
 	s &= 15
 	w0, w1, w2, w3 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2]), uint32(w.W[3])
-	st := mix4At(m0, m1, m2, m3, w0, w1, w2, w3, s)
-	return st, mix4At(m0, m1, m2, m3, w0, w1, w2, w3, s+1) - st
+	if s > 0 {
+		start = ((uint32(m0.C[s]) * w0) >> 16) + ((uint32(m1.C[s]) * w1) >> 16) + ((uint32(m2.C[s]) * w2) >> 16) + ((uint32(m3.C[s]) * w3) >> 16) + s*Floor
+	}
+	end := uint32(ProbOne)
+	if s < 15 {
+		s1 := s + 1
+		end = ((uint32(m0.C[s1]) * w0) >> 16) + ((uint32(m1.C[s1]) * w1) >> 16) + ((uint32(m2.C[s1]) * w2) >> 16) + ((uint32(m3.C[s1]) * w3) >> 16) + s1*Floor
+	}
+	return start, end - start
+}
+
+func decodeAloneScalar(m *Cdf16, v uint32) (s, start, freq uint32) {
+	var idx, lo uint32
+	hi := uint32(ProbOne)
+
+	d := ((uint32(m.C[8]) * WeightSum) >> 16) + 8*Floor
+	if v >= d {
+		idx = 8
+		lo = d
+	} else {
+		hi = d
+	}
+	mid := (idx + 4) & 15
+	d = ((uint32(m.C[mid]) * WeightSum) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 2) & 15
+	d = ((uint32(m.C[mid]) * WeightSum) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 1) & 15
+	d = ((uint32(m.C[mid]) * WeightSum) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	return idx, lo, hi - lo
+}
+
+func decodeMix2Scalar(m0, m1 *Cdf16, w *Weights, v uint32) (s, start, freq uint32) {
+	w0, w1 := uint32(w.W[0]), uint32(w.W[1])
+	var idx, lo uint32
+	hi := uint32(ProbOne)
+
+	d := ((uint32(m0.C[8]) * w0) >> 16) + ((uint32(m1.C[8]) * w1) >> 16) + 8*Floor
+	if v >= d {
+		idx = 8
+		lo = d
+	} else {
+		hi = d
+	}
+	mid := (idx + 4) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 2) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 1) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	return idx, lo, hi - lo
+}
+
+func decodeMix3Scalar(m0, m1, m2 *Cdf16, w *Weights, v uint32) (s, start, freq uint32) {
+	w0, w1, w2 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2])
+	var idx, lo uint32
+	hi := uint32(ProbOne)
+
+	d := ((uint32(m0.C[8]) * w0) >> 16) + ((uint32(m1.C[8]) * w1) >> 16) + ((uint32(m2.C[8]) * w2) >> 16) + 8*Floor
+	if v >= d {
+		idx = 8
+		lo = d
+	} else {
+		hi = d
+	}
+	mid := (idx + 4) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 2) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 1) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	return idx, lo, hi - lo
+}
+
+func decodeMix4Scalar(m0, m1, m2, m3 *Cdf16, w *Weights, v uint32) (s, start, freq uint32) {
+	w0, w1, w2, w3 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2]), uint32(w.W[3])
+	var idx, lo uint32
+	hi := uint32(ProbOne)
+
+	d := ((uint32(m0.C[8]) * w0) >> 16) + ((uint32(m1.C[8]) * w1) >> 16) + ((uint32(m2.C[8]) * w2) >> 16) + ((uint32(m3.C[8]) * w3) >> 16) + 8*Floor
+	if v >= d {
+		idx = 8
+		lo = d
+	} else {
+		hi = d
+	}
+	mid := (idx + 4) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + ((uint32(m3.C[mid]) * w3) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 2) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + ((uint32(m3.C[mid]) * w3) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	mid = (idx + 1) & 15
+	d = ((uint32(m0.C[mid]) * w0) >> 16) + ((uint32(m1.C[mid]) * w1) >> 16) + ((uint32(m2.C[mid]) * w2) >> 16) + ((uint32(m3.C[mid]) * w3) >> 16) + mid*Floor
+	if v >= d {
+		idx = mid
+		lo = d
+	} else {
+		hi = d
+	}
+	return idx, lo, hi - lo
 }
 
 // Mix3Scalar computes the 17-point cumulative distribution in scalar Go for cross-testing.
@@ -368,7 +515,8 @@ func (c *Collector) Flush(dst []byte) []byte {
 		panic("cdf.Collector.Flush: dst too small")
 	}
 	x := [4]uint32{RansLow, RansLow, RansLow, RansLow}
-	end := len(dst)
+	end := uintptr(len(dst))
+	dstBase := unsafe.Pointer(unsafe.SliceData(dst))
 	events := c.Events[:n]
 	for i := n - 1; i >= 0; i-- {
 		v := uint32(events[i])
@@ -379,7 +527,7 @@ func (c *Collector) Flush(dst []byte) []byte {
 		if f < rawBase {
 			if uint64(y) >= uint64(f)<<17 {
 				end -= 2
-				binary.LittleEndian.PutUint16(dst[end:], uint16(y))
+				storeU16LE(dstBase, end, uint16(y))
 				y >>= 16
 			}
 			x[stIdx] = y + start + (y/f)*(ProbOne-f)
@@ -387,15 +535,15 @@ func (c *Collector) Flush(dst []byte) []byte {
 			nb := f - rawBase
 			if nb != 0 && y >= uint32(1)<<(32-nb) {
 				end -= 2
-				binary.LittleEndian.PutUint16(dst[end:], uint16(y))
+				storeU16LE(dstBase, end, uint16(y))
 				y >>= 16
 			}
 			x[stIdx] = (y << nb) | start
 		}
 	}
-	end -= 4 * states
+	end -= uintptr(4 * states)
 	for i := range states {
-		binary.LittleEndian.PutUint32(dst[end+4*i:], x[i])
+		binary.LittleEndian.PutUint32(dst[int(end)+4*i:], x[i])
 	}
 	c.Pos = 0
 	return dst[end:]
@@ -404,8 +552,9 @@ func (c *Collector) Flush(dst []byte) []byte {
 // RansReader decodes up to 4 interleaved 32-bit rANS states from a Slack-padded buffer.
 type RansReader struct {
 	X      [4]uint32
-	ptr    unsafe.Pointer
-	endPtr unsafe.Pointer
+	base   unsafe.Pointer
+	pos    uintptr
+	end    uintptr
 	States int
 }
 
@@ -421,45 +570,48 @@ func (r *RansReader) Init(paddedBuf []byte, size, states int) bool {
 		}
 		r.X[i] = x
 	}
-	base := unsafe.Pointer(unsafe.SliceData(paddedBuf))
-	r.ptr = unsafe.Add(base, 4*states)
-	r.endPtr = unsafe.Add(base, size)
+	r.base = unsafe.Pointer(unsafe.SliceData(paddedBuf))
+	r.pos = uintptr(4 * states)
+	r.end = uintptr(size)
 	r.States = states
 	return true
 }
 
 func (r *RansReader) refill(state int, x uint32) {
-	if x < RansLow {
-		word := uint32(*(*byte)(r.ptr)) | uint32(*(*byte)(unsafe.Add(r.ptr, 1)))<<8
-		x = (x << 16) | word
-		r.ptr = unsafe.Add(r.ptr, 2)
-		if uintptr(r.ptr) > uintptr(r.endPtr) {
-			r.ptr = unsafe.Add(r.endPtr, 2)
-		}
+	word := loadU16LE(r.base, r.pos)
+	need := ((x >> 16) - 1) >> 31
+	mask := -need
+	x = (x &^ mask) | (((x << 16) | word) & mask)
+	p := r.pos + uintptr(need<<1)
+	if p > r.end {
+		p = r.end + 2
 	}
-	r.X[state] = x
+	r.pos = p
+	r.X[state&3] = x
 }
 
 func (r *RansReader) Decode(state int, d Dist16) uint32 {
-	x := r.X[state]
+	st := state & 3
+	x := r.X[st]
 	v := x & (ProbOne - 1)
 	s, start, freq := DecodeDist(d, v)
-	r.refill(state, freq*(x>>ProbBits)+v-start)
+	r.refill(st, freq*(x>>ProbBits)+v-start)
 	return s
 }
 
 func (r *RansReader) Bits(state int, n uint32) uint32 {
-	x := r.X[state]
-	r.refill(state, x>>n)
+	st := state & 3
+	x := r.X[st]
+	r.refill(st, x>>n)
 	return x & ((uint32(1) << n) - 1)
 }
 
 func (r *RansReader) Overrun() bool {
-	return uintptr(r.ptr) > uintptr(r.endPtr)
+	return r.pos > r.end
 }
 
 func (r *RansReader) FinishedCleanly() bool {
-	if uintptr(r.ptr) != uintptr(r.endPtr) {
+	if r.pos != r.end {
 		return false
 	}
 	for i := range r.States {

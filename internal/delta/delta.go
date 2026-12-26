@@ -3,7 +3,10 @@
 // using pure-integer Q16 binary-squaring entropy for cross-architecture bit-identity.
 package delta
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // log2FracQ16[k] = floor(65536 * log2(1 + k/256)) computed via pure integer binary squaring.
 var log2FracQ16 = func() [256]uint16 {
@@ -151,6 +154,27 @@ func DetectStride(src []byte) uint8 {
 	return strides[bestIdx]
 }
 
+const (
+	hiBits64 = 0x8080808080808080
+	loBits64 = 0x0101010101010101
+)
+
+func subBytes64(a, b uint64) uint64 {
+	return ((a | hiBits64) - (b &^ hiBits64)) ^ ((a ^ ^b) & hiBits64)
+}
+
+func addBytes64(a, b uint64) uint64 {
+	return ((a &^ hiBits64) + (b &^ hiBits64)) ^ ((a ^ b) & hiBits64)
+}
+
+func zigzag64(d uint64) uint64 {
+	return ((d << 1) & 0xFEFEFEFEFEFEFEFE) ^ (((d & hiBits64) >> 7) * 0xFF)
+}
+
+func unzigzag64(v uint64) uint64 {
+	return ((v >> 1) & 0x7F7F7F7F7F7F7F7F) ^ ((v & loBits64) * 0xFF)
+}
+
 // Encode writes the fixed-stride ZigZag delta transform of src into dst (same length as src).
 func Encode(src, dst []byte, stride uint8) []byte {
 	n := len(src)
@@ -165,15 +189,18 @@ func Encode(src, dst []byte, stride uint8) []byte {
 		return dst
 	}
 	copy(dst[:s], src[:s])
-	i := s
-	for ; i+4 <= n; i += 4 {
-		dst[i+0] = zigzagByte(src[i+0], src[i+0-s])
-		dst[i+1] = zigzagByte(src[i+1], src[i+1-s])
-		dst[i+2] = zigzagByte(src[i+2], src[i+2-s])
-		dst[i+3] = zigzagByte(src[i+3], src[i+3-s])
+	curSlice := src[s:]
+	prevSlice := src[:n-s]
+	outSlice := dst[s:]
+	m := len(curSlice)
+	i := 0
+	for ; i+8 <= m; i += 8 {
+		c := binary.LittleEndian.Uint64(curSlice[i:])
+		p := binary.LittleEndian.Uint64(prevSlice[i:])
+		binary.LittleEndian.PutUint64(outSlice[i:], zigzag64(subBytes64(c, p)))
 	}
-	for ; i < n; i++ {
-		dst[i] = zigzagByte(src[i], src[i-s])
+	for ; i < m; i++ {
+		outSlice[i] = zigzagByte(curSlice[i], prevSlice[i])
 	}
 	return dst
 }
@@ -188,34 +215,27 @@ func DecodeInPlace(buf []byte, stride uint8) bool {
 	if n <= s {
 		return true
 	}
+	_ = buf[n-1]
 	switch s {
 	case 8:
-		var a [8]byte
-		copy(a[:], buf[:8])
+		acc := binary.LittleEndian.Uint64(buf[0:8])
 		i := 8
 		for ; i+8 <= n; i += 8 {
-			a[0] += unzigzagByte(buf[i+0])
-			a[1] += unzigzagByte(buf[i+1])
-			a[2] += unzigzagByte(buf[i+2])
-			a[3] += unzigzagByte(buf[i+3])
-			a[4] += unzigzagByte(buf[i+4])
-			a[5] += unzigzagByte(buf[i+5])
-			a[6] += unzigzagByte(buf[i+6])
-			a[7] += unzigzagByte(buf[i+7])
-			copy(buf[i:i+8], a[:])
+			acc = addBytes64(acc, unzigzag64(binary.LittleEndian.Uint64(buf[i:])))
+			binary.LittleEndian.PutUint64(buf[i:], acc)
 		}
 		for ; i < n; i++ {
 			buf[i] = buf[i-8] + unzigzagByte(buf[i])
 		}
 	case 4:
-		a0, a1, a2, a3 := buf[0], buf[1], buf[2], buf[3]
+		acc := uint64(binary.LittleEndian.Uint32(buf[0:4]))
 		i := 4
-		for ; i+4 <= n; i += 4 {
-			a0 += unzigzagByte(buf[i+0])
-			a1 += unzigzagByte(buf[i+1])
-			a2 += unzigzagByte(buf[i+2])
-			a3 += unzigzagByte(buf[i+3])
-			buf[i+0], buf[i+1], buf[i+2], buf[i+3] = a0, a1, a2, a3
+		for ; i+8 <= n; i += 8 {
+			u := unzigzag64(binary.LittleEndian.Uint64(buf[i:]))
+			lo := addBytes64(acc, u&0xFFFFFFFF)
+			hi := addBytes64(lo, u>>32)
+			binary.LittleEndian.PutUint64(buf[i:], lo|(hi<<32))
+			acc = hi
 		}
 		for ; i < n; i++ {
 			buf[i] = buf[i-4] + unzigzagByte(buf[i])
@@ -223,17 +243,51 @@ func DecodeInPlace(buf []byte, stride uint8) bool {
 	case 2:
 		a0, a1 := buf[0], buf[1]
 		i := 2
-		for ; i+2 <= n; i += 2 {
-			a0 += unzigzagByte(buf[i+0])
-			a1 += unzigzagByte(buf[i+1])
-			buf[i+0], buf[i+1] = a0, a1
+		for ; i+8 <= n; i += 8 {
+			u := unzigzag64(binary.LittleEndian.Uint64(buf[i:]))
+			a0 += byte(u)
+			a1 += byte(u >> 8)
+			b0, b1 := a0, a1
+			a0 += byte(u >> 16)
+			a1 += byte(u >> 24)
+			b2, b3 := a0, a1
+			a0 += byte(u >> 32)
+			a1 += byte(u >> 40)
+			b4, b5 := a0, a1
+			a0 += byte(u >> 48)
+			a1 += byte(u >> 56)
+			out := uint64(b0) | uint64(b1)<<8 | uint64(b2)<<16 | uint64(b3)<<24 |
+				uint64(b4)<<32 | uint64(b5)<<40 | uint64(a0)<<48 | uint64(a1)<<56
+			binary.LittleEndian.PutUint64(buf[i:], out)
 		}
 		for ; i < n; i++ {
 			buf[i] = buf[i-2] + unzigzagByte(buf[i])
 		}
 	case 1:
 		acc := buf[0]
-		for i := 1; i < n; i++ {
+		i := 1
+		for ; i+8 <= n; i += 8 {
+			u := unzigzag64(binary.LittleEndian.Uint64(buf[i:]))
+			acc += byte(u)
+			b0 := acc
+			acc += byte(u >> 8)
+			b1 := acc
+			acc += byte(u >> 16)
+			b2 := acc
+			acc += byte(u >> 24)
+			b3 := acc
+			acc += byte(u >> 32)
+			b4 := acc
+			acc += byte(u >> 40)
+			b5 := acc
+			acc += byte(u >> 48)
+			b6 := acc
+			acc += byte(u >> 56)
+			out := uint64(b0) | uint64(b1)<<8 | uint64(b2)<<16 | uint64(b3)<<24 |
+				uint64(b4)<<32 | uint64(b5)<<40 | uint64(b6)<<48 | uint64(acc)<<56
+			binary.LittleEndian.PutUint64(buf[i:], out)
+		}
+		for ; i < n; i++ {
 			acc += unzigzagByte(buf[i])
 			buf[i] = acc
 		}

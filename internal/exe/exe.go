@@ -10,6 +10,7 @@ import (
 	"debug/macho"
 	"debug/pe"
 	"encoding/binary"
+	"math/bits"
 	"slices"
 )
 
@@ -289,10 +290,128 @@ func permuteInverse(val, pc, w int32) int32 {
 	return val
 }
 
-// hasE8orE9 returns true if any byte of u is 0xE8 or 0xE9 (zero false negatives).
-func hasE8orE9(u uint64) bool {
+// e8OrE9Mask returns a non-zero mask whose lowest set bit is in the first byte equal to 0xE8 or 0xE9.
+func e8OrE9Mask(u uint64) uint64 {
 	x := (u & 0xFEFEFEFEFEFEFEFE) ^ 0xE8E8E8E8E8E8E8E8
-	return ((x - 0x0101010101010101) & ^x & 0x8080808080808080) != 0
+	return (x - 0x0101010101010101) & ^x & 0x8080808080808080
+}
+
+func filterARM64Forward(seg []byte, start int, totalPages int32) {
+	n := len(seg) &^ 3
+	if n == 0 {
+		return
+	}
+	seg = seg[:n]
+	_ = seg[n-1]
+	wWords := min(int32(n>>2), 1<<24)
+	patch := func(off int, ins uint32) {
+		if (ins & 0x7C000000) == 0x14000000 {
+			pc := int32(off >> 2)
+			if pc < wWords {
+				rel := signExt26(ins & 0x03FFFFFF)
+				out := permuteForward(rel, pc, wWords)
+				binary.LittleEndian.PutUint32(seg[off:], (ins&0xFC000000)|(uint32(out)&0x03FFFFFF))
+			}
+			return
+		}
+		if (ins & 0x9F000000) == 0x90000000 {
+			pcPage := int32((start + off) >> 12)
+			if pcPage < totalPages {
+				immlo := (ins >> 29) & 3
+				immhi := (ins >> 5) & 0x7FFFF
+				rel := signExt21((immhi << 2) | immlo)
+				out := permuteForward(rel, pcPage, totalPages)
+				u := uint32(out) & 0x1FFFFF
+				newIns := (ins & 0x9F00001F) | ((u & 3) << 29) | ((u >> 2) << 5)
+				binary.LittleEndian.PutUint32(seg[off:], newIns)
+			}
+		}
+	}
+	off := 0
+	for ; off+16 <= n; off += 16 {
+		w := seg[off : off+16 : off+16]
+		u0 := binary.LittleEndian.Uint64(w[0:8])
+		u1 := binary.LittleEndian.Uint64(w[8:16])
+		i0, i1 := uint32(u0), uint32(u0>>32)
+		i2, i3 := uint32(u1), uint32(u1>>32)
+		if (i0&0x7C000000) == 0x14000000 || (i0&0x9F000000) == 0x90000000 {
+			patch(off, i0)
+		}
+		if (i1&0x7C000000) == 0x14000000 || (i1&0x9F000000) == 0x90000000 {
+			patch(off+4, i1)
+		}
+		if (i2&0x7C000000) == 0x14000000 || (i2&0x9F000000) == 0x90000000 {
+			patch(off+8, i2)
+		}
+		if (i3&0x7C000000) == 0x14000000 || (i3&0x9F000000) == 0x90000000 {
+			patch(off+12, i3)
+		}
+	}
+	for ; off < n; off += 4 {
+		ins := binary.LittleEndian.Uint32(seg[off:])
+		if (ins&0x7C000000) == 0x14000000 || (ins&0x9F000000) == 0x90000000 {
+			patch(off, ins)
+		}
+	}
+}
+
+func filterARM64Inverse(seg []byte, start int, totalPages int32) {
+	n := len(seg) &^ 3
+	if n == 0 {
+		return
+	}
+	seg = seg[:n]
+	_ = seg[n-1]
+	wWords := min(int32(n>>2), 1<<24)
+	patch := func(off int, ins uint32) {
+		if (ins & 0x7C000000) == 0x14000000 {
+			pc := int32(off >> 2)
+			if pc < wWords {
+				val := signExt26(ins & 0x03FFFFFF)
+				orig := permuteInverse(val, pc, wWords)
+				binary.LittleEndian.PutUint32(seg[off:], (ins&0xFC000000)|(uint32(orig)&0x03FFFFFF))
+			}
+			return
+		}
+		if (ins & 0x9F000000) == 0x90000000 {
+			pcPage := int32((start + off) >> 12)
+			if pcPage < totalPages {
+				immlo := (ins >> 29) & 3
+				immhi := (ins >> 5) & 0x7FFFF
+				val := signExt21((immhi << 2) | immlo)
+				orig := permuteInverse(val, pcPage, totalPages)
+				u := uint32(orig) & 0x1FFFFF
+				newIns := (ins & 0x9F00001F) | ((u & 3) << 29) | ((u >> 2) << 5)
+				binary.LittleEndian.PutUint32(seg[off:], newIns)
+			}
+		}
+	}
+	off := 0
+	for ; off+16 <= n; off += 16 {
+		w := seg[off : off+16 : off+16]
+		u0 := binary.LittleEndian.Uint64(w[0:8])
+		u1 := binary.LittleEndian.Uint64(w[8:16])
+		i0, i1 := uint32(u0), uint32(u0>>32)
+		i2, i3 := uint32(u1), uint32(u1>>32)
+		if (i0&0x7C000000) == 0x14000000 || (i0&0x9F000000) == 0x90000000 {
+			patch(off, i0)
+		}
+		if (i1&0x7C000000) == 0x14000000 || (i1&0x9F000000) == 0x90000000 {
+			patch(off+4, i1)
+		}
+		if (i2&0x7C000000) == 0x14000000 || (i2&0x9F000000) == 0x90000000 {
+			patch(off+8, i2)
+		}
+		if (i3&0x7C000000) == 0x14000000 || (i3&0x9F000000) == 0x90000000 {
+			patch(off+12, i3)
+		}
+	}
+	for ; off < n; off += 4 {
+		ins := binary.LittleEndian.Uint32(seg[off:])
+		if (ins&0x7C000000) == 0x14000000 || (ins&0x9F000000) == 0x90000000 {
+			patch(off, ins)
+		}
+	}
 }
 
 // FilterForward transforms PC-relative calls/jumps/pages to absolute offsets in-place with zero size change.
@@ -305,62 +424,35 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 			continue
 		}
 		if sp.Arch == ArchARM64 {
-			end = start + int(sp.Size&^3)
-			wWords := min(int32((end-start)>>2), 1<<24)
-			for pos := start; pos < end; pos += 4 {
-				ins := binary.LittleEndian.Uint32(buf[pos:])
-				op6 := ins & 0xFC000000
-				if op6 == 0x94000000 || op6 == 0x14000000 {
-					pc := int32((pos - start) >> 2)
-					if pc < wWords {
-						rel := signExt26(ins & 0x03FFFFFF)
-						out := permuteForward(rel, pc, wWords)
-						binary.LittleEndian.PutUint32(buf[pos:], op6|(uint32(out)&0x03FFFFFF))
-					}
-					continue
-				}
-				if (ins & 0x9F000000) == 0x90000000 {
-					pcPage := int32(pos >> 12)
-					if pcPage < totalPages {
-						immlo := (ins >> 29) & 3
-						immhi := (ins >> 5) & 0x7FFFF
-						rel := signExt21((immhi << 2) | immlo)
-						out := permuteForward(rel, pcPage, totalPages)
-						u := uint32(out) & 0x1FFFFF
-						newIns := (ins & 0x9F00001F) | ((u & 3) << 29) | ((u >> 2) << 5)
-						binary.LittleEndian.PutUint32(buf[pos:], newIns)
-					}
-				}
-			}
+			filterARM64Forward(buf[start:end], start, totalPages)
 		} else if sp.Arch == ArchX86 {
-			wBytes := min(int32(end-start), 1<<24)
-			pos := start
-			for pos+12 <= end {
-				if !hasE8orE9(binary.LittleEndian.Uint64(buf[pos:])) {
+			seg := buf[start:end]
+			n := len(seg)
+			wBytes := min(int32(n), 1<<24)
+			pos := 0
+			for pos+12 <= n {
+				m := e8OrE9Mask(binary.LittleEndian.Uint64(seg[pos:]))
+				if m == 0 {
 					pos += 8
 					continue
 				}
-				b := buf[pos]
-				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos - start)
-					if pc < wBytes {
-						rel := int32(binary.LittleEndian.Uint32(buf[pos+1:]))
-						out := permuteForward(rel, pc, wBytes)
-						binary.LittleEndian.PutUint32(buf[pos+1:], uint32(out))
-					}
-					pos += 5
-				} else {
-					pos++
+				pos += bits.TrailingZeros64(m) >> 3
+				pc := int32(pos)
+				if pc < wBytes {
+					rel := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
+					out := permuteForward(rel, pc, wBytes)
+					binary.LittleEndian.PutUint32(seg[pos+1:], uint32(out))
 				}
+				pos += 5
 			}
-			for pos+5 <= end {
-				b := buf[pos]
+			for pos+5 <= n {
+				b := seg[pos]
 				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos - start)
+					pc := int32(pos)
 					if pc < wBytes {
-						rel := int32(binary.LittleEndian.Uint32(buf[pos+1:]))
+						rel := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 						out := permuteForward(rel, pc, wBytes)
-						binary.LittleEndian.PutUint32(buf[pos+1:], uint32(out))
+						binary.LittleEndian.PutUint32(seg[pos+1:], uint32(out))
 					}
 					pos += 5
 				} else {
@@ -382,62 +474,35 @@ func FilterInverse(buf []byte, spans []CodeSpan) {
 			continue
 		}
 		if sp.Arch == ArchARM64 {
-			end = start + int(sp.Size&^3)
-			wWords := min(int32((end-start)>>2), 1<<24)
-			for pos := start; pos < end; pos += 4 {
-				ins := binary.LittleEndian.Uint32(buf[pos:])
-				op6 := ins & 0xFC000000
-				if op6 == 0x94000000 || op6 == 0x14000000 {
-					pc := int32((pos - start) >> 2)
-					if pc < wWords {
-						val := signExt26(ins & 0x03FFFFFF)
-						orig := permuteInverse(val, pc, wWords)
-						binary.LittleEndian.PutUint32(buf[pos:], op6|(uint32(orig)&0x03FFFFFF))
-					}
-					continue
-				}
-				if (ins & 0x9F000000) == 0x90000000 {
-					pcPage := int32(pos >> 12)
-					if pcPage < totalPages {
-						immlo := (ins >> 29) & 3
-						immhi := (ins >> 5) & 0x7FFFF
-						val := signExt21((immhi << 2) | immlo)
-						orig := permuteInverse(val, pcPage, totalPages)
-						u := uint32(orig) & 0x1FFFFF
-						newIns := (ins & 0x9F00001F) | ((u & 3) << 29) | ((u >> 2) << 5)
-						binary.LittleEndian.PutUint32(buf[pos:], newIns)
-					}
-				}
-			}
+			filterARM64Inverse(buf[start:end], start, totalPages)
 		} else if sp.Arch == ArchX86 {
-			wBytes := min(int32(end-start), 1<<24)
-			pos := start
-			for pos+12 <= end {
-				if !hasE8orE9(binary.LittleEndian.Uint64(buf[pos:])) {
+			seg := buf[start:end]
+			n := len(seg)
+			wBytes := min(int32(n), 1<<24)
+			pos := 0
+			for pos+12 <= n {
+				m := e8OrE9Mask(binary.LittleEndian.Uint64(seg[pos:]))
+				if m == 0 {
 					pos += 8
 					continue
 				}
-				b := buf[pos]
-				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos - start)
-					if pc < wBytes {
-						val := int32(binary.LittleEndian.Uint32(buf[pos+1:]))
-						orig := permuteInverse(val, pc, wBytes)
-						binary.LittleEndian.PutUint32(buf[pos+1:], uint32(orig))
-					}
-					pos += 5
-				} else {
-					pos++
+				pos += bits.TrailingZeros64(m) >> 3
+				pc := int32(pos)
+				if pc < wBytes {
+					val := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
+					orig := permuteInverse(val, pc, wBytes)
+					binary.LittleEndian.PutUint32(seg[pos+1:], uint32(orig))
 				}
+				pos += 5
 			}
-			for pos+5 <= end {
-				b := buf[pos]
+			for pos+5 <= n {
+				b := seg[pos]
 				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos - start)
+					pc := int32(pos)
 					if pc < wBytes {
-						val := int32(binary.LittleEndian.Uint32(buf[pos+1:]))
+						val := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 						orig := permuteInverse(val, pc, wBytes)
-						binary.LittleEndian.PutUint32(buf[pos+1:], uint32(orig))
+						binary.LittleEndian.PutUint32(seg[pos+1:], uint32(orig))
 					}
 					pos += 5
 				} else {

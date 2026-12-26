@@ -3,6 +3,7 @@
 package runs
 
 import (
+	"encoding/binary"
 	"math/bits"
 
 	"github.com/townsendmerino/zz/internal/cdf"
@@ -26,6 +27,18 @@ const (
 )
 
 var lenBase = [5]uint32{12, 16, 24, 40, 72}
+
+var runClassTab = func() [64]uint8 {
+	var t [64]uint8
+	for r := uint32(1); r < 64; r++ {
+		if r <= 6 {
+			t[r] = uint8(r - 1)
+		} else {
+			t[r] = uint8(min(4+log2Floor(r), 15))
+		}
+	}
+	return t
+}()
 
 type RunModels struct {
 	lately   cdf.CdfByte
@@ -78,7 +91,20 @@ func log2Floor(v uint32) uint32 {
 func runLength(data []byte) int {
 	b := data[0]
 	n := len(data)
+	if n > 1 && data[1] != b {
+		return 1
+	}
 	i := 1
+	if i+8 <= n {
+		pat := uint64(b) * 0x0101010101010101
+		for i+8 <= n {
+			diff := binary.LittleEndian.Uint64(data[i:]) ^ pat
+			if diff != 0 {
+				return i + (bits.TrailingZeros64(diff) >> 3)
+			}
+			i += 8
+		}
+	}
 	for i < n && data[i] == b {
 		i++
 	}
@@ -126,7 +152,7 @@ func Encode(data []byte, ws *Workspace) []byte {
 			rLen := uint32(runLength(data[pos:]))
 			pos += int(rLen)
 
-			learn := (runNum % weightEvery) == 0
+			learn := (runNum & (weightEvery - 1)) == 0
 			af := &m.after[last&255]
 			af2 := &m.after2[before&255]
 
@@ -143,15 +169,12 @@ func Encode(data []byte, ws *Workspace) []byte {
 				wHigh.Learn4(&m.lately.High, &m.justNow.High, &af.High, af2, hi, weightRate)
 				wLow.Learn3(&m.lately.Low[hi], &m.justNow.Low[hi], &af.Low[hi], lo, weightRate)
 			}
-			cdf.Adapt(&af.High, hi, afterRate)
-			cdf.Adapt(af2, hi, afterRate)
+			cdf.Adapt2(&af.High, af2, hi, afterRate)
 			cdf.Adapt(&af.Low[hi], lo, afterRate)
 
 			ph, pl := last>>4, last&15
-			cdf.Adapt(&m.lately.High, ph, latelyRate)
-			cdf.Adapt(&m.lately.Low[ph], pl, latelyRate)
-			cdf.Adapt(&m.justNow.High, ph, nowRate)
-			cdf.Adapt(&m.justNow.Low[ph], pl, nowRate)
+			cdf.AdaptPair(&m.lately.High, latelyRate, &m.justNow.High, nowRate, ph)
+			cdf.AdaptPair(&m.lately.Low[ph], latelyRate, &m.justNow.Low[ph], nowRate, pl)
 
 			b := rByte & 255
 			u := uint32(usual[b])
@@ -179,8 +202,7 @@ func Encode(data []byte, ws *Workspace) []byte {
 			if learn {
 				wLen.Learn2(byByte, byUsual, ls, weightRate)
 			}
-			cdf.AdaptWarm(byByte, ls, lenRate)
-			cdf.AdaptWarm(byUsual, ls, lenRate)
+			cdf.AdaptWarm2(byByte, byUsual, ls, lenRate)
 
 			if ls >= directMax {
 				c := min(ls-directMax, 4)
@@ -217,8 +239,8 @@ func Encode(data []byte, ws *Workspace) []byte {
 			}
 
 			var class uint32
-			if rLen <= 6 {
-				class = rLen - 1
+			if rLen < 64 {
+				class = uint32(runClassTab[rLen])
 			} else {
 				class = min(4+log2Floor(rLen), 15)
 			}
@@ -255,14 +277,6 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 		dst = dst[:outLen]
 	}
 
-	if cap(ws.pad) < len(src)+cdf.Slack {
-		ws.pad = make([]byte, len(src)+cdf.Slack)
-	} else {
-		ws.pad = ws.pad[:len(src)+cdf.Slack]
-	}
-	copy(ws.pad, src)
-	clear(ws.pad[len(src):])
-
 	m := &ws.models
 	m.Reset()
 
@@ -287,39 +301,51 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 		if inEnd-inPos < 3 {
 			return nil, false
 		}
-		segSize := int(ws.pad[inPos]) | int(ws.pad[inPos+1])<<8 | int(ws.pad[inPos+2])<<16
+		segSize := int(src[inPos]) | int(src[inPos+1])<<8 | int(src[inPos+2])<<16
 		inPos += 3
 		if inEnd-inPos < segSize {
 			return nil, false
 		}
-		if !rd.Init(ws.pad[inPos:], segSize, numStates) {
+		segBuf := src[inPos:]
+		if inEnd-inPos < segSize+cdf.Slack {
+			needPad := segSize + cdf.Slack
+			if cap(ws.pad) < needPad {
+				ws.pad = make([]byte, needPad)
+			} else {
+				ws.pad = ws.pad[:needPad]
+			}
+			copy(ws.pad, src[inPos:inPos+segSize])
+			clear(ws.pad[segSize:])
+			segBuf = ws.pad
+		}
+		if !rd.Init(segBuf, segSize, numStates) {
 			return nil, false
 		}
 		inPos += segSize
 
 		stop := runNum + segmentRuns
 		for runNum < stop && outPos < outLen {
-			learn := (runNum % weightEvery) == 0
+			learn := (runNum & (weightEvery - 1)) == 0
 			af := &m.after[last&255]
 			af2 := &m.after2[before&255]
 
-			hi := rd.Decode(stateHigh, cdf.Mix4(&m.lately.High, &m.justNow.High, &af.High, af2, &wHigh))
-			lo := rd.Decode(stateLow, cdf.Mix3(&m.lately.Low[hi], &m.justNow.Low[hi], &af.Low[hi], &wLow))
-			rByte := (hi << 4) | lo
-
-			if learn {
+			var hi, lo uint32
+			if !learn {
+				hi = rd.DecodeMix4Adapt2(stateHigh, &m.lately.High, &m.justNow.High, &af.High, af2, &wHigh, afterRate)
+				lo = rd.DecodeMix3Adapt1(stateLow, &m.lately.Low[hi], &m.justNow.Low[hi], &af.Low[hi], &wLow, afterRate)
+			} else {
+				hi = rd.DecodeMix4(stateHigh, &m.lately.High, &m.justNow.High, &af.High, af2, &wHigh)
+				lo = rd.DecodeMix3(stateLow, &m.lately.Low[hi], &m.justNow.Low[hi], &af.Low[hi], &wLow)
 				wHigh.Learn4(&m.lately.High, &m.justNow.High, &af.High, af2, hi, weightRate)
 				wLow.Learn3(&m.lately.Low[hi], &m.justNow.Low[hi], &af.Low[hi], lo, weightRate)
+				cdf.Adapt2(&af.High, af2, hi, afterRate)
+				cdf.Adapt(&af.Low[hi], lo, afterRate)
 			}
-			cdf.Adapt(&af.High, hi, afterRate)
-			cdf.Adapt(af2, hi, afterRate)
-			cdf.Adapt(&af.Low[hi], lo, afterRate)
+			rByte := (hi << 4) | lo
 
 			ph, pl := last>>4, last&15
-			cdf.Adapt(&m.lately.High, ph, latelyRate)
-			cdf.Adapt(&m.lately.Low[ph], pl, latelyRate)
-			cdf.Adapt(&m.justNow.High, ph, nowRate)
-			cdf.Adapt(&m.justNow.Low[ph], pl, nowRate)
+			cdf.AdaptPair(&m.lately.High, latelyRate, &m.justNow.High, nowRate, ph)
+			cdf.AdaptPair(&m.lately.Low[ph], latelyRate, &m.justNow.Low[ph], nowRate, pl)
 
 			b := rByte & 255
 			u := uint32(usual[b])
@@ -327,28 +353,27 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			byByte := &m.lenByte[b*4+min(u>>1, 3)]
 			byUsual := &m.lenUsual[(u<<5|age<<1|wasShort)&511]
 
-			ls := rd.Decode(stateLen, cdf.Mix2(byByte, byUsual, &wLen))
-			if learn {
+			var ls uint32
+			if !learn {
+				ls = rd.DecodeMix2AdaptWarm2(stateLen, byByte, byUsual, &wLen, lenRate)
+			} else {
+				ls = rd.DecodeMix2(stateLen, byByte, byUsual, &wLen)
 				wLen.Learn2(byByte, byUsual, ls, weightRate)
+				cdf.AdaptWarm2(byByte, byUsual, ls, lenRate)
 			}
-			cdf.AdaptWarm(byByte, ls, lenRate)
-			cdf.AdaptWarm(byUsual, ls, lenRate)
 
 			rLen := ls + 1
 			if ls >= directMax {
 				c := min(ls-directMax, 4)
 				if c < 3 {
-					v := rd.Decode(stateLen, cdf.Alone(&m.lenMore[c]))
-					cdf.AdaptWarm(&m.lenMore[c], v, 5)
+					v := rd.DecodeAloneAdaptWarm(stateLen, &m.lenMore[c], 5)
 					rLen = lenBase[c] + v
 				} else if c == 3 {
-					top := rd.Decode(stateLen, cdf.Alone(&m.lenMore[3]))
-					cdf.AdaptWarm(&m.lenMore[3], top, 5)
+					top := rd.DecodeAloneAdaptWarm(stateLen, &m.lenMore[3], 5)
 					bit := rd.Bits(stateLen, 1)
 					rLen = lenBase[c] + ((top << 1) | bit)
 				} else {
-					g := rd.Decode(stateLen, cdf.Alone(&m.lenLog))
-					cdf.AdaptWarm(&m.lenLog, g, 5)
+					g := rd.DecodeAloneAdaptWarm(stateLen, &m.lenLog, 5)
 					if g == 15 {
 						g += rd.Bits(stateLen, 4)
 					}
@@ -369,16 +394,25 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			if int(rLen) > outLen-outPos || rd.Overrun() {
 				return nil, false
 			}
-			end := outPos + int(rLen)
 			fillByte := byte(rByte)
-			for k := outPos; k < end; k++ {
-				dst[k] = fillByte
+			pat := uint64(fillByte) * 0x0101010101010101
+			end := outPos + int(rLen)
+			if rLen <= 8 && outPos+8 <= outLen {
+				binary.LittleEndian.PutUint64(dst[outPos:], pat)
+			} else {
+				k := outPos
+				for ; k+8 <= end; k += 8 {
+					binary.LittleEndian.PutUint64(dst[k:], pat)
+				}
+				for ; k < end; k++ {
+					dst[k] = fillByte
+				}
 			}
 			outPos = end
 
 			var class uint32
-			if rLen <= 6 {
-				class = rLen - 1
+			if rLen < 64 {
+				class = uint32(runClassTab[rLen])
 			} else {
 				class = min(4+log2Floor(rLen), 15)
 			}

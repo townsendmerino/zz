@@ -4,7 +4,10 @@
 // token substitution.
 package text
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"unsafe"
+)
 
 // BWTWorkspace holds reusable scratch memory for allocation-free linear-time SA-IS BWT
 // and 4-way interleaved inverse BWT.
@@ -58,6 +61,7 @@ func BWTEncode(src []byte, dst []byte, ws *BWTWorkspace) []byte {
 	pCp1 := int32(n - 2*q)
 	pCp0 := int32(n - 3*q)
 
+	_ = bwt[n-1]
 	for k, p := range sa {
 		row := uint32(k + 1)
 		if p == 0 {
@@ -66,7 +70,7 @@ func BWTEncode(src []byte, dst []byte, ws *BWTWorkspace) []byte {
 			bwt[outIdx] = src[p-1]
 			outIdx++
 		}
-		if q > 0 {
+		if q > 0 && (p == pCp2 || p == pCp1 || p == pCp0) {
 			switch p {
 			case pCp2:
 				cp2 = row
@@ -84,6 +88,42 @@ func BWTEncode(src []byte, dst []byte, ws *BWTWorkspace) []byte {
 	binary.LittleEndian.PutUint32(dst[12:16], cp2)
 	binary.LittleEndian.PutUint32(dst[16:20], cp3)
 	return dst
+}
+
+func fillLFPacked(bwt []byte, lf []uint32, cum *[256]uint32) {
+	n := len(bwt)
+	if n == 0 {
+		return
+	}
+	_ = bwt[n-1]
+	_ = lf[n-1]
+	r := 0
+	for ; r+4 <= n; r += 4 {
+		u := binary.LittleEndian.Uint32(bwt[r:])
+		c0 := byte(u)
+		c1 := byte(u >> 8)
+		c2 := byte(u >> 16)
+		c3 := byte(u >> 24)
+		s := lf[r : r+4 : r+4]
+		v0 := cum[c0]
+		cum[c0] = v0 + 256
+		s[0] = v0
+		v1 := cum[c1]
+		cum[c1] = v1 + 256
+		s[1] = v1
+		v2 := cum[c2]
+		cum[c2] = v2 + 256
+		s[2] = v2
+		v3 := cum[c3]
+		cum[c3] = v3 + 256
+		s[3] = v3
+	}
+	for ; r < n; r++ {
+		c := bwt[r]
+		v := cum[c]
+		cum[c] = v + 256
+		lf[r] = v
+	}
 }
 
 // BWTDecode inverts BWTEncode using 4-way interleaved LF chains for 4x memory-level parallelism.
@@ -108,7 +148,7 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 		return nil, false
 	}
 
-	bwt := src[20:]
+	bwt := src[20 : 20+n]
 	if cap(dst) < n {
 		dst = make([]byte, n)
 	} else {
@@ -124,11 +164,16 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 
 	var h0, h1, h2, h3 [256]uint32
 	i := 0
-	for ; i+4 <= n; i += 4 {
-		h0[bwt[i]]++
-		h1[bwt[i+1]]++
-		h2[bwt[i+2]]++
-		h3[bwt[i+3]]++
+	for ; i+8 <= n; i += 8 {
+		u := binary.LittleEndian.Uint64(bwt[i:])
+		h0[byte(u)]++
+		h1[byte(u>>8)]++
+		h2[byte(u>>16)]++
+		h3[byte(u>>24)]++
+		h0[byte(u>>32)]++
+		h1[byte(u>>40)]++
+		h2[byte(u>>48)]++
+		h3[byte(u>>56)]++
 	}
 	for ; i < n; i++ {
 		h0[bwt[i]]++
@@ -137,22 +182,14 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 	sum := uint32(1)
 	for c := range 256 {
 		cnt := h0[c] + h1[c] + h2[c] + h3[c]
-		cum[c] = sum
+		cum[c] = (sum << 8) | uint32(c)
 		sum += cnt
 	}
 
 	pIdx := int(primaryIdx)
-	for r := 0; r < pIdx; r++ {
-		c := bwt[r]
-		lf[r] = (cum[c] << 8) | uint32(c)
-		cum[c]++
-	}
+	fillLFPacked(bwt[:pIdx], lf[:pIdx], &cum)
 	lf[pIdx] = 0
-	for r := pIdx; r < n; r++ {
-		c := bwt[r]
-		lf[r+1] = (cum[c] << 8) | uint32(c)
-		cum[c]++
-	}
+	fillLFPacked(bwt[pIdx:n], lf[pIdx+1:n+1], &cum)
 
 	q := n / 4
 	if q < 16 {
@@ -168,35 +205,37 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 		return dst, true
 	}
 
+	// All lf entries satisfy (entry >> 8) <= n and cp0..cp3 <= n, so lfPtr indexing is always in-bounds.
+	lfBase := unsafe.Pointer(unsafe.SliceData(lf))
 	r0, r1, r2, r3 := cp0, cp1, cp2, cp3
-	p0 := n - 3*q - 1
-	p1 := n - 2*q - 1
-	p2 := n - q - 1
-	p3 := n - 1
+	rem := n - 4*q
+	d0 := dst[rem : rem+q]
+	d1 := dst[rem+q : rem+2*q]
+	d2 := dst[rem+2*q : rem+3*q]
+	d3 := dst[rem+3*q : n]
+	_ = d0[q-1]
+	_ = d1[q-1]
+	_ = d2[q-1]
+	_ = d3[q-1]
 
-	for range q {
-		e0 := lf[r0]
-		e1 := lf[r1]
-		e2 := lf[r2]
-		e3 := lf[r3]
-		dst[p0] = byte(e0)
-		dst[p1] = byte(e1)
-		dst[p2] = byte(e2)
-		dst[p3] = byte(e3)
+	for k := q - 1; k >= 0; k-- {
+		e0 := *(*uint32)(unsafe.Add(lfBase, uintptr(r0)<<2))
+		e1 := *(*uint32)(unsafe.Add(lfBase, uintptr(r1)<<2))
+		e2 := *(*uint32)(unsafe.Add(lfBase, uintptr(r2)<<2))
+		e3 := *(*uint32)(unsafe.Add(lfBase, uintptr(r3)<<2))
+		d0[k] = byte(e0)
+		d1[k] = byte(e1)
+		d2[k] = byte(e2)
+		d3[k] = byte(e3)
 		r0 = e0 >> 8
 		r1 = e1 >> 8
 		r2 = e2 >> 8
 		r3 = e3 >> 8
-		p0--
-		p1--
-		p2--
-		p3--
 	}
-	for p0 >= 0 {
-		e0 := lf[r0]
+	for p0 := rem - 1; p0 >= 0; p0-- {
+		e0 := *(*uint32)(unsafe.Add(lfBase, uintptr(r0)<<2))
 		dst[p0] = byte(e0)
 		r0 = e0 >> 8
-		p0--
 	}
 	if r3 != cp2 || r2 != cp1 || r1 != cp0 || r0 != primaryIdx {
 		return nil, false

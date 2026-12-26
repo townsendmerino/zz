@@ -1,6 +1,7 @@
 package text
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/bits"
 )
@@ -17,23 +18,35 @@ type LZPWorkspace struct {
 	table [lzpHashSize]uint32
 }
 
-func lzpContext(buf []byte, pos int) uint32 {
-	v := binary.LittleEndian.Uint64(buf[pos-8:]) >> 16
+func lzpContextFromU64(prev uint64) uint32 {
+	v := prev >> 16
 	return uint32((v * 0x9E3779B97F4A7C15) >> (64 - lzpHashBits))
 }
 
 func rarestByte(data []byte) (byte, bool) {
-	var h [256]uint32
-	for _, b := range data {
-		h[b]++
+	var h0, h1, h2, h3 [256]uint32
+	n := len(data)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		u := binary.LittleEndian.Uint32(data[i:])
+		h0[byte(u)]++
+		h1[byte(u>>8)]++
+		h2[byte(u>>16)]++
+		h3[byte(u>>24)]++
+	}
+	for ; i < n; i++ {
+		h0[data[i]]++
 	}
 	best := 0
-	for i := 1; i < 256; i++ {
-		if h[i] < h[best] {
-			best = i
+	bestCnt := h0[0] + h1[0] + h2[0] + h3[0]
+	for b := 1; b < 256; b++ {
+		cnt := h0[b] + h1[b] + h2[b] + h3[b]
+		if cnt < bestCnt {
+			best = b
+			bestCnt = cnt
 		}
 	}
-	return byte(best), h[best] != 0
+	return byte(best), bestCnt != 0
 }
 
 // LZPEncode removes context-predicted repeats >= minLen (multiple of 8, >= 32).
@@ -54,31 +67,37 @@ func LZPEncode(src []byte, minLen int, dst []byte, ws *LZPWorkspace) ([]byte, bo
 			out = append(out, src[from:to]...)
 			return
 		}
-		for k := from; k < to; k++ {
-			c := src[k]
-			out = append(out, c)
-			if c == esc {
-				out = append(out, 0)
+		seg := src[from:to]
+		for len(seg) > 0 {
+			idx := bytes.IndexByte(seg, esc)
+			if idx < 0 {
+				out = append(out, seg...)
+				return
 			}
+			out = append(out, seg[:idx+1]...)
+			out = append(out, 0)
+			seg = seg[idx+1:]
 		}
 	}
 
 	written := 0
 	probe := lzpFirst + (n / 8)
 	saved := 0
+	tab := &ws.table
 
 	for i := lzpFirst; i < n; i++ {
 		if i == probe && saved < probe/64 {
 			return nil, false
 		}
-		prev4 := binary.LittleEndian.Uint32(src[i-4:])
-		prev8 := binary.LittleEndian.Uint32(src[i-8:])
+		prev := binary.LittleEndian.Uint64(src[i-8:])
+		prev8 := uint32(prev)
+		prev4 := uint32(prev >> 32)
 		if (prev4*0x9E3779B1)>>30 != 0 && prev4 != prev8 {
 			continue
 		}
-		ctx := lzpContext(src, i)
-		cand := int(ws.table[ctx])
-		ws.table[ctx] = uint32(i)
+		ctx := lzpContextFromU64(prev)
+		cand := int(tab[ctx])
+		tab[ctx] = uint32(i)
 		if i < written || cand == 0 || i+minLen > n {
 			continue
 		}
@@ -136,15 +155,17 @@ func LZPDecode(src []byte, maxOutLen int, dst []byte, ws *LZPWorkspace) ([]byte,
 		return nil, false
 	}
 	clear(ws.table[:])
+	tab := &ws.table
 	out := dst[:0]
 	next := lzpFirst
 
 	advanceTable := func(limit int) {
 		for next < limit {
-			prev4 := binary.LittleEndian.Uint32(out[next-4:])
-			prev8 := binary.LittleEndian.Uint32(out[next-8:])
+			prev := binary.LittleEndian.Uint64(out[next-8:])
+			prev8 := uint32(prev)
+			prev4 := uint32(prev >> 32)
 			if (prev4*0x9E3779B1)>>30 == 0 || prev4 == prev8 {
-				ws.table[lzpContext(out, next)] = uint32(next)
+				tab[lzpContextFromU64(prev)] = uint32(next)
 			}
 			next++
 		}
@@ -153,18 +174,21 @@ func LZPDecode(src []byte, maxOutLen int, dst []byte, ws *LZPWorkspace) ([]byte,
 	p := 2
 	n := len(src)
 	for p < n {
-		start := p
-		for p < n && src[p] != esc {
-			p++
-		}
-		if p > start {
-			if len(out)+(p-start) > maxOutLen {
+		idx := bytes.IndexByte(src[p:], esc)
+		if idx < 0 {
+			rem := n - p
+			if len(out)+rem > maxOutLen {
 				return nil, false
 			}
-			out = append(out, src[start:p]...)
-		}
-		if p >= n {
+			out = append(out, src[p:]...)
 			break
+		}
+		if idx > 0 {
+			if len(out)+idx > maxOutLen {
+				return nil, false
+			}
+			out = append(out, src[p:p+idx]...)
+			p += idx
 		}
 		p++
 		if p >= n {
@@ -196,9 +220,10 @@ func LZPDecode(src []byte, maxOutLen int, dst []byte, ws *LZPWorkspace) ([]byte,
 			return nil, false
 		}
 		advanceTable(o)
-		ctx := lzpContext(out, o)
-		from := int(ws.table[ctx])
-		ws.table[ctx] = uint32(o)
+		prev := binary.LittleEndian.Uint64(out[o-8:])
+		ctx := lzpContextFromU64(prev)
+		from := int(tab[ctx])
+		tab[ctx] = uint32(o)
 		next = o + 1
 		if from == 0 || from >= o {
 			return nil, false
@@ -213,8 +238,9 @@ func LZPDecode(src []byte, maxOutLen int, dst []byte, ws *LZPWorkspace) ([]byte,
 		if o-from >= l {
 			copy(out[o:o+l], out[from:from+l])
 		} else {
-			for k := range l {
-				out[o+k] = out[from+k]
+			copied := copy(out[o:o+l], out[from:o])
+			for copied < l {
+				copied += copy(out[o+copied:o+l], out[o:o+copied])
 			}
 		}
 	}

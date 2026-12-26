@@ -340,19 +340,49 @@ func buildDecodeTable(lengths *[256]uint8, tab *[huffTabSize]uint16) bool {
 }
 
 func encodeBitSlice(dst []byte, src []byte, codes *[256]uint16, lengths *[256]uint8) []byte {
+	n := len(src)
+	base := len(dst)
+	need := base + (n*huffMaxBits+7)/8 + 8
+	if cap(dst) < need {
+		grown := make([]byte, need, max(need, cap(dst)*2))
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:need]
+	}
+	out := dst[base:]
+	pos := 0
 	var acc uint64
 	var nbits uint
-	for _, b := range src {
-		acc |= uint64(codes[b]) << nbits
-		nbits += uint(lengths[b])
+	i := 0
+	for ; i+2 <= n; i += 2 {
+		b0 := src[i]
+		acc |= uint64(codes[b0]) << nbits
+		nbits += uint(lengths[b0])
+		b1 := src[i+1]
+		acc |= uint64(codes[b1]) << nbits
+		nbits += uint(lengths[b1])
 		if nbits >= 32 {
-			dst = append(dst, byte(acc), byte(acc>>8), byte(acc>>16), byte(acc>>24))
+			binary.LittleEndian.PutUint32(out[pos:], uint32(acc))
+			pos += 4
 			acc >>= 32
 			nbits -= 32
 		}
 	}
+	if i < n {
+		b := src[i]
+		acc |= uint64(codes[b]) << nbits
+		nbits += uint(lengths[b])
+	}
+	for nbits >= 32 {
+		binary.LittleEndian.PutUint32(out[pos:], uint32(acc))
+		pos += 4
+		acc >>= 32
+		nbits -= 32
+	}
 	for nbits > 0 {
-		dst = append(dst, byte(acc))
+		out[pos] = byte(acc)
+		pos++
 		acc >>= 8
 		if nbits >= 8 {
 			nbits -= 8
@@ -360,7 +390,7 @@ func encodeBitSlice(dst []byte, src []byte, codes *[256]uint16, lengths *[256]ui
 			nbits = 0
 		}
 	}
-	return dst
+	return dst[:base+pos]
 }
 
 // encodeHuffStream appends a compressed representation of src to dst:
@@ -380,10 +410,11 @@ func encodeHuffStream(dst []byte, src []byte, scratch *[]byte) []byte {
 	var h0, h1, h2, h3 [256]uint32
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		h0[src[i]]++
-		h1[src[i+1]]++
-		h2[src[i+2]]++
-		h3[src[i+3]]++
+		u := binary.LittleEndian.Uint32(src[i:])
+		h0[byte(u)]++
+		h1[byte(u>>8)]++
+		h2[byte(u>>16)]++
+		h3[byte(u>>24)]++
 	}
 	for ; i < n; i++ {
 		h0[src[i]]++
@@ -458,34 +489,44 @@ func encodeHuffStream(dst []byte, src []byte, scratch *[]byte) []byte {
 	return append(dst, sc...)
 }
 
-func decodeSingleBitSlice(padded []byte, start, compLen int, out []byte, tab *[huffTabSize]uint16) bool {
+func decodeSingleBitSlice(src []byte, start, compLen int, out []byte, tab *[huffTabSize]uint16) bool {
 	p := start
 	end := start + compLen
-	var acc uint64
-	var nbits uint
+	sBuf := src[:end]
+	var bitOff uint
 	n := len(out)
 	i := 0
-	for ; i+2 <= n && p+4 <= end; i += 2 {
-		if nbits < 32 {
-			acc |= uint64(binary.LittleEndian.Uint32(padded[p:])) << nbits
-			p += 4
-			nbits += 32
-		}
-		e0 := tab[acc&huffTabMask]
-		out[i] = byte(e0)
+	if n >= 4 {
+		_ = out[n-1]
+	}
+	for ; i+4 <= n && p+8 <= end; i += 4 {
+		a := binary.LittleEndian.Uint64(sBuf[p:]) >> (bitOff & 7)
+		e0 := tab[a&huffTabMask]
 		s0 := uint(e0 >> 8)
-		acc >>= s0
-		nbits -= s0
-
-		e1 := tab[acc&huffTabMask]
-		out[i+1] = byte(e1)
+		a >>= s0
+		e1 := tab[a&huffTabMask]
 		s1 := uint(e1 >> 8)
-		acc >>= s1
-		nbits -= s1
+		a >>= s1
+		e2 := tab[a&huffTabMask]
+		s2 := uint(e2 >> 8)
+		a >>= s2
+		e3 := tab[a&huffTabMask]
+		s3 := uint(e3 >> 8)
+		binary.LittleEndian.PutUint32(out[i:], uint32(byte(e0))|uint32(byte(e1))<<8|uint32(byte(e2))<<16|uint32(byte(e3))<<24)
+		c := (bitOff & 7) + s0 + s1 + s2 + s3
+		p += int(c >> 3)
+		bitOff = c
+	}
+	var acc uint64
+	var nbits uint
+	if rem := bitOff & 7; rem != 0 {
+		acc = uint64(sBuf[p]) >> rem
+		nbits = 8 - rem
+		p++
 	}
 	for ; i < n; i++ {
 		for p < end && nbits <= 56 {
-			acc |= uint64(padded[p]) << nbits
+			acc |= uint64(sBuf[p]) << nbits
 			p++
 			nbits += 8
 		}
@@ -502,10 +543,9 @@ func decodeSingleBitSlice(padded []byte, start, compLen int, out []byte, tab *[h
 	return consumedEnd <= end && consumedEnd >= start
 }
 
-// decodeHuffStream decodes one stream written by encodeHuffStream from padded[pos:srcLen].
-// len(padded) must be >= srcLen + padSlack.
-func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte, tab *[huffTabSize]uint16) ([]byte, int, bool) {
-	tag, nextPos, ok := getUvar(padded[:srcLen], pos)
+// decodeHuffStream decodes one stream written by encodeHuffStream from src[pos:srcLen].
+func decodeHuffStream(src []byte, pos, srcLen int, maxOut int, outBuf *[]byte, tab *[huffTabSize]uint16) ([]byte, int, bool) {
+	tag, nextPos, ok := getUvar(src[:srcLen], pos)
 	if !ok {
 		return nil, pos, false
 	}
@@ -531,17 +571,22 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		if srcLen-pos < n {
 			return nil, pos, false
 		}
-		copy(out, padded[pos:pos+n])
+		copy(out, src[pos:pos+n])
 		return out, pos + n, true
 
 	case 1:
 		if pos >= srcLen {
 			return nil, pos, false
 		}
-		b := padded[pos]
+		b := src[pos]
 		pos++
-		for i := range out {
-			out[i] = b
+		pat := uint64(b) * 0x0101010101010101
+		k := 0
+		for ; k+8 <= n; k += 8 {
+			binary.LittleEndian.PutUint64(out[k:], pat)
+		}
+		for ; k < n; k++ {
+			out[k] = b
 		}
 		return out, pos, true
 
@@ -549,7 +594,7 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		if pos >= srcLen {
 			return nil, pos, false
 		}
-		hdrType := int(padded[pos])
+		hdrType := int(src[pos])
 		pos++
 		var lengths [256]uint8
 		if hdrType == 0 {
@@ -557,7 +602,7 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 				return nil, pos, false
 			}
 			for k := range 128 {
-				v := padded[pos+k]
+				v := src[pos+k]
 				lengths[2*k] = v & 0x0F
 				lengths[2*k+1] = v >> 4
 			}
@@ -567,8 +612,8 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 				return nil, pos, false
 			}
 			for k := range hdrType {
-				sym := padded[pos+2*k]
-				l := padded[pos+2*k+1]
+				sym := src[pos+2*k]
+				l := src[pos+2*k+1]
 				if lengths[sym] != 0 || l == 0 {
 					return nil, pos, false
 				}
@@ -584,13 +629,13 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		}
 
 		if mode == 2 {
-			cLenU, np, ok := getUvar(padded[:srcLen], pos)
+			cLenU, np, ok := getUvar(src[:srcLen], pos)
 			if !ok || uint64(cLenU) > uint64(srcLen-np) {
 				return nil, pos, false
 			}
 			cLen := int(cLenU)
 			pos = np
-			if !decodeSingleBitSlice(padded, pos, cLen, out, tab) {
+			if !decodeSingleBitSlice(src, pos, cLen, out, tab) {
 				return nil, pos, false
 			}
 			return out, pos + cLen, true
@@ -599,10 +644,10 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		if n < 256 {
 			return nil, pos, false
 		}
-		l0U, p, ok0 := getUvar(padded[:srcLen], pos)
-		l1U, p, ok1 := getUvar(padded[:srcLen], p)
-		l2U, p, ok2 := getUvar(padded[:srcLen], p)
-		l3U, p, ok3 := getUvar(padded[:srcLen], p)
+		l0U, p, ok0 := getUvar(src[:srcLen], pos)
+		l1U, p, ok1 := getUvar(src[:srcLen], p)
+		l2U, p, ok2 := getUvar(src[:srcLen], p)
+		l3U, p, ok3 := getUvar(src[:srcLen], p)
 		if !ok0 || !ok1 || !ok2 || !ok3 {
 			return nil, pos, false
 		}
@@ -616,89 +661,109 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 		s2Start := s1Start + l1
 		s3Start := s2Start + l2
 		nextAfter := s3Start + l3
+		sBuf := src[:nextAfter]
 
 		q := n / 4
-		out0 := out[:q]
-		out1 := out[q : 2*q]
-		out2 := out[2*q : 3*q]
+		out0 := out[:q:q]
+		out1 := out[q : 2*q : 2*q]
+		out2 := out[2*q : 3*q : 3*q]
 		out3 := out[3*q:]
+		_ = out0[q-1]
+		_ = out1[q-1]
+		_ = out2[q-1]
+		_ = out3[q-1]
 
 		p0, p1, p2, p3 := s0Start, s1Start, s2Start, s3Start
-		var a0, a1, a2, a3 uint64
 		var b0, b1, b2, b3 uint
 
 		i := 0
-		for ; i+2 <= q && p0+4 <= s1Start && p1+4 <= s2Start && p2+4 <= s3Start && p3+4 <= nextAfter; i += 2 {
-			if b0 < 32 {
-				a0 |= uint64(binary.LittleEndian.Uint32(padded[p0:])) << b0
-				p0 += 4
-				b0 += 32
-			}
-			if b1 < 32 {
-				a1 |= uint64(binary.LittleEndian.Uint32(padded[p1:])) << b1
-				p1 += 4
-				b1 += 32
-			}
-			if b2 < 32 {
-				a2 |= uint64(binary.LittleEndian.Uint32(padded[p2:])) << b2
-				p2 += 4
-				b2 += 32
-			}
-			if b3 < 32 {
-				a3 |= uint64(binary.LittleEndian.Uint32(padded[p3:])) << b3
-				p3 += 4
-				b3 += 32
-			}
+		for ; i+4 <= q && p0+8 <= s1Start && p1+8 <= s2Start && p2+8 <= s3Start && p3+8 <= nextAfter; i += 4 {
+			a0 := binary.LittleEndian.Uint64(sBuf[p0:]) >> (b0 & 7)
+			a1 := binary.LittleEndian.Uint64(sBuf[p1:]) >> (b1 & 7)
+			a2 := binary.LittleEndian.Uint64(sBuf[p2:]) >> (b2 & 7)
+			a3 := binary.LittleEndian.Uint64(sBuf[p3:]) >> (b3 & 7)
 
 			e0a := tab[a0&huffTabMask]
-			out0[i] = byte(e0a)
-			sh0a := uint(e0a >> 8)
-			a0 >>= sh0a
-			b0 -= sh0a
-			e0b := tab[a0&huffTabMask]
-			out0[i+1] = byte(e0b)
-			sh0b := uint(e0b >> 8)
-			a0 >>= sh0b
-			b0 -= sh0b
-
+			s0a := uint(e0a >> 8)
+			a0 >>= s0a
 			e1a := tab[a1&huffTabMask]
-			out1[i] = byte(e1a)
-			sh1a := uint(e1a >> 8)
-			a1 >>= sh1a
-			b1 -= sh1a
-			e1b := tab[a1&huffTabMask]
-			out1[i+1] = byte(e1b)
-			sh1b := uint(e1b >> 8)
-			a1 >>= sh1b
-			b1 -= sh1b
-
+			s1a := uint(e1a >> 8)
+			a1 >>= s1a
 			e2a := tab[a2&huffTabMask]
-			out2[i] = byte(e2a)
-			sh2a := uint(e2a >> 8)
-			a2 >>= sh2a
-			b2 -= sh2a
-			e2b := tab[a2&huffTabMask]
-			out2[i+1] = byte(e2b)
-			sh2b := uint(e2b >> 8)
-			a2 >>= sh2b
-			b2 -= sh2b
-
+			s2a := uint(e2a >> 8)
+			a2 >>= s2a
 			e3a := tab[a3&huffTabMask]
-			out3[i] = byte(e3a)
-			sh3a := uint(e3a >> 8)
-			a3 >>= sh3a
-			b3 -= sh3a
+			s3a := uint(e3a >> 8)
+			a3 >>= s3a
+
+			e0b := tab[a0&huffTabMask]
+			s0b := uint(e0b >> 8)
+			a0 >>= s0b
+			e1b := tab[a1&huffTabMask]
+			s1b := uint(e1b >> 8)
+			a1 >>= s1b
+			e2b := tab[a2&huffTabMask]
+			s2b := uint(e2b >> 8)
+			a2 >>= s2b
 			e3b := tab[a3&huffTabMask]
-			out3[i+1] = byte(e3b)
-			sh3b := uint(e3b >> 8)
-			a3 >>= sh3b
-			b3 -= sh3b
+			s3b := uint(e3b >> 8)
+			a3 >>= s3b
+
+			e0c := tab[a0&huffTabMask]
+			s0c := uint(e0c >> 8)
+			a0 >>= s0c
+			e1c := tab[a1&huffTabMask]
+			s1c := uint(e1c >> 8)
+			a1 >>= s1c
+			e2c := tab[a2&huffTabMask]
+			s2c := uint(e2c >> 8)
+			a2 >>= s2c
+			e3c := tab[a3&huffTabMask]
+			s3c := uint(e3c >> 8)
+			a3 >>= s3c
+
+			e0d := tab[a0&huffTabMask]
+			s0d := uint(e0d >> 8)
+			e1d := tab[a1&huffTabMask]
+			s1d := uint(e1d >> 8)
+			e2d := tab[a2&huffTabMask]
+			s2d := uint(e2d >> 8)
+			e3d := tab[a3&huffTabMask]
+			s3d := uint(e3d >> 8)
+
+			binary.LittleEndian.PutUint32(out0[i:], uint32(byte(e0a))|uint32(byte(e0b))<<8|uint32(byte(e0c))<<16|uint32(byte(e0d))<<24)
+			binary.LittleEndian.PutUint32(out1[i:], uint32(byte(e1a))|uint32(byte(e1b))<<8|uint32(byte(e1c))<<16|uint32(byte(e1d))<<24)
+			binary.LittleEndian.PutUint32(out2[i:], uint32(byte(e2a))|uint32(byte(e2b))<<8|uint32(byte(e2c))<<16|uint32(byte(e2d))<<24)
+			binary.LittleEndian.PutUint32(out3[i:], uint32(byte(e3a))|uint32(byte(e3b))<<8|uint32(byte(e3c))<<16|uint32(byte(e3d))<<24)
+
+			c0 := (b0 & 7) + s0a + s0b + s0c + s0d
+			p0 += int(c0 >> 3)
+			b0 = c0
+
+			c1 := (b1 & 7) + s1a + s1b + s1c + s1d
+			p1 += int(c1 >> 3)
+			b1 = c1
+
+			c2 := (b2 & 7) + s2a + s2b + s2c + s2d
+			p2 += int(c2 >> 3)
+			b2 = c2
+
+			c3 := (b3 & 7) + s3a + s3b + s3c + s3d
+			p3 += int(c3 >> 3)
+			b3 = c3
 		}
 
-		finishSub := func(curP, endP int, acc uint64, nb uint, dstSub []byte, fromIdx int) bool {
+		finishSub := func(curP, endP int, bitOff uint, dstSub []byte, fromIdx int) bool {
+			var acc uint64
+			var nb uint
+			if rem := bitOff & 7; rem != 0 {
+				acc = uint64(sBuf[curP]) >> rem
+				nb = 8 - rem
+				curP++
+			}
 			for k := fromIdx; k < len(dstSub); k++ {
 				for curP < endP && nb <= 56 {
-					acc |= uint64(padded[curP]) << nb
+					acc |= uint64(sBuf[curP]) << nb
 					curP++
 					nb += 8
 				}
@@ -714,10 +779,10 @@ func decodeHuffStream(padded []byte, pos, srcLen int, maxOut int, outBuf *[]byte
 			cEnd := curP - int(nb>>3)
 			return cEnd <= endP
 		}
-		if !finishSub(p0, s1Start, a0, b0, out0, i) ||
-			!finishSub(p1, s2Start, a1, b1, out1, i) ||
-			!finishSub(p2, s3Start, a2, b2, out2, i) ||
-			!finishSub(p3, nextAfter, a3, b3, out3, i) {
+		if !finishSub(p0, s1Start, b0, out0, i) ||
+			!finishSub(p1, s2Start, b1, out1, i) ||
+			!finishSub(p2, s3Start, b2, out2, i) ||
+			!finishSub(p3, nextAfter, b3, out3, i) {
 			return nil, pos, false
 		}
 		return out, nextAfter, true
@@ -837,35 +902,46 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				b1 := table[h1]
 				table[h1] = [2]uint32{b1[1], uint32(s + 1)}
 
-				var matchBase, matchCand int
-				matched := false
-
-				pickBest := func(at int, u uint32, bk [2]uint32, nextByte byte) (int, bool) {
-					cNear := int(bk[1])
-					cFar := int(bk[0])
-					okNear := cNear > 0 && at-cNear < (4<<20) && binary.LittleEndian.Uint32(src[cNear:]) == u
-					okFar := cFar > 0 && cFar != cNear && at-cFar < (4<<20) && binary.LittleEndian.Uint32(src[cFar:]) == u
-					if okNear {
-						if okFar && src[cNear+4] != nextByte && src[cFar+4] == nextByte {
-							return cFar, true
-						}
-						return cNear, true
+				var cand0 int
+				m0 := false
+				if cNear := int(b0[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u0 {
+					cand0, m0 = cNear, true
+					if cFar := int(b0[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>32) && binary.LittleEndian.Uint32(src[cFar:]) == u0 && src[cFar+4] == byte(cv>>32) {
+						cand0 = cFar
 					}
-					if okFar {
-						return cFar, true
-					}
-					return 0, false
+				} else if cFar := int(b0[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u0 {
+					cand0, m0 = cFar, true
 				}
 
-				cand0, m0 := pickBest(s, u0, b0, byte(cv>>32))
-				cand1, m1 := pickBest(s+1, u1, b1, byte(cv>>40))
+				var matchBase, matchCand int
+				matched := false
 				if m0 {
 					matchBase, matchCand, matched = s, cand0, true
-					if m1 && src[cand0+4] != byte(cv>>32) && src[cand1+4] == byte(cv>>40) {
-						matchBase, matchCand = s+1, cand1
+					if src[cand0+4] != byte(cv>>32) {
+						var cand1 int
+						m1 := false
+						if cNear := int(b1[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u1 {
+							cand1, m1 = cNear, true
+							if cFar := int(b1[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>40) && binary.LittleEndian.Uint32(src[cFar:]) == u1 && src[cFar+4] == byte(cv>>40) {
+								cand1 = cFar
+							}
+						} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u1 {
+							cand1, m1 = cFar, true
+						}
+						if m1 && src[cand1+4] == byte(cv>>40) {
+							matchBase, matchCand = s+1, cand1
+						}
 					}
-				} else if m1 {
-					matchBase, matchCand, matched = s+1, cand1, true
+				} else {
+					if cNear := int(b1[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u1 {
+						cand1 := cNear
+						if cFar := int(b1[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>40) && binary.LittleEndian.Uint32(src[cFar:]) == u1 && src[cFar+4] == byte(cv>>40) {
+							cand1 = cFar
+						}
+						matchBase, matchCand, matched = s+1, cand1, true
+					} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u1 {
+						matchBase, matchCand, matched = s+1, cFar, true
+					}
 				}
 
 				if !matched {
@@ -1008,15 +1084,6 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 	}
 
 	srcLen := len(src)
-	if cap(ws.decPad) < srcLen+padSlack {
-		ws.decPad = make([]byte, srcLen+padSlack)
-	} else {
-		ws.decPad = ws.decPad[:srcLen+padSlack]
-	}
-	padded := ws.decPad
-	copy(padded, src)
-	clear(padded[srcLen:])
-
 	inPos := 0
 	outPos := 0
 	rep := [3]int{1, 4, 8}
@@ -1025,33 +1092,47 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 		segEnd := min(outLen, outPos+segmentSize)
 		segLen := segEnd - outPos
 
-		toks, p1, ok1 := decodeHuffStream(padded, inPos, srcLen, segLen/2+1, &ws.decToks, &ws.decTab)
+		toks, p1, ok1 := decodeHuffStream(src, inPos, srcLen, segLen/2+1, &ws.decToks, &ws.decTab)
 		if !ok1 {
 			return nil, false
 		}
-		litR, p2, ok2 := decodeHuffStream(padded, p1, srcLen, segLen+16, &ws.decLitR, &ws.decTab)
+		litR, p2, ok2 := decodeHuffStream(src, p1, srcLen, segLen+16, &ws.decLitR, &ws.decTab)
 		if !ok2 {
 			return nil, false
 		}
-		lenR, p3, ok3 := decodeHuffStream(padded, p2, srcLen, segLen+16, &ws.decLenR, &ws.decTab)
+		lenR, p3, ok3 := decodeHuffStream(src, p2, srcLen, segLen+16, &ws.decLenR, &ws.decTab)
 		if !ok3 {
 			return nil, false
 		}
-		lits, p4, ok4 := decodeHuffStream(padded, p3, srcLen, segLen, &ws.decLits, &ws.decTab)
+		lits, p4, ok4 := decodeHuffStream(src, p3, srcLen, segLen, &ws.decLits, &ws.decTab)
 		if !ok4 {
 			return nil, false
 		}
-		dCls, p5, ok5 := decodeHuffStream(padded, p4, srcLen, len(toks), &ws.decDCls, &ws.decTab)
+		dCls, p5, ok5 := decodeHuffStream(src, p4, srcLen, len(toks), &ws.decDCls, &ws.decTab)
 		if !ok5 {
 			return nil, false
 		}
-		extraLenU, p6, ok6 := getUvar(padded[:srcLen], p5)
+		extraLenU, p6, ok6 := getUvar(src[:srcLen], p5)
 		if !ok6 || uint64(extraLenU) > uint64(srcLen-p6) {
 			return nil, false
 		}
 		extraLen := int(extraLenU)
 		extraStart := p6
 		inPos = extraStart + extraLen
+
+		extraBuf := src[extraStart:]
+		if srcLen-extraStart < extraLen+padSlack {
+			needPad := extraLen + padSlack
+			if cap(ws.decPad) < needPad {
+				ws.decPad = make([]byte, needPad)
+			} else {
+				ws.decPad = ws.decPad[:needPad]
+			}
+			copy(ws.decPad, src[extraStart:extraStart+extraLen])
+			clear(ws.decPad[extraLen:])
+			extraBuf = ws.decPad
+		}
+		litsFull := lits[:len(lits)+padSlack]
 
 		litPos := 0
 		litRPos := 0
@@ -1066,12 +1147,20 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			matHead := int(tk >> 4)
 
 			if litLen == 3 {
-				rest, np, ok := readRest(litR, litRPos)
-				if !ok {
+				if litRPos >= len(litR) {
 					return nil, false
 				}
-				litRPos = np
-				litLen += int(rest)
+				b := litR[litRPos]
+				litRPos++
+				litLen += int(b)
+				if b == 255 {
+					rest, np, ok := readRest(litR, litRPos)
+					if !ok {
+						return nil, false
+					}
+					litRPos = np
+					litLen += int(rest)
+				}
 			}
 			minM := minRepMatch
 			if kind == 0 {
@@ -1079,12 +1168,20 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			}
 			matLen := minM + matHead
 			if matHead == 15 {
-				rest, np, ok := readRest(lenR, lenRPos)
-				if !ok {
+				if lenRPos >= len(lenR) {
 					return nil, false
 				}
-				lenRPos = np
-				matLen += int(rest)
+				b := lenR[lenRPos]
+				lenRPos++
+				matLen += int(b)
+				if b == 255 {
+					rest, np, ok := readRest(lenR, lenRPos)
+					if !ok {
+						return nil, false
+					}
+					lenRPos = np
+					matLen += int(rest)
+				}
 			}
 
 			var dist int
@@ -1105,9 +1202,9 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 					if extraBitPos+nb > maxExtraBits {
 						return nil, false
 					}
-					byteOff := extraStart + (extraBitPos >> 3)
+					byteOff := extraBitPos >> 3
 					bitOff := uint(extraBitPos & 7)
-					ebVal = uint32(binary.LittleEndian.Uint64(padded[byteOff:])>>bitOff) & ((uint32(1) << uint(nb)) - 1)
+					ebVal = uint32(binary.LittleEndian.Uint64(extraBuf[byteOff:])>>bitOff) & ((uint32(1) << uint(nb)) - 1)
 					extraBitPos += nb
 				}
 				dist = int(info.base+(ebVal<<2)) + 1
@@ -1126,7 +1223,14 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 				return nil, false
 			}
 			if litLen > 0 {
-				copy(dst[outPos:outPos+litLen], lits[litPos:litPos+litLen])
+				if litLen <= 8 && outPos+8 <= segEnd {
+					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(litsFull[litPos:]))
+				} else if litLen <= 16 && outPos+16 <= segEnd {
+					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(litsFull[litPos:]))
+					binary.LittleEndian.PutUint64(dst[outPos+8:], binary.LittleEndian.Uint64(litsFull[litPos+8:]))
+				} else {
+					copy(dst[outPos:outPos+litLen], lits[litPos:litPos+litLen])
+				}
 				outPos += litLen
 				litPos += litLen
 			}
@@ -1135,7 +1239,32 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 				return nil, false
 			}
 			from := outPos - dist
-			if dist >= matLen {
+			if dist >= 8 {
+				if matLen <= 8 && outPos+8 <= segEnd {
+					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
+				} else if matLen <= 16 && outPos+16 <= segEnd {
+					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
+					binary.LittleEndian.PutUint64(dst[outPos+8:], binary.LittleEndian.Uint64(dst[from+8:]))
+				} else if dist >= matLen {
+					copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
+				} else {
+					copied := copy(dst[outPos:outPos+matLen], dst[from:outPos])
+					for copied < matLen {
+						copied += copy(dst[outPos+copied:outPos+matLen], dst[outPos:outPos+copied])
+					}
+				}
+			} else if dist == 1 {
+				b := dst[from]
+				pat := uint64(b) * 0x0101010101010101
+				end := outPos + matLen
+				k := outPos
+				for ; k+8 <= end; k += 8 {
+					binary.LittleEndian.PutUint64(dst[k:], pat)
+				}
+				for ; k < end; k++ {
+					dst[k] = b
+				}
+			} else if dist >= matLen {
 				copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
 			} else {
 				copied := copy(dst[outPos:outPos+matLen], dst[from:outPos])
