@@ -1,0 +1,940 @@
+// Package zz provides high-speed, content-aware lossless compression and multi-file archiving
+// in pure Go with zero external dependencies.
+//
+// It offers three idiomatic interfaces:
+//  1. Buffer compression: [Compress] and [Decompress]
+//  2. Streaming I/O: [NewWriter] and [NewReader]
+//  3. Content-aware multi-file archives: [PackDir], [UnpackDir], [PackFiles], [UnpackFiles],
+//     and [OpenArchive] (implementing [io/fs.FS], [io/fs.ReadFileFS], and [io/fs.StatFS]).
+//
+// Standard builds require only the Go standard library (CGO_ENABLED=0). Building with
+// GOEXPERIMENT=simd on Go 1.27+ automatically enables hardware NEON (arm64) or AVX2 (amd64)
+// acceleration while producing bit-identical compressed streams across all architectures.
+package zz
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"runtime"
+	"slices"
+	"sync"
+
+	"github.com/townsendmerino/zz/internal/cdf"
+	"github.com/townsendmerino/zz/internal/delta"
+	"github.com/townsendmerino/zz/internal/exe"
+	"github.com/townsendmerino/zz/internal/lz"
+	"github.com/townsendmerino/zz/internal/quick"
+	"github.com/townsendmerino/zz/internal/runs"
+	"github.com/townsendmerino/zz/internal/text"
+)
+
+// Compression levels.
+const (
+	LevelFast    = 1 // High-speed LZ77 + 4-way 11-bit table Huffman + filters
+	LevelDefault = 2 // Balanced multi-lane (WordDict/BWT/rANS, EXE/Delta filters, context-mixed LZ)
+	LevelBest    = 3 // Maximum compression (deep LZ + BWT/LZP race + FarIndex)
+)
+
+var (
+	// ErrCorrupt indicates malformed, truncated, or invalid compressed input.
+	ErrCorrupt = errors.New("zz: corrupt or invalid compressed data")
+	// ErrChecksum indicates a block, file, index, or stream CRC-32C verification failure.
+	ErrChecksum = errors.New("zz: checksum mismatch")
+	// ErrLimitExceeded indicates input or decoded data exceeded the configured memory safety limit.
+	ErrLimitExceeded = errors.New("zz: size or memory limit exceeded")
+)
+
+const (
+	frameMagic = "ZFRM\x00\x02"
+
+	minBlockSize = 64 << 10
+	maxBlockSize = 16 << 20
+	defaultLimit = 1 << 30 // 1 GiB default untrusted decode cap (override via WithMaxMemory)
+	maxPoolRetain = 8 << 20
+
+	codecStored  uint8 = 0
+	codecQuick   uint8 = 1
+	codecLZ      uint8 = 2
+	codecTextBWT uint8 = 3
+
+	flagExeSpans uint8 = 1 << 3
+	flagDelta    uint8 = 1 << 4
+	flagWordDict uint8 = 1 << 5
+	flagLZP      uint8 = 1 << 6
+)
+
+// crcTable uses Castagnoli (CRC-32C), which Go's standard library accelerates in hardware
+// (ARM64 CRC32CX and x86 SSE4.2 CRC32Q) at >25 GB/s with zero external dependencies.
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+func checksum32(data []byte) uint32 {
+	return crc32.Checksum(data, crcTable)
+}
+
+type config struct {
+	level     int
+	workers   int
+	blockSize int
+	openZips  bool
+	maxMemory int64
+}
+
+func defaultConfig() config {
+	return config{
+		level:     LevelDefault,
+		workers:   runtime.NumCPU(),
+		blockSize: 0,
+		openZips:  false,
+		maxMemory: defaultLimit,
+	}
+}
+
+func (c *config) effectiveBlockSize() int {
+	if c.blockSize > 0 {
+		return min(maxBlockSize, max(minBlockSize, c.blockSize))
+	}
+	switch {
+	case c.level <= LevelFast:
+		return 1 << 20 // 1 MiB
+	case c.level == LevelDefault:
+		return 2 << 20 // 2 MiB
+	default:
+		return 4 << 20 // 4 MiB
+	}
+}
+
+func applyOptions(opts []Option) config {
+	cfg := defaultConfig()
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	if cfg.level < LevelFast {
+		cfg.level = LevelFast
+	} else if cfg.level > LevelBest {
+		cfg.level = LevelBest
+	}
+	if cfg.workers <= 0 {
+		cfg.workers = runtime.NumCPU()
+	}
+	if cfg.maxMemory <= 0 {
+		cfg.maxMemory = defaultLimit
+	}
+	return cfg
+}
+
+// Option configures compression, decompression, or archive operations.
+type Option func(*config)
+
+// WithLevel sets the compression level ([LevelFast], [LevelDefault], or [LevelBest]).
+func WithLevel(level int) Option {
+	return func(c *config) { c.level = level }
+}
+
+// WithWorkers sets the maximum number of concurrent worker goroutines (<= 0 uses runtime.NumCPU()).
+func WithWorkers(n int) Option {
+	return func(c *config) { c.workers = n }
+}
+
+// WithBlockSize sets the uncompressed block size (clamped to [64 KiB, 16 MiB]) for streaming and buffer frames.
+func WithBlockSize(bytes int) Option {
+	return func(c *config) { c.blockSize = bytes }
+}
+
+// WithZipOpen enables lossless RFC-1951 DEFLATE cracking and bit-exact container reconstruction
+// when packing .zip/.jar/.whl files in multi-file archives.
+func WithZipOpen(enable bool) Option {
+	return func(c *config) { c.openZips = enable }
+}
+
+// WithMaxMemory sets the maximum uncompressed bytes permitted during [Decompress], [UnpackFiles],
+// [UnpackDir], or [OpenArchive] (default 1 GiB). Note that valid headers declaring uncompressed
+// sizes up to this limit may allocate up to this amount before payload decompression completes.
+func WithMaxMemory(bytes int64) Option {
+	return func(c *config) { c.maxMemory = bytes }
+}
+
+// SIMDEnabled reports whether hardware SIMD acceleration (Go 1.27+ archsimd NEON or AVX2) is active.
+func SIMDEnabled() bool {
+	return cdf.SIMDEnabled()
+}
+
+// MaxCompressedLen returns a strict upper bound on the compressed byte length produced by [Compress]
+// for an input of n bytes. Because incompressible blocks automatically fall back to raw storage
+// (with at most 10 bytes of block header), [Compress] is guaranteed never to exceed this bound.
+func MaxCompressedLen(n int) int {
+	blocks := n/minBlockSize + 2
+	return len(frameMagic) + n + blocks*16 + 16
+}
+
+type laneWorkspace struct {
+	quickWS quick.Workspace
+	lzWS    lz.Workspace
+	runWS   runs.Workspace
+	bwtWS   text.BWTWorkspace
+	lzpWS   text.LZPWorkspace
+	filtBuf []byte
+}
+
+var laneWSPool = sync.Pool{
+	New: func() any { return &laneWorkspace{} },
+}
+
+func acquireLaneWS() *laneWorkspace {
+	return laneWSPool.Get().(*laneWorkspace)
+}
+
+func releaseLaneWS(ws *laneWorkspace) {
+	if ws == nil {
+		return
+	}
+	if cap(ws.filtBuf) > maxPoolRetain {
+		ws.filtBuf = nil
+	}
+	laneWSPool.Put(ws)
+}
+
+type encodedFrameBlock struct {
+	rawLen      uint32
+	crc32       uint32
+	codec       uint8
+	exeSpans    []exe.CodeSpan
+	deltaStride uint8
+	dictBytes   []byte
+	midLen      uint32
+	lzpLen      uint32
+	payload     []byte
+}
+
+func (eb *encodedFrameBlock) metadataOverhead() int {
+	ov := 16
+	if len(eb.exeSpans) > 0 {
+		ov += 5 + len(eb.exeSpans)*11
+	}
+	if eb.deltaStride != 0 {
+		ov++
+	}
+	if len(eb.dictBytes) > 0 {
+		ov += 10 + len(eb.dictBytes)
+	}
+	if eb.lzpLen > 0 {
+		ov += 5
+	}
+	return ov
+}
+
+func isLikelyText(sample []byte) bool {
+	if len(sample) == 0 {
+		return false
+	}
+	var printable, nul, weird, total int
+	checkSlice := func(s []byte) {
+		for _, b := range s {
+			switch {
+			case b == 0:
+				nul++
+			case (b >= 32 && b < 127) || b == '\n' || b == '\r' || b == '\t' || b >= 128:
+				printable++
+			default:
+				weird++
+			}
+		}
+		total += len(s)
+	}
+	if len(sample) <= 32768 {
+		checkSlice(sample)
+	} else {
+		const win = 8192
+		checkSlice(sample[:win])
+		checkSlice(sample[len(sample)/3 : len(sample)/3+win])
+		checkSlice(sample[2*len(sample)/3 : 2*len(sample)/3+win])
+		checkSlice(sample[len(sample)-win:])
+	}
+	if nul == 0 && printable*100 >= total*94 {
+		return true
+	}
+	if weird*200 <= total && (printable+nul)*100 >= total*98 && printable*100 >= total*60 {
+		return true
+	}
+	return weird*100 <= total && printable*100 >= total*82
+}
+
+func shannonEntropy(sample []byte) float64 {
+	if len(sample) == 0 {
+		return 0
+	}
+	var h [256]int
+	total := 0
+	addWin := func(s []byte) {
+		for _, b := range s {
+			h[b]++
+		}
+		total += len(s)
+	}
+	if len(sample) <= 16384 {
+		addWin(sample)
+	} else {
+		const w = 4096
+		addWin(sample[:w])
+		addWin(sample[len(sample)/3 : len(sample)/3+w])
+		addWin(sample[2*len(sample)/3 : 2*len(sample)/3+w])
+		addWin(sample[len(sample)-w:])
+	}
+	inv := 1.0 / float64(total)
+	var ent float64
+	for _, c := range h {
+		if c > 0 {
+			p := float64(c) * inv
+			ent -= p * math.Log2(p)
+		}
+	}
+	return ent
+}
+
+// encodeStandaloneBlock compresses a standalone frame block using content-aware lane routing.
+// When scratchOnly is true, eb.payload may alias ws buffers (zero-alloc single-block fast path).
+func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOnly bool) encodedFrameBlock {
+	var eb encodedFrameBlock
+	eb.rawLen = uint32(len(chunk))
+	eb.crc32 = checksum32(chunk)
+	storeRaw := func() encodedFrameBlock {
+		var raw encodedFrameBlock
+		raw.rawLen = eb.rawLen
+		raw.crc32 = eb.crc32
+		raw.codec = codecStored
+		if scratchOnly {
+			raw.payload = chunk
+		} else {
+			raw.payload = append([]byte(nil), chunk...)
+		}
+		return raw
+	}
+	commitIfSmaller := func() encodedFrameBlock {
+		if len(eb.payload)+eb.metadataOverhead() >= len(chunk) {
+			return storeRaw()
+		}
+		return eb
+	}
+
+	if len(chunk) < 32 {
+		return storeRaw()
+	}
+
+	isTxt := isLikelyText(chunk)
+
+	// 1. LevelFast (-1): EXE/Delta pre-filter + fast Quick codec
+	if level == LevelFast {
+		if len(chunk) <= quick.MaxBlock {
+			work := chunk
+			var spans []exe.CodeSpan
+			var dStride uint8
+			if !isTxt {
+				spans = exe.DetectSpans(chunk)
+				if len(spans) > 0 {
+					ws.filtBuf = append(ws.filtBuf[:0], chunk...)
+					exe.FilterForward(ws.filtBuf, spans)
+					work = ws.filtBuf
+				} else if ds := delta.DetectStride(chunk); ds != 0 {
+					ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
+					work = ws.filtBuf
+					dStride = ds
+				}
+			}
+			if shannonEntropy(work) <= 7.95 {
+				var comp []byte
+				if scratchOnly {
+					comp = quick.EncodeScratch(work, &ws.quickWS)
+				} else {
+					comp = quick.Encode(work, &ws.quickWS)
+				}
+				if len(comp) > 0 {
+					eb.codec = codecQuick
+					eb.exeSpans = spans
+					eb.deltaStride = dStride
+					eb.payload = comp
+					return commitIfSmaller()
+				}
+			}
+			return storeRaw()
+		}
+	}
+
+	// 2. Executable pre-filter (ARM64 + x86-64)
+	if !isTxt {
+		spans := exe.DetectSpans(chunk)
+		if len(spans) > 0 {
+			ws.filtBuf = append(ws.filtBuf[:0], chunk...)
+			exe.FilterForward(ws.filtBuf, spans)
+			comp := lz.Encode(ws.filtBuf, &ws.lzWS, level)
+			if len(comp) > 0 {
+				eb.codec = codecLZ
+				eb.exeSpans = spans
+				eb.payload = comp
+				return commitIfSmaller()
+			}
+		}
+	}
+
+	// 3. Text / structured code lane (WordDict + LZP + SA-IS BWT + 3-state rANS runs vs LZ)
+	if isTxt && level >= LevelDefault {
+		work := chunk
+		var dictBytes []byte
+		if len(chunk) >= 2048 {
+			if wd, db := text.BuildWordDict(chunk); wd != nil {
+				enc := wd.Encode(chunk, nil)
+				if len(enc)+len(db)+32 < len(chunk) {
+					work = enc
+					dictBytes = db
+				}
+			}
+		}
+
+		tryBWT := true
+		tryLZ := (level >= LevelBest)
+		if level == LevelDefault && len(work) >= 96*1024 {
+			mid := len(work) / 2
+			tSlice := work[mid-32768 : mid+32768]
+			tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
+			trun := runs.Encode(tbwt[20:], &ws.runWS)
+			tlz := lz.Encode(tSlice, &ws.lzWS, 1)
+			if len(tlz)*100 < len(trun)*102 {
+				tryBWT = false
+				tryLZ = true
+			}
+		}
+
+		var bestPayload []byte
+		var bestCodec uint8
+		var bestDict []byte
+		var bestMidLen, bestLzpLen uint32
+
+		if tryBWT && len(work) < (1<<24) {
+			bwtIn := work
+			usedL := false
+			if lzpOut, ok := text.LZPEncode(work, 48, nil, &ws.lzpWS); ok {
+				bwtIn = lzpOut
+				usedL = true
+			}
+			bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
+			runComp := runs.Encode(bwtOut[20:], &ws.runWS)
+			payload := make([]byte, 20+len(runComp))
+			copy(payload[:20], bwtOut[:20])
+			copy(payload[20:], runComp)
+			if len(payload)+len(dictBytes)+16 < len(chunk) {
+				bestPayload = payload
+				bestCodec = codecTextBWT
+				bestDict = dictBytes
+				bestMidLen = uint32(len(work))
+				if usedL {
+					bestLzpLen = uint32(len(bwtIn))
+				}
+			}
+		}
+
+		if tryLZ {
+			lzComp := lz.Encode(chunk, &ws.lzWS, level)
+			if len(lzComp) > 0 && (bestPayload == nil || len(lzComp) < len(bestPayload)+len(bestDict)) {
+				bestPayload = lzComp
+				bestCodec = codecLZ
+				bestDict = nil
+				bestMidLen = 0
+				bestLzpLen = 0
+			}
+		}
+
+		if bestPayload != nil {
+			eb.codec = bestCodec
+			eb.dictBytes = bestDict
+			eb.midLen = bestMidLen
+			eb.lzpLen = bestLzpLen
+			eb.payload = bestPayload
+			return commitIfSmaller()
+		}
+	}
+
+	// 4. Generic binary / Fixed-Stride Delta + LZ
+	work := chunk
+	var dStride uint8
+	if !isTxt {
+		if ds := delta.DetectStride(chunk); ds != 0 {
+			ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
+			work = ws.filtBuf
+			dStride = ds
+		}
+	}
+	if shannonEntropy(work) > 7.95 {
+		return storeRaw()
+	}
+
+	lzComp := lz.Encode(work, &ws.lzWS, level)
+	if len(lzComp) > 0 {
+		eb.codec = codecLZ
+		eb.deltaStride = dStride
+		eb.payload = lzComp
+		return commitIfSmaller()
+	}
+
+	return storeRaw()
+}
+
+func appendUvar64(dst []byte, v uint64) []byte {
+	var tmp [10]byte
+	n := binary.PutUvarint(tmp[:], v)
+	return append(dst, tmp[:n]...)
+}
+
+func serializeFrameBlock(dst []byte, eb *encodedFrameBlock) []byte {
+	dst = appendUvar64(dst, uint64(eb.rawLen))
+	flags := eb.codec & 0x07
+	if len(eb.exeSpans) > 0 {
+		flags |= flagExeSpans
+	}
+	if eb.deltaStride != 0 {
+		flags |= flagDelta
+	}
+	if len(eb.dictBytes) > 0 {
+		flags |= flagWordDict
+	}
+	if eb.lzpLen > 0 {
+		flags |= flagLZP
+	}
+	dst = append(dst, flags)
+	if eb.codec != codecStored {
+		dst = appendUvar64(dst, uint64(len(eb.payload)))
+	}
+	var crcBuf [4]byte
+	binary.LittleEndian.PutUint32(crcBuf[:], eb.crc32)
+	dst = append(dst, crcBuf[:]...)
+
+	if len(eb.exeSpans) > 0 {
+		dst = appendUvar64(dst, uint64(len(eb.exeSpans)))
+		for _, sp := range eb.exeSpans {
+			dst = append(dst, sp.Arch)
+			dst = appendUvar64(dst, uint64(sp.Offset))
+			dst = appendUvar64(dst, uint64(sp.Size))
+		}
+	}
+	if eb.deltaStride != 0 {
+		dst = append(dst, eb.deltaStride)
+	}
+	if len(eb.dictBytes) > 0 {
+		dst = appendUvar64(dst, uint64(len(eb.dictBytes)))
+		dst = append(dst, eb.dictBytes...)
+		dst = appendUvar64(dst, uint64(eb.midLen))
+	}
+	if eb.lzpLen > 0 {
+		dst = appendUvar64(dst, uint64(eb.lzpLen))
+	}
+	dst = append(dst, eb.payload...)
+	return dst
+}
+
+type parsedFrameBlock struct {
+	rawLen      uint32
+	crc32       uint32
+	codec       uint8
+	exeSpans    []exe.CodeSpan
+	deltaStride uint8
+	dictBytes   []byte
+	midLen      uint32
+	lzpLen      uint32
+	payload     []byte
+}
+
+func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) ([]byte, error) {
+	rawLen := int(pb.rawLen)
+	if cap(dst) < rawLen {
+		dst = make([]byte, rawLen)
+	} else {
+		dst = dst[:rawLen:rawLen]
+	}
+
+	switch pb.codec {
+	case codecStored:
+		if len(pb.payload) != rawLen {
+			return nil, ErrCorrupt
+		}
+		copy(dst, pb.payload)
+
+	case codecQuick:
+		if len(pb.dictBytes) > 0 {
+			qLen := int(pb.midLen)
+			if qLen <= 0 || qLen > quick.MaxBlock {
+				return nil, ErrCorrupt
+			}
+			dec, ok := quick.Decode(pb.payload, qLen, nil, &ws.quickWS)
+			if !ok || len(dec) != qLen {
+				return nil, ErrCorrupt
+			}
+			wd, okD := text.ParseWordDict(pb.dictBytes)
+			if !okD {
+				return nil, ErrCorrupt
+			}
+			rest, okR := wd.Decode(dec, dst[:0:rawLen], rawLen)
+			if !okR || len(rest) != rawLen {
+				return nil, ErrCorrupt
+			}
+			dst = rest
+		} else {
+			dec, ok := quick.Decode(pb.payload, rawLen, dst, &ws.quickWS)
+			if !ok || len(dec) != rawLen {
+				return nil, ErrCorrupt
+			}
+			dst = dec
+		}
+
+	case codecLZ:
+		dec, ok := lz.Decode(pb.payload, rawLen, dst, &ws.lzWS)
+		if !ok || len(dec) != rawLen {
+			return nil, ErrCorrupt
+		}
+		dst = dec
+
+	case codecTextBWT:
+		if len(pb.payload) < 20 {
+			return nil, ErrCorrupt
+		}
+		midLen := rawLen
+		if len(pb.dictBytes) > 0 {
+			midLen = int(pb.midLen)
+		}
+		bwtDataLen := midLen
+		if pb.lzpLen > 0 {
+			bwtDataLen = int(pb.lzpLen)
+		}
+		if bwtDataLen <= 0 || bwtDataLen >= (1<<24) || midLen <= 0 || midLen > maxBlockSize*2 {
+			return nil, ErrCorrupt
+		}
+		decRuns, ok := runs.Decode(pb.payload[20:], bwtDataLen, nil, &ws.runWS)
+		if !ok {
+			return nil, ErrCorrupt
+		}
+		fullBWT := make([]byte, 20+len(decRuns))
+		copy(fullBWT[:20], pb.payload[:20])
+		copy(fullBWT[20:], decRuns)
+		afterBWT, ok := text.BWTDecode(fullBWT, nil, &ws.bwtWS)
+		if !ok {
+			return nil, ErrCorrupt
+		}
+		work := afterBWT
+		if pb.lzpLen > 0 {
+			var okL bool
+			work, okL = text.LZPDecode(afterBWT, midLen, nil, &ws.lzpWS)
+			if !okL || len(work) != midLen {
+				return nil, ErrCorrupt
+			}
+		}
+		if len(pb.dictBytes) > 0 {
+			wd, okD := text.ParseWordDict(pb.dictBytes)
+			if !okD {
+				return nil, ErrCorrupt
+			}
+			rest, okR := wd.Decode(work, dst[:0:rawLen], rawLen)
+			if !okR || len(rest) != rawLen {
+				return nil, ErrCorrupt
+			}
+			dst = rest
+		} else {
+			if len(work) != rawLen {
+				return nil, ErrCorrupt
+			}
+			copy(dst, work)
+		}
+
+	default:
+		return nil, ErrCorrupt
+	}
+
+	if pb.deltaStride != 0 {
+		if !delta.DecodeInPlace(dst, pb.deltaStride) {
+			return nil, ErrCorrupt
+		}
+	}
+	if len(pb.exeSpans) > 0 {
+		exe.FilterInverse(dst, pb.exeSpans)
+	}
+
+	if checksum32(dst) != pb.crc32 {
+		return nil, ErrChecksum
+	}
+	return dst, nil
+}
+
+// Compress appends the compressed form of src to dst and returns the extended slice.
+// The output uses the same self-framing format as [Writer], so it can be decoded by
+// either [Decompress] or [NewReader].
+func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
+	cfg := applyOptions(opts)
+	bSize := cfg.effectiveBlockSize()
+
+	dst = append(dst, frameMagic...)
+	if len(src) == 0 {
+		var tr [5]byte
+		tr[0] = 0
+		binary.LittleEndian.PutUint32(tr[1:5], checksum32(nil))
+		return append(dst, tr[:]...), nil
+	}
+
+	// Zero-goroutine, single-pass CRC32C fast path for single-block inputs!
+	if len(src) <= bSize {
+		ws := acquireLaneWS()
+		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
+		dst = serializeFrameBlock(dst, &eb)
+		releaseLaneWS(ws)
+
+		var tr [5]byte
+		tr[0] = 0
+		binary.LittleEndian.PutUint32(tr[1:5], eb.crc32)
+		return append(dst, tr[:]...), nil
+	}
+
+	nBlocks := (len(src) + bSize - 1) / bSize
+	blocks := make([]encodedFrameBlock, nBlocks)
+	jobCh := make(chan int, nBlocks)
+	for i := range nBlocks {
+		jobCh <- i
+	}
+	close(jobCh)
+
+	nW := min(cfg.workers, nBlocks)
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireLaneWS()
+			defer releaseLaneWS(ws)
+			for idx := range jobCh {
+				s := idx * bSize
+				e := min(len(src), s+bSize)
+				blocks[idx] = encodeStandaloneBlock(src[s:e], cfg.level, ws, false)
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i := range blocks {
+		dst = serializeFrameBlock(dst, &blocks[i])
+	}
+	var tr [5]byte
+	tr[0] = 0
+	binary.LittleEndian.PutUint32(tr[1:5], checksum32(src))
+	return append(dst, tr[:]...), nil
+}
+
+func readUvarFromBytes(r *bytes.Reader) (uint64, bool) {
+	v, err := binary.ReadUvarint(r)
+	return v, err == nil
+}
+
+func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEOF bool, streamCRC uint32, err error) {
+	rawLenU, ok := readUvarFromBytes(r)
+	if !ok {
+		return pb, false, 0, ErrCorrupt
+	}
+	if rawLenU == 0 {
+		var tr [4]byte
+		if r.Len() < 4 {
+			return pb, false, 0, ErrCorrupt
+		}
+		_, _ = r.Read(tr[:])
+		return pb, true, binary.LittleEndian.Uint32(tr[:]), nil
+	}
+	if rawLenU > maxBlockSize {
+		return pb, false, 0, ErrCorrupt
+	}
+	pb.rawLen = uint32(rawLenU)
+
+	flags, errB := r.ReadByte()
+	if errB != nil || (flags&0x80) != 0 {
+		return pb, false, 0, ErrCorrupt
+	}
+	pb.codec = flags & 0x07
+	if pb.codec > codecTextBWT {
+		return pb, false, 0, ErrCorrupt
+	}
+
+	compLenU := rawLenU
+	if pb.codec != codecStored {
+		compLenU, ok = readUvarFromBytes(r)
+		if !ok || compLenU > maxBlockSize*2 {
+			return pb, false, 0, ErrCorrupt
+		}
+	}
+	if r.Len() < 4 {
+		return pb, false, 0, ErrCorrupt
+	}
+	var crcBuf [4]byte
+	_, _ = r.Read(crcBuf[:])
+	pb.crc32 = binary.LittleEndian.Uint32(crcBuf[:])
+
+	if (flags & flagExeSpans) != 0 {
+		ns, okS := readUvarFromBytes(r)
+		if !okS || ns == 0 || ns > exe.MaxSpans || ns > uint64(r.Len()/3+1) {
+			return pb, false, 0, ErrCorrupt
+		}
+		pb.exeSpans = make([]exe.CodeSpan, int(ns))
+		for k := range pb.exeSpans {
+			arch, errA := r.ReadByte()
+			off, okO := readUvarFromBytes(r)
+			sz, okSz := readUvarFromBytes(r)
+			if errA != nil || !okO || !okSz || off > rawLenU || sz > rawLenU-off {
+				return pb, false, 0, ErrCorrupt
+			}
+			pb.exeSpans[k] = exe.CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch}
+		}
+		if !exe.ValidateSpans(pb.exeSpans, rawLenU) {
+			return pb, false, 0, ErrCorrupt
+		}
+	}
+	if (flags & flagDelta) != 0 {
+		ds, errD := r.ReadByte()
+		if errD != nil || !delta.ValidStride(ds) {
+			return pb, false, 0, ErrCorrupt
+		}
+		pb.deltaStride = ds
+	}
+	if (flags & flagWordDict) != 0 {
+		dLen, okD := readUvarFromBytes(r)
+		if !okD || dLen == 0 || dLen > 1<<20 || uint64(r.Len()) < dLen {
+			return pb, false, 0, ErrCorrupt
+		}
+		curOff := len(src) - r.Len()
+		pb.dictBytes = src[curOff : curOff+int(dLen)]
+		_, _ = r.Seek(int64(dLen), 1)
+
+		mLen, okM := readUvarFromBytes(r)
+		if !okM || mLen == 0 || mLen > maxBlockSize*2 {
+			return pb, false, 0, ErrCorrupt
+		}
+		pb.midLen = uint32(mLen)
+	}
+	if (flags & flagLZP) != 0 {
+		lLen, okL := readUvarFromBytes(r)
+		if !okL || lLen == 0 || lLen >= (1<<24) {
+			return pb, false, 0, ErrCorrupt
+		}
+		pb.lzpLen = uint32(lLen)
+	}
+
+	if uint64(r.Len()) < compLenU {
+		return pb, false, 0, ErrCorrupt
+	}
+	curOff := len(src) - r.Len()
+	pb.payload = src[curOff : curOff+int(compLenU)]
+	_, _ = r.Seek(int64(compLenU), 1)
+	return pb, false, 0, nil
+}
+
+// Decompress appends the decompressed form of src to dst and returns the extended slice.
+// Multi-block frames are automatically decoded in parallel across configured workers.
+func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
+	cfg := applyOptions(opts)
+	if len(src) < len(frameMagic)+5 || string(src[:len(frameMagic)]) != frameMagic {
+		return nil, ErrCorrupt
+	}
+
+	r := bytes.NewReader(src)
+	_, _ = r.Seek(int64(len(frameMagic)), 0)
+
+	var blocks []parsedFrameBlock
+	var totalOut uint64
+	var wantStreamCRC uint32
+	gotEOF := false
+
+	for r.Len() > 0 {
+		pb, isEOF, sCRC, err := parseNextFrameBlock(r, src)
+		if err != nil {
+			return nil, err
+		}
+		if isEOF {
+			wantStreamCRC = sCRC
+			gotEOF = true
+			break
+		}
+		totalOut += uint64(pb.rawLen)
+		if totalOut > uint64(cfg.maxMemory) || totalOut > uint64(math.MaxInt-len(dst)) {
+			return nil, fmt.Errorf("%w: %d > %d", ErrLimitExceeded, totalOut, cfg.maxMemory)
+		}
+		blocks = append(blocks, pb)
+	}
+	if !gotEOF || r.Len() != 0 {
+		return nil, ErrCorrupt
+	}
+
+	baseLen := len(dst)
+	outBytes := int(totalOut)
+	dst = slices.Grow(dst, outBytes)
+	needLen := baseLen + outBytes
+	dst = dst[:needLen]
+	outSlice := dst[baseLen:needLen:needLen]
+
+	if len(blocks) == 0 {
+		if checksum32(nil) != wantStreamCRC {
+			return nil, ErrChecksum
+		}
+		return dst, nil
+	}
+
+	// Single-block zero-goroutine fast path (block CRC32C already computed inside decodeStandaloneBlock!)
+	if len(blocks) == 1 {
+		ws := acquireLaneWS()
+		_, err := decodeStandaloneBlock(&blocks[0], outSlice, ws)
+		releaseLaneWS(ws)
+		if err != nil {
+			return nil, err
+		}
+		if blocks[0].crc32 != wantStreamCRC {
+			return nil, ErrChecksum
+		}
+		return dst, nil
+	}
+
+	offsets := make([]int, len(blocks))
+	off := 0
+	for i := range blocks {
+		offsets[i] = off
+		off += int(blocks[i].rawLen)
+	}
+
+	jobCh := make(chan int, len(blocks))
+	for i := range blocks {
+		jobCh <- i
+	}
+	close(jobCh)
+
+	var decErr error
+	var errOnce sync.Once
+	nW := min(cfg.workers, len(blocks))
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireLaneWS()
+			defer releaseLaneWS(ws)
+			for idx := range jobCh {
+				s := offsets[idx]
+				e := s + int(blocks[idx].rawLen)
+				// Three-index slice prevents any decoder bug from writing into neighboring block memory!
+				if _, err := decodeStandaloneBlock(&blocks[idx], outSlice[s:e:e], ws); err != nil {
+					errOnce.Do(func() { decErr = err })
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if decErr != nil {
+		return nil, decErr
+	}
+	if checksum32(outSlice) != wantStreamCRC {
+		return nil, ErrChecksum
+	}
+	return dst, nil
+}

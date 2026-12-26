@@ -1,0 +1,8 @@
+zz - Content-Aware Multi-Lane Compression & Archiving in Pure Go
+Copyright 2026 Francis Townsend-Merino
+
+Licensed under the Apache License, Version 2.0.
+
+This product includes software adapted from the Go standard library
+(internal/text/sais.go, Copyright 2019 The Go Authors, BSD-3-Clause).
+See THIRD_PARTY_NOTICES.md for full third-party license text and acknowledgments.

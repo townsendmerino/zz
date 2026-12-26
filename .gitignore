@@ -1,0 +1,7 @@
+/zz
+/zz-*
+*.zz
+*.zst
+*.knz
+*.xz
+.DS_Store
