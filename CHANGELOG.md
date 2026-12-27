@@ -16,7 +16,7 @@ Final pre-`1.0.0` audit, memory, and edge-case hardening release candidate (**10
   - Enforced concurrent unpack memory ceilings (`liveLen + streamLen` on FastCDC copy expansion and `streamLen + sum(origSize)` on `.zip` recipe reconstruction) and empty-frame concatenation metadata limits under `WithMaxMemory`.
   - Preserved pre-existing implicit ancestor directory permissions (e.g. `0500`) during `ExtractDir` without widening group/world bits, added APFS/NTFS case-insensitive preflight checks across file-vs-directory prefixes and explicit directories, and distinguished local filesystem conflicts (`fs.ErrExist` / `fs.ErrInvalid`) from corrupt archive data (`zz.ErrCorrupt`).
   - Added malformed `WordDict` (`nPref=255, nTwo=0`) bounds validation, overflow-safe `RansReader.Init` & unsigned ARM64/x86 `exe` span clamps, strict unused codec/lane flag rejection, strict-alignment `uint16` loads on non-x86/arm64 targets, `Reader.Close` `io.ErrClosedPipe` semantics, `0600`-safe atomic CLI temp files, Windows read-only atomic overwrite handling, clustered CLI short flags (`-3zq`, `-j4`), and symlink-aware `zz c` self-inclusion checks.
-  - Synchronized [`docs/FORMAT.md`](docs/FORMAT.md) (`ArchARM64=1`/`ArchX86=2`, `deltaStride` `{1,2,3,4,8}`, `codecQuick <= 2 MiB`, `nMembers <= 262,144`, order-6 LZP, LSB-first Huffman, dynamic `WordDict`), release workflows, and Go `1.27.0` module floor.
+  - Synchronized [`docs/FORMAT.md`](docs/FORMAT.md) (`ArchARM64=1`/`ArchX86=2`, `deltaStride` `{1,2,3,4,8}`, `codecQuick <= 2 MiB`, `nMembers <= 262,144`, order-6 LZP, LSB-first Huffman, dynamic `WordDict`) and hardened CI/Release workflows (`GOARCH=386` test execution and gated release permissions).
 
 ## [v1.0.0-rc.2] - 2026-12-27
 
