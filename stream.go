@@ -39,7 +39,6 @@ func NewWriter(dst io.Writer, opts ...Option) (*Writer, error) {
 		cfg:         cfg,
 		bSize:       bSize,
 		batchTarget: bSize * batchBlocks,
-		buf:         make([]byte, 0, bSize*min(batchBlocks, 2)),
 		crc:         crc32.New(crcTable),
 	}, nil
 }
@@ -70,6 +69,127 @@ func (w *Writer) writeHeaderIfNeeded() error {
 	return nil
 }
 
+func serializeFrameBlockHeader(dst []byte, eb *encodedFrameBlock) []byte {
+	dst = appendUvar64(dst, uint64(eb.rawLen))
+	flags := eb.codec & 0x07
+	if len(eb.exeSpans) > 0 {
+		flags |= flagExeSpans
+	}
+	if eb.deltaStride != 0 {
+		flags |= flagDelta
+	}
+	if len(eb.dictBytes) > 0 {
+		flags |= flagWordDict
+	}
+	if eb.lzpLen > 0 {
+		flags |= flagLZP
+	}
+	dst = append(dst, flags)
+	if eb.codec != codecStored {
+		dst = appendUvar64(dst, uint64(len(eb.payload)))
+	}
+	var crcBuf [4]byte
+	binary.LittleEndian.PutUint32(crcBuf[:], eb.crc32)
+	dst = append(dst, crcBuf[:]...)
+
+	if len(eb.exeSpans) > 0 {
+		dst = appendUvar64(dst, uint64(len(eb.exeSpans)))
+		for _, sp := range eb.exeSpans {
+			dst = append(dst, sp.Arch)
+			dst = appendUvar64(dst, uint64(sp.Offset))
+			dst = appendUvar64(dst, uint64(sp.Size))
+		}
+	}
+	if eb.deltaStride != 0 {
+		dst = append(dst, eb.deltaStride)
+	}
+	if len(eb.dictBytes) > 0 {
+		dst = appendUvar64(dst, uint64(len(eb.dictBytes)))
+		dst = append(dst, eb.dictBytes...)
+		dst = appendUvar64(dst, uint64(eb.midLen))
+	}
+	if eb.lzpLen > 0 {
+		dst = appendUvar64(dst, uint64(eb.lzpLen))
+	}
+	return dst
+}
+
+func (w *Writer) writeEncodedBlock(eb *encodedFrameBlock) error {
+	w.outBuf = serializeFrameBlockHeader(w.outBuf[:0], eb)
+	if _, err := w.dst.Write(w.outBuf); err != nil {
+		w.err = err
+		return err
+	}
+	if _, err := w.dst.Write(eb.payload); err != nil {
+		w.err = err
+		return err
+	}
+	return nil
+}
+
+func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if err := w.writeHeaderIfNeeded(); err != nil {
+		return err
+	}
+	_, _ = w.crc.Write(chunk)
+
+	toProcess := len(chunk)
+	nBlocks := (toProcess + w.bSize - 1) / w.bSize
+	if nBlocks == 1 {
+		ws := acquireLaneWS()
+		eb := encodeStandaloneBlock(chunk, w.cfg.level, ws, true)
+		err := w.writeEncodedBlock(&eb)
+		releaseLaneWS(ws)
+		return err
+	}
+
+	blocks := make([]encodedFrameBlock, nBlocks)
+	jobCh := make(chan int, nBlocks)
+	for i := range nBlocks {
+		jobCh <- i
+	}
+	close(jobCh)
+
+	var ctxErr error
+	var errOnce sync.Once
+	nW := min(w.cfg.workers, nBlocks)
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireLaneWS()
+			defer releaseLaneWS(ws)
+			for idx := range jobCh {
+				if err := w.cfg.ctxErr(); err != nil {
+					errOnce.Do(func() { ctxErr = err })
+					return
+				}
+				s := idx * w.bSize
+				e := min(toProcess, s+w.bSize)
+				blocks[idx] = encodeStandaloneBlock(chunk[s:e], w.cfg.level, ws, false)
+			}
+		}()
+	}
+	wg.Wait()
+	if ctxErr != nil {
+		w.err = ctxErr
+		return ctxErr
+	}
+
+	for i := range blocks {
+		err := w.writeEncodedBlock(&blocks[i])
+		blocks[i] = encodedFrameBlock{}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *Writer) flushBatch(flushAll bool) error {
 	if w.err != nil {
 		return w.err
@@ -92,59 +212,7 @@ func (w *Writer) flushBatch(flushAll bool) error {
 	if toProcess == 0 {
 		return nil
 	}
-
-	chunk := w.buf[:toProcess]
-	_, _ = w.crc.Write(chunk)
-
-	nBlocks := (toProcess + w.bSize - 1) / w.bSize
-	if nBlocks == 1 {
-		ws := acquireLaneWS()
-		eb := encodeStandaloneBlock(chunk, w.cfg.level, ws, true)
-		w.outBuf = serializeFrameBlock(w.outBuf[:0], &eb)
-		releaseLaneWS(ws)
-	} else {
-		blocks := make([]encodedFrameBlock, nBlocks)
-		jobCh := make(chan int, nBlocks)
-		for i := range nBlocks {
-			jobCh <- i
-		}
-		close(jobCh)
-
-		var ctxErr error
-		var errOnce sync.Once
-		nW := min(w.cfg.workers, nBlocks)
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for range nW {
-			go func() {
-				defer wg.Done()
-				ws := acquireLaneWS()
-				defer releaseLaneWS(ws)
-				for idx := range jobCh {
-					if err := w.cfg.ctxErr(); err != nil {
-						errOnce.Do(func() { ctxErr = err })
-						return
-					}
-					s := idx * w.bSize
-					e := min(toProcess, s+w.bSize)
-					blocks[idx] = encodeStandaloneBlock(chunk[s:e], w.cfg.level, ws, false)
-				}
-			}()
-		}
-		wg.Wait()
-		if ctxErr != nil {
-			w.err = ctxErr
-			return ctxErr
-		}
-
-		w.outBuf = w.outBuf[:0]
-		for i := range blocks {
-			w.outBuf = serializeFrameBlock(w.outBuf, &blocks[i])
-		}
-	}
-
-	if _, err := w.dst.Write(w.outBuf); err != nil {
-		w.err = err
+	if err := w.encodeAndWriteChunk(w.buf[:toProcess]); err != nil {
 		return err
 	}
 
@@ -170,6 +238,17 @@ func (w *Writer) Write(p []byte) (int, error) {
 	}
 	written := 0
 	for len(p) > 0 {
+		if len(w.buf) == 0 && len(p) >= w.batchTarget {
+			if err := w.encodeAndWriteChunk(p[:w.batchTarget]); err != nil {
+				return written, err
+			}
+			p = p[w.batchTarget:]
+			written += w.batchTarget
+			continue
+		}
+		if w.buf == nil {
+			w.buf = make([]byte, 0, min(w.batchTarget, max(w.bSize*2, len(p))))
+		}
 		space := w.batchTarget - len(w.buf)
 		take := min(len(p), space)
 		w.buf = append(w.buf, p[:take]...)
@@ -182,6 +261,169 @@ func (w *Writer) Write(p []byte) (int, error) {
 		}
 	}
 	return written, nil
+}
+
+// CompressTo compresses src in zero-copy parallel blocks and streams the framed output
+// directly to dst without batch-barrier stalls or intermediate input buffering.
+// Output is bit-identical to [Compress] and [NewWriter].
+func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
+	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+	bSize := cfg.effectiveBlockSize()
+
+	var hdr [len(frameMagic) + 1]byte
+	copy(hdr[:], frameMagic)
+	hdr[len(frameMagic)] = 0
+	if _, err := dst.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(src) == 0 {
+		var tr [5]byte
+		tr[0] = 0
+		binary.LittleEndian.PutUint32(tr[1:5], checksum32(nil))
+		_, err := dst.Write(tr[:])
+		return err
+	}
+
+	var hdrBuf [256]byte
+	writeEB := func(w io.Writer, eb *encodedFrameBlock) error {
+		hb := serializeFrameBlockHeader(hdrBuf[:0], eb)
+		if _, err := w.Write(hb); err != nil {
+			return err
+		}
+		_, err := w.Write(eb.payload)
+		return err
+	}
+
+	if len(src) <= bSize {
+		ws := acquireLaneWS()
+		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
+		wErr := writeEB(dst, &eb)
+		releaseLaneWS(ws)
+		if wErr != nil {
+			return wErr
+		}
+		var tr [5]byte
+		tr[0] = 0
+		binary.LittleEndian.PutUint32(tr[1:5], eb.crc32)
+		_, err := dst.Write(tr[:])
+		return err
+	}
+
+	nBlocks := (len(src) + bSize - 1) / bSize
+	nW := min(cfg.workers, nBlocks)
+	maxInFlight := max(nW*2, 8)
+
+	type doneMsg struct {
+		idx int
+		eb  encodedFrameBlock
+		err error
+	}
+	sem := make(chan struct{}, maxInFlight)
+	abortCh := make(chan struct{})
+	var abortOnce sync.Once
+	signalAbort := func() { abortOnce.Do(func() { close(abortCh) }) }
+	doneCh := make(chan doneMsg, nBlocks)
+
+	var dispWG sync.WaitGroup
+	dispWG.Add(1)
+	jobCh := make(chan int, nW)
+	go func() {
+		defer dispWG.Done()
+		defer close(jobCh)
+		for i := range nBlocks {
+			if cfg.ctxErr() != nil {
+				signalAbort()
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-abortCh:
+				return
+			}
+			jobCh <- i
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireLaneWS()
+			defer releaseLaneWS(ws)
+			for idx := range jobCh {
+				if err := cfg.ctxErr(); err != nil {
+					doneCh <- doneMsg{idx: idx, err: err}
+					<-sem
+					continue
+				}
+				select {
+				case <-abortCh:
+					<-sem
+					continue
+				default:
+				}
+				s := idx * bSize
+				e := min(len(src), s+bSize)
+				eb := encodeStandaloneBlock(src[s:e], cfg.level, ws, false)
+				doneCh <- doneMsg{idx: idx, eb: eb}
+			}
+		}()
+	}
+	go func() {
+		dispWG.Wait()
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	bw := bufio.NewWriterSize(dst, 64<<10)
+	ready := make([]encodedFrameBlock, nBlocks)
+	have := make([]bool, nBlocks)
+	nextIdx := 0
+	var firstErr error
+
+	for msg := range doneCh {
+		if msg.err != nil {
+			if firstErr == nil {
+				firstErr = msg.err
+				signalAbort()
+			}
+			continue
+		}
+		if firstErr != nil {
+			<-sem
+			continue
+		}
+		ready[msg.idx] = msg.eb
+		have[msg.idx] = true
+		for nextIdx < nBlocks && have[nextIdx] {
+			if firstErr == nil {
+				if err := writeEB(bw, &ready[nextIdx]); err != nil {
+					firstErr = err
+					signalAbort()
+				}
+			}
+			ready[nextIdx] = encodedFrameBlock{}
+			nextIdx++
+			<-sem
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+	var tr [5]byte
+	tr[0] = 0
+	binary.LittleEndian.PutUint32(tr[1:5], checksum32(src))
+	if _, err := bw.Write(tr[:]); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // Flush compresses and writes all currently buffered data as a frame block.
@@ -225,6 +467,7 @@ type Reader struct {
 	cfg         config
 	crc         hash.Hash32
 	ws          *laneWorkspace
+	compBuf     []byte
 	blockBuf    []byte
 	blockPos    int
 	readHeader  bool
@@ -267,6 +510,45 @@ func (r *Reader) Reset(src io.Reader) error {
 	r.eof = false
 	r.err = nil
 	return nil
+}
+
+func (r *Reader) readPayloadBounded(n int) ([]byte, error) {
+	if cap(r.compBuf) >= n {
+		buf := r.compBuf[:n]
+		_, err := io.ReadFull(r.src, buf)
+		return buf, err
+	}
+	if n <= 64<<10 {
+		r.compBuf = make([]byte, n)
+		_, err := io.ReadFull(r.src, r.compBuf)
+		return r.compBuf, err
+	}
+	out := r.compBuf[:0]
+	if cap(out) < 64<<10 {
+		out = make([]byte, 0, 64<<10)
+	} else {
+		take := min(n, cap(out))
+		out = out[:take]
+		got, err := io.ReadFull(r.src, out)
+		if err != nil {
+			r.compBuf = out[:got]
+			return nil, err
+		}
+	}
+	var chunk [64 << 10]byte
+	rem := n - len(out)
+	for rem > 0 {
+		take := min(rem, len(chunk))
+		got, err := io.ReadFull(r.src, chunk[:take])
+		out = append(out, chunk[:got]...)
+		if err != nil {
+			r.compBuf = out
+			return nil, err
+		}
+		rem -= got
+	}
+	r.compBuf = out
+	return out, nil
 }
 
 // Multistream controls whether Reader automatically continues across concatenated zz frames.
@@ -492,7 +774,7 @@ func (r *Reader) decodeNextBlock() error {
 			pb.lzpLen = uint32(lLen)
 		}
 
-		pb.payload, err = readSliceBounded(r.src, int(compLenU))
+		pb.payload, err = r.readPayloadBounded(int(compLenU))
 		if err != nil {
 			return mapStreamReadErr(err)
 		}
@@ -544,6 +826,9 @@ func (r *Reader) releaseWS() {
 	if r.ws != nil {
 		releaseLaneWS(r.ws)
 		r.ws = nil
+	}
+	if cap(r.compBuf) > maxPoolRetain {
+		r.compBuf = nil
 	}
 }
 

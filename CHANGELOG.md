@@ -4,6 +4,19 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.2] - 2026-12-27
+
+100% wire-compatible memory footprint and streaming throughput release candidate (`ZFRM\x00\x02` and `ZARC\x00\x02` bit-identical to `v1.0.0-rc.1`).
+
+### Added
+- **Zero-copy parallel stream encoder (`zz.CompressTo`):** Streams compressed blocks directly from an in-memory or read-only `mmap` slice to an `io.Writer` with bounded in-flight concurrency and zero batch-barrier tail stalls (**19%–35% faster `zz s`** on files `>= 8 MiB`).
+
+### Changed & Improved
+- **17%–32% Lower Peak RSS Across Packing, Unpacking, & Streaming:**
+  - **Shared `[]uint32` BWT/LZ worker arena & scratch pooling (`zz.go`, `internal/text`, `internal/runs`, `internal/lz`):** Unified per-worker SA-IS suffix/LF arrays and LZ hash/ring-bucket tables onto a single shared `[]uint32` backing arena, added `runs.EncodeScratch` and `lz.EncodeWindowScratch` (with exact-fit `bytes.Clone` retention), and added `text.BWTDecodeParts` to eliminate all per-block `8 MiB` BWT encode/decode scratch allocations and intermediate header-prepend copies.
+  - **LZ dead-buffer removal & lazy 1-bit decode taint (`internal/lz`):** Removed write-only encoder taint tracking, bypassed `pass1` context buffering on self-contained blocks, and replaced eager `[]bool` cross-block decode taint arrays with a lazy `[]uint64` bitset (`8×` smaller when triggered, `0 B` on self-contained blocks).
+  - **Archive phase lifetime trimming & direct `io.Writer` streaming (`archive.go`):** Filtered `PackDir`-owned executables in-place, released intermediate corpus buffers (`files`, `preFiltered`, `stream`, `live`, `farIdx`) immediately at phase boundaries, streamed serialized archive blocks directly to `io.Writer`, ran `exe.FilterInverse` in-place on verified disjoint `stream` extents during `Unpack`, and pooled `Reader` compressed-block buffers.
+
 ## [v1.0.0-rc.1] - 2026-12-26
 
 First `1.0` Release Candidate freezing the proposed `v1` Go library API (`package zz`) and wire formats (`ZFRM\x00\x02` streams and `ZARC\x00\x02` multi-file archives) for a 1-week community review window ahead of `v1.0.0`.

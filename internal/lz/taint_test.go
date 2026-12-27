@@ -77,4 +77,27 @@ func TestDecodeWindowTaintAndDeferredCopy(t *testing.T) {
 	if ok2 || !exceeded2 {
 		t.Fatalf("expected budget exceeded: ok=%v exceeded=%v", ok2, exceeded2)
 	}
+
+	// Verify bitset boundary alignments (0, 1, 63, 64, 65, 127, 128, overlapping & non-overlapping)
+	const nBits = 512
+	bits := make([]uint64, taintWordsFor(nBits))
+	ref := make([]byte, nBits)
+	for _, sp := range [][2]int{{0, 1}, {63, 1}, {63, 2}, {64, 64}, {130, 73}} {
+		setTaintBits(bits, sp[0], sp[1])
+		for i := sp[0]; i < sp[0]+sp[1]; i++ {
+			ref[i] = 1
+		}
+	}
+	for _, cp := range [][3]int{{220, 90, 150}, {380, 7, 110}, {492, 65, 18}} {
+		copyOverlapTaintBits(bits, cp[0], cp[1], cp[2])
+		copyOverlapBytes(ref, cp[0], cp[1], cp[2])
+	}
+	for start := 0; start < nBits; start += 7 {
+		for ln := 1; start+ln <= nBits; ln += 13 {
+			want := bytes.IndexByte(ref[start:start+ln], 1) >= 0
+			if got := hasTaintBits(bits, start, ln); got != want {
+				t.Fatalf("taint bitset mismatch at [%d:%d]: got %v want %v", start, start+ln, got, want)
+			}
+		}
+	}
 }

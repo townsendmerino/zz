@@ -216,12 +216,14 @@ func slicesOverlap(dst, src []byte) bool {
 }
 
 type laneWorkspace struct {
-	quickWS quick.Workspace
-	lzWS    lz.Workspace
-	runWS   runs.Workspace
-	bwtWS   text.BWTWorkspace
-	lzpWS   text.LZPWorkspace
-	filtBuf []byte
+	quickWS  quick.Workspace
+	lzWS     lz.Workspace
+	runWS    runs.Workspace
+	bwtWS    text.BWTWorkspace
+	lzpWS    text.LZPWorkspace
+	u32Arena []uint32
+	filtBuf  []byte
+	auxBuf   []byte
 }
 
 var laneWSPool = sync.Pool{
@@ -229,7 +231,10 @@ var laneWSPool = sync.Pool{
 }
 
 func acquireLaneWS() *laneWorkspace {
-	return laneWSPool.Get().(*laneWorkspace)
+	ws := laneWSPool.Get().(*laneWorkspace)
+	ws.lzWS.SharedU32 = &ws.u32Arena
+	ws.bwtWS.SharedU32 = &ws.u32Arena
+	return ws
 }
 
 func releaseLaneWS(ws *laneWorkspace) {
@@ -240,8 +245,14 @@ func releaseLaneWS(ws *laneWorkspace) {
 	ws.lzWS.Trim(maxPoolRetain)
 	ws.runWS.Trim(maxPoolRetain)
 	ws.bwtWS.Trim(maxPoolRetain)
+	if cap(ws.u32Arena)*4 > maxPoolRetain {
+		ws.u32Arena = nil
+	}
 	if cap(ws.filtBuf) > maxPoolRetain {
 		ws.filtBuf = nil
+	}
+	if cap(ws.auxBuf) > maxPoolRetain {
+		ws.auxBuf = nil
 	}
 	laneWSPool.Put(ws)
 }
@@ -449,9 +460,10 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		if level == LevelDefault && len(work) >= 96*1024 {
 			mid := len(work) / 2
 			tSlice := work[mid-32768 : mid+32768]
-			tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
-			trun := runs.Encode(tbwt[20:], &ws.runWS)
-			tlz := lz.Encode(tSlice, &ws.lzWS, 1)
+			tbwt := text.BWTEncode(tSlice, ws.auxBuf[:0], &ws.bwtWS)
+			ws.auxBuf = tbwt
+			trun := runs.EncodeScratch(tbwt[20:], &ws.runWS)
+			tlz := lz.EncodeScratch(tSlice, &ws.lzWS, 1)
 			if len(tlz)*100 < len(trun)*96 {
 				tryBWT = false
 				tryLZ = true
@@ -467,7 +479,8 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			bwtIn := in
 			usedL := false
 			if useLZP {
-				if lzpOut, ok := text.LZPEncode(in, 48, nil, &ws.lzpWS); ok {
+				if lzpOut, ok := text.LZPEncode(in, 48, ws.filtBuf[:0], &ws.lzpWS); ok {
+					ws.filtBuf = lzpOut
 					bwtIn = lzpOut
 					usedL = true
 				} else {
@@ -477,8 +490,9 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			if len(bwtIn) >= (1 << 24) {
 				return
 			}
-			bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
-			runComp := runs.Encode(bwtOut[20:], &ws.runWS)
+			bwtOut := text.BWTEncode(bwtIn, ws.auxBuf[:0], &ws.bwtWS)
+			ws.auxBuf = bwtOut
+			runComp := runs.EncodeScratch(bwtOut[20:], &ws.runWS)
 			payload := make([]byte, 20+len(runComp))
 			copy(payload[:20], bwtOut[:20])
 			copy(payload[20:], runComp)
@@ -506,13 +520,13 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		if tryLZ && level >= LevelBest && bestPayload != nil && len(chunk) >= probeMinBlock {
 			bwtTotal := uint64(len(bestPayload) + len(bestDict))
 			ws.filtBuf = sampleThreeWindows(chunk, ws.filtBuf[:0])
-			lz1 := lz.Encode(ws.filtBuf, &ws.lzWS, 1)
+			lz1 := lz.EncodeScratch(ws.filtBuf, &ws.lzWS, 1)
 			est1 := uint64(len(lz1)) * uint64(len(chunk))
 			bwtScaled := bwtTotal * uint64(probeTotalBytes)
 			if est1*100 > bwtScaled*120 {
 				tryLZ = false
 			} else if est1*100 > bwtScaled*105 {
-				lz2 := lz.Encode(ws.filtBuf, &ws.lzWS, 2)
+				lz2 := lz.EncodeScratch(ws.filtBuf, &ws.lzWS, 2)
 				if uint64(len(lz2))*uint64(len(chunk))*100 > bwtScaled*106 {
 					tryLZ = false
 				}
@@ -649,10 +663,11 @@ func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) 
 			if qLen <= 0 || qLen > quick.MaxBlock {
 				return nil, ErrCorrupt
 			}
-			dec, ok := quick.Decode(pb.payload, qLen, nil, &ws.quickWS)
+			dec, ok := quick.Decode(pb.payload, qLen, ws.filtBuf[:0], &ws.quickWS)
 			if !ok || len(dec) != qLen {
 				return nil, ErrCorrupt
 			}
+			ws.filtBuf = dec
 			wd, okD := text.ParseWordDict(pb.dictBytes)
 			if !okD {
 				return nil, ErrCorrupt
@@ -681,51 +696,70 @@ func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) 
 		if len(pb.payload) < 20 {
 			return nil, ErrCorrupt
 		}
+		hasDict := len(pb.dictBytes) > 0
+		hasLZP := pb.lzpLen > 0
 		midLen := rawLen
-		if len(pb.dictBytes) > 0 {
+		if hasDict {
 			midLen = int(pb.midLen)
 		}
 		bwtDataLen := midLen
-		if pb.lzpLen > 0 {
+		if hasLZP {
 			bwtDataLen = int(pb.lzpLen)
 		}
 		if bwtDataLen <= 0 || bwtDataLen >= (1<<24) || midLen <= 0 || midLen > maxBlockSize*2 {
 			return nil, ErrCorrupt
 		}
-		decRuns, ok := runs.Decode(pb.payload[20:], bwtDataLen, nil, &ws.runWS)
+		decRuns, ok := runs.Decode(pb.payload[20:], bwtDataLen, ws.filtBuf[:0], &ws.runWS)
 		if !ok {
 			return nil, ErrCorrupt
 		}
-		fullBWT := make([]byte, 20+len(decRuns))
-		copy(fullBWT[:20], pb.payload[:20])
-		copy(fullBWT[20:], decRuns)
-		afterBWT, ok := text.BWTDecode(fullBWT, nil, &ws.bwtWS)
-		if !ok {
-			return nil, ErrCorrupt
-		}
-		work := afterBWT
-		if pb.lzpLen > 0 {
-			var okL bool
-			work, okL = text.LZPDecode(afterBWT, midLen, nil, &ws.lzpWS)
-			if !okL || len(work) != midLen {
+		ws.filtBuf = decRuns
+		if !hasLZP && !hasDict {
+			if bwtDataLen != rawLen {
 				return nil, ErrCorrupt
 			}
-		}
-		if len(pb.dictBytes) > 0 {
-			wd, okD := text.ParseWordDict(pb.dictBytes)
-			if !okD {
+			afterBWT, ok := text.BWTDecodeParts(pb.payload[:20], decRuns, dst[:0:rawLen], &ws.bwtWS)
+			if !ok || len(afterBWT) != rawLen {
 				return nil, ErrCorrupt
 			}
-			rest, okR := wd.Decode(work, dst[:0:rawLen], rawLen)
-			if !okR || len(rest) != rawLen {
-				return nil, ErrCorrupt
-			}
-			dst = rest
+			dst = afterBWT
 		} else {
-			if len(work) != rawLen {
+			afterBWT, ok := text.BWTDecodeParts(pb.payload[:20], decRuns, ws.auxBuf[:0], &ws.bwtWS)
+			if !ok {
 				return nil, ErrCorrupt
 			}
-			copy(dst, work)
+			ws.auxBuf = afterBWT
+			work := afterBWT
+			if hasLZP {
+				if !hasDict {
+					if midLen != rawLen {
+						return nil, ErrCorrupt
+					}
+					outL, okL := text.LZPDecode(afterBWT, rawLen, dst[:0:rawLen], &ws.lzpWS)
+					if !okL || len(outL) != rawLen {
+						return nil, ErrCorrupt
+					}
+					dst = outL
+				} else {
+					var okL bool
+					work, okL = text.LZPDecode(afterBWT, midLen, ws.filtBuf[:0], &ws.lzpWS)
+					if !okL || len(work) != midLen {
+						return nil, ErrCorrupt
+					}
+					ws.filtBuf = work
+				}
+			}
+			if hasDict {
+				wd, okD := text.ParseWordDict(pb.dictBytes)
+				if !okD {
+					return nil, ErrCorrupt
+				}
+				rest, okR := wd.Decode(work, dst[:0:rawLen], rawLen)
+				if !okR || len(rest) != rawLen {
+					return nil, ErrCorrupt
+				}
+				dst = rest
+			}
 		}
 
 	default:

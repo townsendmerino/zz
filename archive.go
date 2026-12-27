@@ -1,6 +1,7 @@
 package zz
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/binary"
@@ -566,12 +567,7 @@ func PackFiles(w io.Writer, files []File, opts ...Option) error {
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	data, err := packArchiveBytes(files, cfg)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
+	return packArchiveToWriter(w, files, cfg, false)
 }
 
 // UnpackBytes verifies and decompresses an in-memory multi-file archive without copying the input slice.
@@ -702,12 +698,7 @@ func PackDir(w io.Writer, root string, opts ...Option) error {
 	if err != nil {
 		return err
 	}
-	data, err := packArchiveBytes(files, cfg)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
+	return packArchiveToWriter(w, files, cfg, true)
 }
 
 // ExtractDir writes verified [File] entries safely under destDir using kernel-confined [os.Root]
@@ -1075,9 +1066,9 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	return nil
 }
 
-func packArchiveBytes(files []File, cfg config) ([]byte, error) {
+func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) error {
 	if len(files) > maxFilesCount {
-		return nil, fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
+		return fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
 	}
 	safeMax := maxSafeAllocUint64()
 	cleanRel := make([]string, len(files))
@@ -1086,20 +1077,20 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	for i, f := range files {
 		cp, err := sanitizeRelPath(f.Path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		cleanRel[i] = cp
 		isDirFlags[i] = f.Mode.IsDir()
 		if f.Mode.IsDir() && len(f.Data) != 0 {
-			return nil, fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
+			return fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
 		}
 		if uint64(len(f.Data)) > safeMax || int64(len(f.Data)) > cfg.maxMemory-rawInputSum {
-			return nil, fmt.Errorf("%w: input exceeds memory or 4 GiB file limit", ErrLimitExceeded)
+			return fmt.Errorf("%w: input exceeds memory or 4 GiB file limit", ErrLimitExceeded)
 		}
 		rawInputSum += int64(len(f.Data))
 	}
 	if err := validateEntryPaths(cleanRel, isDirFlags); err != nil {
-		return nil, err
+		return err
 	}
 
 	type crackedItem struct {
@@ -1168,7 +1159,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 			}
 			wg.Wait()
 			if err := cfg.ctxErr(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -1225,9 +1216,14 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 						if m32 == 0xFEEDFACF || m32 == 0xFEEDFACE || m32 == 0x464C457F || m16 == 0x5A4D {
 							spans := exe.DetectSpans(files[i].Data)
 							if len(spans) > 0 {
-								cp := append([]byte(nil), files[i].Data...)
-								exe.FilterForward(cp, spans)
-								preFiltered[i] = cp
+								if ownFiles {
+									exe.FilterForward(files[i].Data, spans)
+									preFiltered[i] = files[i].Data
+								} else {
+									cp := append([]byte(nil), files[i].Data...)
+									exe.FilterForward(cp, spans)
+									preFiltered[i] = cp
+								}
 								entries[i].exeSpans = spans
 							}
 						}
@@ -1254,7 +1250,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		}
 	}
 	if totalVirtual > cfg.maxMemory || uint64(totalVirtual) > safeMax {
-		return nil, fmt.Errorf("%w: expanded stream (%d bytes) exceeds maxMemory", ErrLimitExceeded, totalVirtual)
+		return fmt.Errorf("%w: expanded stream (%d bytes) exceeds maxMemory", ErrLimitExceeded, totalVirtual)
 	}
 
 	var textOrder, exeOrder, binOrder []int
@@ -1405,18 +1401,34 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	var exeStreamStart, exeStreamEnd int
 	var recipes []zipRecipe
 
-	if len(files) == 1 && !files[0].Mode.IsDir() && !cracked[0].ok && preFiltered[0] == nil {
-		stream = files[0].Data
+	if len(files) == 1 && !files[0].Mode.IsDir() && !cracked[0].ok {
+		if preFiltered[0] != nil {
+			stream = preFiltered[0]
+			preFiltered[0] = nil
+		} else {
+			stream = files[0].Data
+		}
+		if ownFiles {
+			files[0].Data = nil
+		}
 		entries[0].path = cleanRel[0]
 		entries[0].isCracked = false
 		entries[0].streamOff = 0
 		entries[0].size = uint32(len(stream))
+		if len(entries[0].exeSpans) > 0 {
+			exeStreamStart = 0
+			exeStreamEnd = len(stream)
+		}
 	} else {
 		stream = make([]byte, 0, int(totalVirtual))
 		appendEntry := func(i int) {
 			data := files[i].Data
 			if preFiltered[i] != nil {
 				data = preFiltered[i]
+				preFiltered[i] = nil
+			}
+			if ownFiles {
+				files[i].Data = nil
 			}
 			entries[i].path = cleanRel[i]
 			entries[i].isCracked = false
@@ -1439,9 +1451,13 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 		for i := range files {
 			if cracked[i].ok {
+				if ownFiles {
+					files[i].Data = nil
+				}
 				oz := cracked[i].oz
 				rawOff := uint64(len(stream))
 				stream = append(stream, oz.RawData...)
+				oz.RawData = nil
 				entries[i].path = cleanRel[i]
 				entries[i].isCracked = true
 				entries[i].streamOff = rawOff
@@ -1450,7 +1466,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 					fileIdx:      uint32(i),
 					origSize:     oz.OrigSize,
 					rawStreamOff: rawOff,
-					rawTotalSize: uint32(len(oz.RawData)),
+					rawTotalSize: uint32(int(uint64(len(stream)) - rawOff)),
 					members:      oz.Members,
 				})
 			}
@@ -1466,11 +1482,17 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 				recipes[recIdx].notesLiveOff = uint64(len(stream))
 				recipes[recIdx].notesSize = uint32(len(oz.Notes))
 				stream = append(stream, oz.Notes...)
+				cracked[i] = crackedItem{}
 				recIdx++
 			}
 		}
 	}
+	preFiltered = nil
+	cracked = nil
+	cleanRel = nil
+	isDirFlags = nil
 
+	streamLen := len(stream)
 	var live []byte
 	var copies []copyExtent
 	if len(files) == 1 && cfg.level == LevelFast {
@@ -1478,6 +1500,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	} else {
 		live, copies = deduplicateStream(stream, cfg.workers)
 	}
+	stream = nil
 
 	streamToLiveApprox := func(sPos int) int {
 		if len(copies) == 0 {
@@ -1567,6 +1590,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	if cfg.level >= LevelDefault && len(textSample) >= 1024 {
 		sharedDict, sharedDictBytes = text.BuildWordDict(textSample)
 	}
+	textSample = nil
 
 	var farIdx *lz.FarIndex
 	if cfg.level >= LevelDefault {
@@ -1648,7 +1672,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							}
 						}
 						bm.lane = laneStored
-						bm.payload = chunk
+						bm.payload = bytes.Clone(chunk)
 						metas[rb.idx] = bm
 						continue
 					}
@@ -1708,10 +1732,11 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 						if effort == LevelDefault && len(work) >= 96*1024 {
 							mid := len(work) / 2
 							tSlice := work[mid-32768 : mid+32768]
-							tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
-							trun := runs.Encode(tbwt[20:], &ws.runWS)
+							tbwt := text.BWTEncode(tSlice, ws.auxBuf[:0], &ws.bwtWS)
+							ws.auxBuf = tbwt
+							trun := runs.EncodeScratch(tbwt[20:], &ws.runWS)
 							cMid := len(chunk) / 2
-							tlz := lz.EncodeWindow(live, rb.liveStart+cMid-32768, rb.liveStart+cMid+32768, farIdx, &ws.lzWS, 1)
+							tlz := lz.EncodeWindowScratch(live, rb.liveStart+cMid-32768, rb.liveStart+cMid+32768, farIdx, &ws.lzWS, 1)
 							if uint64(len(tlz))*uint64(len(chunk))*100 < uint64(len(trun))*uint64(len(work))*86 {
 								tryBWT = false
 								tryStreamLZ = true
@@ -1727,7 +1752,8 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							bwtIn := in
 							usedL := false
 							if useLZP {
-								if lzpOut, ok := text.LZPEncode(in, 48, nil, &ws.lzpWS); ok {
+								if lzpOut, ok := text.LZPEncode(in, 48, ws.filtBuf[:0], &ws.lzpWS); ok {
+									ws.filtBuf = lzpOut
 									bwtIn = lzpOut
 									usedL = true
 								} else {
@@ -1737,8 +1763,9 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							if len(bwtIn) >= (1 << 24) {
 								return
 							}
-							bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
-							runComp := runs.Encode(bwtOut[20:], &ws.runWS)
+							bwtOut := text.BWTEncode(bwtIn, ws.auxBuf[:0], &ws.bwtWS)
+							ws.auxBuf = bwtOut
+							runComp := runs.EncodeScratch(bwtOut[20:], &ws.runWS)
 							payload := make([]byte, 20+len(runComp))
 							copy(payload[:20], bwtOut[:20])
 							copy(payload[20:], runComp)
@@ -1810,7 +1837,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 					if delta.SampleEntropyQ16(chunk) > maxEntropyArchQ16 {
 						bm.lane = laneStored
-						bm.payload = chunk
+						bm.payload = bytes.Clone(chunk)
 						metas[rb.idx] = bm
 						continue
 					}
@@ -1829,9 +1856,14 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		}
 		wg.Wait()
 		if ctxErr != nil {
-			return nil, ctxErr
+			return ctxErr
 		}
 	}
+	liveLen := len(live)
+	live = nil
+	farIdx = nil
+	sharedDict = nil
+	rawBlocks = nil
 
 	anyUsedDict := false
 	for _, bm := range metas {
@@ -1846,8 +1878,8 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 	var idxBuf bytes.Buffer
 	putUvar(&idxBuf, 0)
-	putUvar(&idxBuf, uint64(len(stream)))
-	putUvar(&idxBuf, uint64(len(live)))
+	putUvar(&idxBuf, uint64(streamLen))
+	putUvar(&idxBuf, uint64(liveLen))
 
 	putUvar(&idxBuf, uint64(len(sharedDictBytes)))
 	idxBuf.Write(sharedDictBytes)
@@ -1955,7 +1987,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 	rawIndex := idxBuf.Bytes()
 	if len(rawIndex) > maxIndexBytes {
-		return nil, fmt.Errorf("%w: archive index (%d bytes) exceeds %d", ErrLimitExceeded, len(rawIndex), maxIndexBytes)
+		return fmt.Errorf("%w: archive index (%d bytes) exceeds %d", ErrLimitExceeded, len(rawIndex), maxIndexBytes)
 	}
 	idxStored := rawIndex
 	idxFlag := byte(0)
@@ -1978,24 +2010,31 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 	}
 	idxCRC := checksum32(idxStored)
 
-	var totalPayload int
-	for _, bm := range metas {
-		totalPayload += len(bm.payload)
-	}
+	var hdr [19]byte
+	copy(hdr[0:6], archiveMagic)
+	hdr[6] = idxFlag
+	binary.LittleEndian.PutUint32(hdr[7:11], uint32(len(rawIndex)))
+	binary.LittleEndian.PutUint32(hdr[11:15], uint32(len(idxStored)))
+	binary.LittleEndian.PutUint32(hdr[15:19], idxCRC)
 
-	out := make([]byte, 0, 19+len(idxStored)+totalPayload)
-	out = append(out, archiveMagic...)
-	out = append(out, idxFlag)
-	var hdrNums [12]byte
-	binary.LittleEndian.PutUint32(hdrNums[0:4], uint32(len(rawIndex)))
-	binary.LittleEndian.PutUint32(hdrNums[4:8], uint32(len(idxStored)))
-	binary.LittleEndian.PutUint32(hdrNums[8:12], idxCRC)
-	out = append(out, hdrNums[:]...)
-	out = append(out, idxStored...)
-	for _, bm := range metas {
-		out = append(out, bm.payload...)
+	bw := bufio.NewWriterSize(w, 64<<10)
+	if _, err := bw.Write(hdr[:]); err != nil {
+		return err
 	}
-	return out, nil
+	if _, err := bw.Write(idxStored); err != nil {
+		return err
+	}
+	idxStored = nil
+	rawIndex = nil
+	idxBuf.Reset()
+
+	for i := range metas {
+		if _, err := bw.Write(metas[i].payload); err != nil {
+			return err
+		}
+		metas[i].payload = nil
+	}
+	return bw.Flush()
 }
 
 type parsedArchiveEntry struct {
@@ -2572,11 +2611,12 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-							dec, ok := quick.Decode(bm.payload, int(bm.midLen), nil, &ws.quickWS)
+							dec, ok := quick.Decode(bm.payload, int(bm.midLen), ws.filtBuf[:0], &ws.quickWS)
 							if !ok {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
+							ws.filtBuf = dec
 							rest, okD := sharedDict.Decode(dec, target[:0:rawL], rawL)
 							if !okD || len(rest) != rawL {
 								errOnce.Do(func() { decErr = ErrCorrupt })
@@ -2623,24 +2663,18 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 						hasDef = len(def) > 0
 
 					case laneTextLZ:
-						midLen := rawL
 						if bm.usedDict {
-							midLen = int(bm.midLen)
-							if midLen <= 0 || midLen >= rawL {
+							midLen := int(bm.midLen)
+							if sharedDict == nil || midLen <= 0 || midLen >= rawL {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-						}
-						dec, ok := lz.Decode(bm.payload, midLen, nil, &ws.lzWS)
-						if !ok {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						if bm.usedDict {
-							if sharedDict == nil {
+							dec, ok := lz.Decode(bm.payload, midLen, ws.filtBuf[:0], &ws.lzWS)
+							if !ok {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
+							ws.filtBuf = dec
 							rest, ok := sharedDict.Decode(dec, target[:0:rawL], rawL)
 							if !ok || len(rest) != rawL {
 								errOnce.Do(func() { decErr = ErrCorrupt })
@@ -2648,6 +2682,11 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 							}
 							copy(target, rest)
 						} else {
+							dec, ok := lz.Decode(bm.payload, rawL, target, &ws.lzWS)
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
 							if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
@@ -2665,49 +2704,66 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 							errOnce.Do(func() { decErr = ErrCorrupt })
 							return
 						}
-						decRuns, ok := runs.Decode(bm.payload[20:], bwtDataLen, nil, &ws.runWS)
+						decRuns, ok := runs.Decode(bm.payload[20:], bwtDataLen, ws.filtBuf[:0], &ws.runWS)
 						if !ok {
 							errOnce.Do(func() { decErr = ErrCorrupt })
 							return
 						}
-						fullBWT := make([]byte, 20+len(decRuns))
-						copy(fullBWT[:20], bm.payload[:20])
-						copy(fullBWT[20:], decRuns)
-						afterBWT, ok := text.BWTDecode(fullBWT, nil, &ws.bwtWS)
-						if !ok {
-							errOnce.Do(func() { decErr = ErrCorrupt })
-							return
-						}
-						work := afterBWT
-						if bm.usedLZP {
-							if bm.midLen == 0 || int(bm.midLen) > rawL {
+						ws.filtBuf = decRuns
+						if !bm.usedLZP && !bm.usedDict {
+							if bwtDataLen != rawL {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-							var okL bool
-							work, okL = text.LZPDecode(afterBWT, int(bm.midLen), nil, &ws.lzpWS)
-							if !okL || len(work) != int(bm.midLen) {
+							afterBWT, ok := text.BWTDecodeParts(bm.payload[:20], decRuns, target[:0:rawL], &ws.bwtWS)
+							if !ok || len(afterBWT) != rawL {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-						}
-						if bm.usedDict {
-							if sharedDict == nil {
-								errOnce.Do(func() { decErr = ErrCorrupt })
-								return
-							}
-							rest, okD := sharedDict.Decode(work, target[:0:rawL], rawL)
-							if !okD || len(rest) != rawL {
-								errOnce.Do(func() { decErr = ErrCorrupt })
-								return
-							}
-							copy(target, rest)
 						} else {
-							if len(work) != rawL {
+							afterBWT, ok := text.BWTDecodeParts(bm.payload[:20], decRuns, ws.auxBuf[:0], &ws.bwtWS)
+							if !ok {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-							copy(target, work)
+							ws.auxBuf = afterBWT
+							work := afterBWT
+							if bm.usedLZP {
+								if bm.midLen == 0 || int(bm.midLen) > rawL {
+									errOnce.Do(func() { decErr = ErrCorrupt })
+									return
+								}
+								if !bm.usedDict {
+									if int(bm.midLen) != rawL {
+										errOnce.Do(func() { decErr = ErrCorrupt })
+										return
+									}
+									outL, okL := text.LZPDecode(afterBWT, rawL, target[:0:rawL], &ws.lzpWS)
+									if !okL || len(outL) != rawL {
+										errOnce.Do(func() { decErr = ErrCorrupt })
+										return
+									}
+								} else {
+									var okL bool
+									work, okL = text.LZPDecode(afterBWT, int(bm.midLen), ws.filtBuf[:0], &ws.lzpWS)
+									if !okL || len(work) != int(bm.midLen) {
+										errOnce.Do(func() { decErr = ErrCorrupt })
+										return
+									}
+									ws.filtBuf = work
+								}
+							}
+							if bm.usedDict {
+								if sharedDict == nil {
+									errOnce.Do(func() { decErr = ErrCorrupt })
+									return
+								}
+								rest, okD := sharedDict.Decode(work, target[:0:rawL], rawL)
+								if !okD || len(rest) != rawL {
+									errOnce.Do(func() { decErr = ErrCorrupt })
+									return
+								}
+							}
 						}
 					default:
 						errOnce.Do(func() { decErr = ErrCorrupt })
@@ -2783,6 +2839,7 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 			return nil, ErrCorrupt
 		}
 		stream = append(stream, live[livePos:]...)
+		live = nil
 	}
 
 	outFiles := make([]File, len(entries))
@@ -2817,9 +2874,8 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 						end := s + int(e.size)
 						var data []byte
 						if len(e.exeSpans) > 0 {
-							cp := append([]byte(nil), stream[s:end]...)
-							exe.FilterInverse(cp, e.exeSpans)
-							data = cp[:len(cp):len(cp)]
+							data = stream[s:end:end]
+							exe.FilterInverse(data, e.exeSpans)
 						} else if end > s {
 							data = stream[s:end:end]
 						}

@@ -5,6 +5,7 @@
 package lz
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/bits"
 	"sync"
@@ -354,20 +355,22 @@ func (m *LzModels) Reset() {
 }
 
 type Workspace struct {
-	models LzModels
-	h3     []uint32
-	head4  []uint32
-	head4b []uint8
-	chain4 []uint32
-	h8     []uint32
-	pass1  []byte
-	taint  []bool
-	seqs   []Sequence
-	col    cdf.Collector
-	raw    []byte
-	pad    []byte
-	opt    []optNode
-	prices *optPrices
+	SharedU32 *[]uint32
+	models    LzModels
+	h3        []uint32
+	head4     []uint32
+	head4b    []uint8
+	chain4    []uint32
+	h8        []uint32
+	pass1     []byte
+	taintBits []uint64
+	seqs      []Sequence
+	col       cdf.Collector
+	raw       []byte
+	pad       []byte
+	out       []byte
+	opt       []optNode
+	prices    *optPrices
 }
 
 var wsPool = sync.Pool{
@@ -390,8 +393,8 @@ func (ws *Workspace) Trim(maxBytes int) {
 	if cap(ws.pass1) > maxBytes {
 		ws.pass1 = nil
 	}
-	if cap(ws.taint) > maxBytes {
-		ws.taint = nil
+	if cap(ws.taintBits)*8 > maxBytes {
+		ws.taintBits = nil
 	}
 	if cap(ws.seqs)*16 > maxBytes {
 		ws.seqs = nil
@@ -402,6 +405,9 @@ func (ws *Workspace) Trim(maxBytes int) {
 	}
 	if cap(ws.pad) > maxBytes {
 		ws.pad = nil
+	}
+	if cap(ws.out) > maxBytes {
+		ws.out = nil
 	}
 	if cap(ws.opt)*32 > maxBytes {
 		ws.opt = nil
@@ -517,6 +523,41 @@ func ensureClearU8(buf *[]uint8, size int) []uint8 {
 	return s
 }
 
+func allocTablesU32(ws *Workspace, nH3, nHead4, nH8, nChain4 int) (h3, head4, h8, chain4 []uint32) {
+	if ws.SharedU32 != nil {
+		tot := nH3 + nHead4 + nH8 + nChain4
+		buf := *ws.SharedU32
+		if cap(buf) < tot {
+			allocCap := tot
+			// Pre-size 8 MiB LevelBest shared arena to 8M uint32s so subsequent BWT SA (8M int32) reuses it without reallocation.
+			if tot > 2<<20 && tot < 8<<20 {
+				allocCap = 8 << 20
+			}
+			buf = make([]uint32, tot, allocCap)
+		} else {
+			buf = buf[:tot]
+		}
+		*ws.SharedU32 = buf
+		clearEnd := nH3 + nHead4 + nH8
+		clear(buf[:clearEnd])
+		o1 := nH3
+		o2 := o1 + nHead4
+		o3 := o2 + nH8
+		return buf[:o1:o1], buf[o1:o2:o2], buf[o2:o3:o3], buf[o3:tot:tot]
+	}
+	h3 = ensureClearU32(&ws.h3, nH3)
+	if nHead4 > 0 {
+		head4 = ensureClearU32(&ws.head4, nHead4)
+	}
+	h8 = ensureClearU32(&ws.h8, nH8)
+	if cap(ws.chain4) < nChain4 {
+		ws.chain4 = make([]uint32, nChain4)
+	} else {
+		ws.chain4 = ws.chain4[:nChain4]
+	}
+	return h3, head4, h8, ws.chain4
+}
+
 func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, effort int) []Sequence {
 	seqs := ws.seqs[:0]
 	n := blockEnd - blockStart
@@ -542,17 +583,9 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	}
 	cBits := uint(min(chainCap, max(11, bLen)))
 
-	h3 := ensureClearU32(&ws.h3, 1<<h3Bits)
-	head4 := ensureClearU32(&ws.head4, 1<<h4Bits)
-	h8 := ensureClearU32(&ws.h8, 1<<h8Bits)
 	cSize := 1 << cBits
 	cMask := cSize - 1
-	if cap(ws.chain4) < cSize {
-		ws.chain4 = make([]uint32, cSize)
-	} else {
-		ws.chain4 = ws.chain4[:cSize]
-	}
-	chain4 := ws.chain4
+	h3, head4, h8, chain4 := allocTablesU32(ws, 1<<h3Bits, 1<<h4Bits, 1<<h8Bits, cSize)
 
 	h3Shift := 32 - h3Bits
 	h4Shift := 32 - h4Bits
@@ -891,7 +924,19 @@ func Encode(data []byte, ws *Workspace, effort int) []byte {
 	return EncodeWindow(data, 0, len(data), nil, ws, effort)
 }
 
+func EncodeScratch(data []byte, ws *Workspace, effort int) []byte {
+	return EncodeWindowScratch(data, 0, len(data), nil, ws, effort)
+}
+
 func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, effort int) []byte {
+	s := EncodeWindowScratch(stream, blockStart, blockEnd, far, ws, effort)
+	if len(s) == 0 {
+		return nil
+	}
+	return bytes.Clone(s)
+}
+
+func EncodeWindowScratch(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, effort int) []byte {
 	n := blockEnd - blockStart
 	if n == 0 {
 		return nil
@@ -911,19 +956,29 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		seqs = findSequencesStream(stream, blockStart, blockEnd, far, ws, effort)
 	}
 
-	if cap(ws.pass1) < n {
-		ws.pass1 = make([]byte, n)
-	} else {
-		ws.pass1 = ws.pass1[:n]
+	hasCrossBlock := false
+	if blockStart > 0 {
+		p := 0
+		for _, sq := range seqs {
+			p += int(sq.litLen)
+			if int(sq.dist) > p {
+				hasCrossBlock = true
+				break
+			}
+			p += int(sq.matLen)
+		}
 	}
-	if cap(ws.taint) < n {
-		ws.taint = make([]bool, n)
-	} else {
-		ws.taint = ws.taint[:n]
+	ctxBuf := block
+	if hasCrossBlock {
+		if cap(ws.pass1) < n {
+			ws.pass1 = make([]byte, n)
+		} else {
+			ws.pass1 = ws.pass1[:n]
+		}
+		ctxBuf = ws.pass1
 	}
-	pass1 := ws.pass1
-	taint := ws.taint
-	clear(taint)
+	ctx := ctxBuf
+	cross := hasCrossBlock
 
 	m := &ws.models
 	m.Reset()
@@ -941,7 +996,13 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		ws.raw = make([]byte, worst)
 	}
 
-	out := make([]byte, 1, n/2+64)
+	needOutCap := min(n/3+1024, 2<<20)
+	if cap(ws.out) < needOutCap {
+		ws.out = make([]byte, 1, needOutCap)
+	} else {
+		ws.out = ws.out[:1]
+	}
+	out := ws.out
 	out[0] = byte(stride)
 
 	rep := [4]int{1, 4, 8, 16}
@@ -974,15 +1035,17 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		b := uint32(actual)
 		var before, above, expected uint32
 		if at > 0 {
-			before = uint32(pass1[at-1])
+			before = uint32(ctx[at-1])
 		}
 		if at >= stride {
-			above = uint32(pass1[at-stride])
+			above = uint32(ctx[at-stride])
 		}
 		if at >= rep[0] {
-			expected = uint32(pass1[at-rep[0]])
+			expected = uint32(ctx[at-rep[0]])
 		}
-		pass1[at] = actual
+		if cross {
+			ctx[at] = actual
+		}
 
 		al := uint32(at & 3)
 		pl := uint32(min(place, 3))
@@ -1023,7 +1086,6 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 		cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
 	}
 
-	tBytes := boolsAsBytes(taint)
 	hasBlockTaint := false
 	var segSeqs uint32
 	const flushCap = 256 * 1024
@@ -1218,15 +1280,15 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 
 		dist := int(s.dist)
 		ml := int(s.matLen)
-		if dist > pos {
-			hasBlockTaint = true
-			clear(pass1[pos : pos+ml])
-			fillOnes(tBytes[pos : pos+ml])
-		} else if !hasBlockTaint {
-			copy(pass1[pos:pos+ml], block[pos:pos+ml])
-		} else {
-			copyOverlapBytes(pass1, pos, dist, ml)
-			copyOverlapBytes(tBytes, pos, dist, ml)
+		if cross {
+			if dist > pos {
+				hasBlockTaint = true
+				clear(ctx[pos : pos+ml])
+			} else if !hasBlockTaint {
+				copy(ctx[pos:pos+ml], block[pos:pos+ml])
+			} else {
+				copyOverlapBytes(ctx, pos, dist, ml)
+			}
 		}
 
 		a, b, c, d := rep[0], rep[1], rep[2], rep[3]
@@ -1282,6 +1344,7 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 			}
 		}
 	}
+	ws.out = out
 	return out
 }
 
@@ -1319,14 +1382,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 		dst = dst[:outLen]
 	}
 
-	if cap(ws.taint) < outLen {
-		ws.taint = make([]bool, outLen)
-	} else {
-		ws.taint = ws.taint[:outLen]
-	}
-	taint := ws.taint
-	clear(taint)
-	tBytes := boolsAsBytes(taint)
+	var tBits []uint64
 
 	m := &ws.models
 	m.Reset()
@@ -1608,9 +1664,19 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 
 			ml := int(matLen)
 			if dist > outPos {
-				hasBlockTaint = true
+				if !hasBlockTaint {
+					hasBlockTaint = true
+					nw := taintWordsFor(outLen)
+					if cap(ws.taintBits) < nw {
+						ws.taintBits = make([]uint64, nw)
+					} else {
+						ws.taintBits = ws.taintBits[:nw]
+						clear(ws.taintBits)
+					}
+					tBits = ws.taintBits
+				}
 				clear(dst[outPos : outPos+ml])
-				fillOnes(tBytes[outPos : outPos+ml])
+				setTaintBits(tBits, outPos, ml)
 				var okB bool
 				deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
 				if !okB {
@@ -1622,8 +1688,8 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 				from := outPos - dist
 				copyMatchFast(dst, outPos, dist, ml, outLen)
 				checkLen := min(dist, ml)
-				if hasTaintByte(tBytes, from, checkLen) {
-					copyOverlapBytes(tBytes, outPos, dist, ml)
+				if hasTaintBits(tBits, from, checkLen) {
+					copyOverlapTaintBits(tBits, outPos, dist, ml)
 					var okB bool
 					deferred, okB = appendDeferred(deferred, uint32(absPos), uint32(absPos-dist), uint32(ml), defBudget)
 					if !okB {

@@ -756,16 +756,9 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	s := stream[:blockEnd]
 	base := warmStart
 
-	h3 := ensureClearU32(&ws.h3, 2<<h3Bits)
 	head4 := ensureClearU8(&ws.head4b, 1<<h4Bits)
-	h8 := ensureClearU32(&ws.h8, 2<<h8Bits)
 	bSize := 1 << (h4Bits + 4)
-	if cap(ws.chain4) < bSize {
-		ws.chain4 = make([]uint32, bSize)
-	} else {
-		ws.chain4 = ws.chain4[:bSize]
-	}
-	bucket4 := ws.chain4
+	h3, _, h8, bucket4 := allocTablesU32(ws, 2<<h3Bits, 0, 2<<h8Bits, bSize)
 
 	if ws.prices == nil {
 		ws.prices = &optPrices{}
@@ -1270,8 +1263,9 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 // prices and 1..8-byte gap rep[0] bridging for LevelBest (-3).
 func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, stride int) []Sequence {
 	n := blockEnd - blockStart
-	if cap(ws.seqs) < n/7 {
-		ws.seqs = make([]Sequence, 0, n/7+64)
+	initSeqCap := n/9 + 64
+	if cap(ws.seqs) < initSeqCap {
+		ws.seqs = make([]Sequence, 0, initSeqCap)
 	}
 	seqs := ws.seqs[:0]
 	if n < 16 {
@@ -1294,16 +1288,9 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 	s := stream[:blockEnd]
 	base := warmStart
 
-	h3 := ensureClearU32(&ws.h3, 2<<h3Bits)
 	head4 := ensureClearU8(&ws.head4b, 1<<h4Bits)
-	h8 := ensureClearU32(&ws.h8, 4<<h8Bits)
 	bSize := 1 << (h4Bits + 5)
-	if cap(ws.chain4) < bSize {
-		ws.chain4 = make([]uint32, bSize)
-	} else {
-		ws.chain4 = ws.chain4[:bSize]
-	}
-	bucket4 := ws.chain4
+	h3, _, h8, bucket4 := allocTablesU32(ws, 2<<h3Bits, 0, 4<<h8Bits, bSize)
 
 	if cap(ws.opt) < optCap {
 		ws.opt = make([]optNode, optCap)

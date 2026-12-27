@@ -325,6 +325,13 @@ func main() {
 		}
 	}
 
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" && maxMem > 0 && maxMem < math.MaxInt64/2 {
+		debug.SetMemoryLimit(maxMem)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -532,19 +539,14 @@ func main() {
 			}
 		}
 		runCompress := func(out io.Writer) error {
+			if mappedIn != nil {
+				return zz.CompressTo(out, mappedIn, opts...)
+			}
 			zw, err := zz.NewWriter(out, opts...)
 			if err != nil {
 				return err
 			}
-			if mappedIn != nil {
-				const step = 8 << 20
-				for off := 0; off < len(mappedIn); off += step {
-					end := min(len(mappedIn), off+step)
-					if _, err := zw.Write(mappedIn[off:end]); err != nil {
-						return err
-					}
-				}
-			} else if _, err := io.Copy(zw, in); err != nil {
+			if _, err := io.Copy(zw, in); err != nil {
 				return err
 			}
 			return zw.Close()

@@ -3,6 +3,7 @@
 package runs
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/bits"
 
@@ -69,6 +70,7 @@ type Workspace struct {
 	col    cdf.Collector
 	raw    []byte
 	pad    []byte
+	out    []byte
 }
 
 func (ws *Workspace) Trim(maxBytes int) {
@@ -78,6 +80,9 @@ func (ws *Workspace) Trim(maxBytes int) {
 	}
 	if cap(ws.pad) > maxBytes {
 		ws.pad = nil
+	}
+	if cap(ws.out) > maxBytes {
+		ws.out = nil
 	}
 }
 
@@ -112,6 +117,16 @@ func runLength(data []byte) int {
 }
 
 func Encode(data []byte, ws *Workspace) []byte {
+	s := EncodeScratch(data, ws)
+	if len(s) == 0 {
+		return nil
+	}
+	return bytes.Clone(s)
+}
+
+// EncodeScratch encodes data into ws.out without allocating a fresh output slice.
+// The returned slice aliases ws.out until the next Encode/EncodeScratch call on ws.
+func EncodeScratch(data []byte, ws *Workspace) []byte {
 	if len(data) == 0 {
 		return nil
 	}
@@ -131,7 +146,13 @@ func Encode(data []byte, ws *Workspace) []byte {
 		ws.raw = make([]byte, worst)
 	}
 
-	out := make([]byte, 1, len(data)/2+64)
+	needCap := min(len(data)/4+1024, 2<<20)
+	if cap(ws.out) < needCap {
+		ws.out = make([]byte, 1, needCap)
+	} else {
+		ws.out = ws.out[:1]
+	}
+	out := ws.out
 	impossibleFirst := data[0] ^ 1
 	out[0] = impossibleFirst
 
@@ -261,6 +282,7 @@ func Encode(data []byte, ws *Workspace) []byte {
 		out = append(out, byte(sz), byte(sz>>8), byte(sz>>16))
 		out = append(out, seg...)
 	}
+	ws.out = out
 	return out
 }
 

@@ -1,31 +1,101 @@
 package lz
 
 import (
-	"bytes"
 	"encoding/binary"
-	"unsafe"
 )
 
-func boolsAsBytes(b []bool) []byte {
-	if len(b) == 0 {
-		return nil
-	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(b))), len(b))
+func taintWordsFor(n int) int {
+	return (n + 63) >> 6
 }
 
-func hasTaintByte(tBytes []byte, from, length int) bool {
-	return bytes.IndexByte(tBytes[from:from+length], 1) >= 0
+func setTaintBits(t []uint64, start, length int) {
+	if length <= 0 {
+		return
+	}
+	end := start + length
+	w0 := start >> 6
+	b0 := uint(start & 63)
+	w1 := (end - 1) >> 6
+	b1 := uint((end - 1) & 63)
+	m0 := ^uint64(0) << b0
+	m1 := ^uint64(0) >> (63 - b1)
+	if w0 == w1 {
+		t[w0] |= m0 & m1
+		return
+	}
+	t[w0] |= m0
+	for w := w0 + 1; w < w1; w++ {
+		t[w] = ^uint64(0)
+	}
+	t[w1] |= m1
 }
 
-func fillOnes(dst []byte) {
-	n := len(dst)
-	const ones64 = 0x0101010101010101
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		binary.LittleEndian.PutUint64(dst[i:], ones64)
+func hasTaintBits(t []uint64, start, length int) bool {
+	if length <= 0 || len(t) == 0 {
+		return false
 	}
-	for ; i < n; i++ {
-		dst[i] = 1
+	end := start + length
+	w0 := start >> 6
+	b0 := uint(start & 63)
+	w1 := (end - 1) >> 6
+	b1 := uint((end - 1) & 63)
+	m0 := ^uint64(0) << b0
+	m1 := ^uint64(0) >> (63 - b1)
+	if w0 == w1 {
+		return (t[w0] & m0 & m1) != 0
+	}
+	if (t[w0] & m0) != 0 {
+		return true
+	}
+	for w := w0 + 1; w < w1; w++ {
+		if t[w] != 0 {
+			return true
+		}
+	}
+	return (t[w1] & m1) != 0
+}
+
+func readTaint64(t []uint64, pos int) uint64 {
+	w := pos >> 6
+	b := uint(pos & 63)
+	v := t[w] >> b
+	if b != 0 && w+1 < len(t) {
+		v |= t[w+1] << (64 - b)
+	}
+	return v
+}
+
+func writeTaint64(t []uint64, pos int, val uint64) {
+	w := pos >> 6
+	b := uint(pos & 63)
+	if b == 0 {
+		t[w] = val
+		return
+	}
+	lowMask := (uint64(1) << b) - 1
+	t[w] = (t[w] & lowMask) | (val << b)
+	t[w+1] = (t[w+1] &^ lowMask) | (val >> (64 - b))
+}
+
+func copyOverlapTaintBits(t []uint64, outPos, dist, ml int) {
+	from := outPos - dist
+	k := 0
+	if dist >= 64 {
+		for ; k+64 <= ml; k += 64 {
+			writeTaint64(t, outPos+k, readTaint64(t, from+k))
+		}
+	}
+	for ; k < ml; k++ {
+		srcIdx := from + k
+		dstIdx := outPos + k
+		bit := (t[srcIdx>>6] >> uint(srcIdx&63)) & 1
+		dw := dstIdx >> 6
+		mask := uint64(1) << uint(dstIdx&63)
+		if bit != 0 {
+			t[dw] |= mask
+		} else {
+			t[dw] &^= mask
+		}
 	}
 }
 

@@ -12,9 +12,10 @@ import (
 // BWTWorkspace holds reusable scratch memory for allocation-free linear-time SA-IS BWT
 // and 4-way interleaved inverse BWT.
 type BWTWorkspace struct {
-	sa  []int32
-	tmp [512]int32
-	lf  []uint32
+	SharedU32 *[]uint32
+	sa        []int32
+	tmp       [512]int32
+	lf        []uint32
 }
 
 func (ws *BWTWorkspace) Trim(maxBytes int) {
@@ -37,13 +38,25 @@ func BWTEncode(src []byte, dst []byte, ws *BWTWorkspace) []byte {
 		panic("BWTEncode: block >= 16 MiB exceeds 24-bit packed LF limit")
 	}
 
-	if cap(ws.sa) < n {
+	var sa []int32
+	if ws.SharedU32 != nil {
+		buf := *ws.SharedU32
+		if cap(buf) < n {
+			buf = make([]uint32, n)
+		} else {
+			buf = buf[:n]
+			clear(buf)
+		}
+		*ws.SharedU32 = buf
+		sa = unsafe.Slice((*int32)(unsafe.Pointer(unsafe.SliceData(buf))), n)
+	} else if cap(ws.sa) < n {
 		ws.sa = make([]int32, n)
+		sa = ws.sa
 	} else {
 		ws.sa = ws.sa[:n]
 		clear(ws.sa)
+		sa = ws.sa
 	}
-	sa := ws.sa
 	sais_8_32(src, 256, sa, ws.tmp[:])
 
 	if cap(dst) < 20+n {
@@ -134,12 +147,21 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 	if len(src) < 20 {
 		return nil, false
 	}
-	n := len(src) - 20
-	primaryIdx := binary.LittleEndian.Uint32(src[0:4])
-	cp0 := binary.LittleEndian.Uint32(src[4:8])
-	cp1 := binary.LittleEndian.Uint32(src[8:12])
-	cp2 := binary.LittleEndian.Uint32(src[12:16])
-	cp3 := binary.LittleEndian.Uint32(src[16:20])
+	return BWTDecodeParts(src[:20], src[20:], dst, ws)
+}
+
+// BWTDecodeParts inverts BWTEncode given the 20-byte checkpoint header and BWT payload separately,
+// avoiding any intermediate header+payload concatenation allocation.
+func BWTDecodeParts(hdr20 []byte, bwt []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
+	if len(hdr20) < 20 {
+		return nil, false
+	}
+	n := len(bwt)
+	primaryIdx := binary.LittleEndian.Uint32(hdr20[0:4])
+	cp0 := binary.LittleEndian.Uint32(hdr20[4:8])
+	cp1 := binary.LittleEndian.Uint32(hdr20[8:12])
+	cp2 := binary.LittleEndian.Uint32(hdr20[12:16])
+	cp3 := binary.LittleEndian.Uint32(hdr20[16:20])
 	if n <= 0 || n >= 1<<24 || primaryIdx == 0 || uint64(primaryIdx) > uint64(n) {
 		return nil, false
 	}
@@ -148,19 +170,29 @@ func BWTDecode(src []byte, dst []byte, ws *BWTWorkspace) ([]byte, bool) {
 		return nil, false
 	}
 
-	bwt := src[20 : 20+n]
 	if cap(dst) < n {
 		dst = make([]byte, n)
 	} else {
 		dst = dst[:n]
 	}
 
-	if cap(ws.lf) < n+1 {
+	var lf []uint32
+	if ws.SharedU32 != nil {
+		buf := *ws.SharedU32
+		if cap(buf) < n+1 {
+			buf = make([]uint32, n+1)
+		} else {
+			buf = buf[:n+1]
+		}
+		*ws.SharedU32 = buf
+		lf = buf
+	} else if cap(ws.lf) < n+1 {
 		ws.lf = make([]uint32, n+1)
+		lf = ws.lf
 	} else {
 		ws.lf = ws.lf[:n+1]
+		lf = ws.lf
 	}
-	lf := ws.lf
 
 	var h0, h1, h2, h3 [256]uint32
 	i := 0

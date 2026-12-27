@@ -510,6 +510,47 @@ func TestSecurityContextAndReaderConventions(t *testing.T) {
 	}
 }
 
+type limitFailWriter struct {
+	limit int
+	wrote int
+}
+
+func (w *limitFailWriter) Write(p []byte) (int, error) {
+	if w.wrote+len(p) > w.limit {
+		return 0, customIOErr{}
+	}
+	w.wrote += len(p)
+	return len(p), nil
+}
+
+func TestCompressToBitIdentityAndAbort(t *testing.T) {
+	multi := slices_concat(makeSyntheticText(220*1024), makeSyntheticARM64Code(180*1024), makeSyntheticText(260*1024))
+	for _, tc := range [][]byte{nil, []byte("short"), multi} {
+		for _, lvl := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
+			opts := []zz.Option{zz.WithLevel(lvl), zz.WithBlockSize(64 * 1024), zz.WithWorkers(3)}
+			want, err := zz.Compress(nil, tc, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got bytes.Buffer
+			if err := zz.CompressTo(&got, tc, opts...); err != nil {
+				t.Fatalf("CompressTo level=%d len=%d failed: %v", lvl, len(tc), err)
+			}
+			if !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("CompressTo bit-identity mismatch at level=%d len=%d", lvl, len(tc))
+			}
+		}
+	}
+
+	// Verify many-block broken writer aborts cleanly without deadlock under -race.
+	big := makeSyntheticText(2 * 1024 * 1024)
+	fw := &limitFailWriter{limit: 128}
+	err := zz.CompressTo(fw, big, zz.WithLevel(zz.LevelFast), zz.WithBlockSize(64*1024), zz.WithWorkers(4))
+	if !errors.Is(err, customIOErr{}) {
+		t.Fatalf("expected customIOErr from broken writer in CompressTo, got %v", err)
+	}
+}
+
 func BenchmarkCompressSmall4K_Fast(b *testing.B) {
 	data := makeSyntheticText(4096)
 	var dst []byte

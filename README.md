@@ -34,7 +34,7 @@
 - **Deterministic across platforms & worker counts:** Pure-integer entropy estimation, fixed-point probability mixing, and 2 MiB-sharded FastCDC chunking produce **bit-identical** compressed streams and archives regardless of CPU architecture (`arm64` vs. `amd64`), SIMD acceleration, or `-j` thread count.
 - **Optional Go 1.26+ hardware SIMD:** Building with `GOEXPERIMENT=simd` activates ARM64 NEON or runtime-detected AMD64 AVX2 vector acceleration for 16-lane CDF updates and online EM probability mixing while preserving bit-exact wire compatibility.
 - **Three clean Go APIs:**
-  1. **Single-buffer:** `zz.Compress`, `zz.Decompress`, `zz.MaxCompressedLen`
+  1. **Single-buffer:** `zz.Compress`, `zz.CompressTo`, `zz.Decompress`, `zz.MaxCompressedLen`
   2. **Streaming I/O:** `zz.NewWriter` (`io.WriteCloser`) and `zz.NewReader` (`io.ReadCloser`) with `Multistream` concatenation support
   3. **Multi-file archives & `io/fs.FS`:** `zz.PackDir`, `zz.PackFiles`, `zz.ListArchive` (index-only), `zz.UnpackDir`, `zz.UnpackFiles`, `zz.UnpackBytes`, `zz.ExtractDir`, and `zz.OpenArchive` (implements `io/fs.FS`, `io/fs.ReadFileFS`, `io/fs.StatFS`, and `net/http.FS` with HTTP `Range` and `Last-Modified` support)
 - **Defense-in-depth security:** End-to-end hardware Castagnoli CRC-32C verification on every block, index, file, and frame; progressive decompression against header bombs; strict `zz.WithMaxMemory` budgets; `SIGBUS`-free library I/O; and kernel-confined `os.Root` directory traversal on both packing and extraction.
