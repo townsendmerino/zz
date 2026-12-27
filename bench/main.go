@@ -167,7 +167,7 @@ func measureGoCodec(
 	}, nil
 }
 
-func runGoLibraryBenchmarks(title string, raw []byte) {
+func runGoLibraryBenchmarks(title string, raw []byte, zzOnly bool) {
 	cpus := runtime.NumCPU()
 	fmt.Printf("\n=== Go Library Peers — %s (%.2f MB, %d cores, simd=%v) ===\n",
 		title, float64(len(raw))/1e6, cpus, zz.SIMDEnabled())
@@ -432,6 +432,9 @@ func runGoLibraryBenchmarks(title string, raw []byte) {
 	}
 
 	for _, sp := range specs {
+		if zzOnly && !strings.HasPrefix(sp.name, "zz ") {
+			continue
+		}
 		res, err := measureGoCodec(sp.name, raw, sp.iters, sp.enc, sp.dec)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "WARN %s: %v\n", sp.name, err)
@@ -641,7 +644,7 @@ func benchTarPipeCLI(label, dirPath string, rawBytes int64, workDir, ext, compBi
 	)
 }
 
-func runCLIBenchmarks(zzBin, title, dirPath string, workDir string) {
+func runCLIBenchmarks(zzBin, title, dirPath string, workDir string, zzOnly bool) {
 	rawBytes, cnt := dirBytes(dirPath)
 	fmt.Printf("\n=== Standard CLI Utilities — %s (%.2f MB, %d files) ===\n",
 		title, float64(rawBytes)/1e6, cnt)
@@ -674,6 +677,9 @@ func runCLIBenchmarks(zzBin, title, dirPath string, workDir string) {
 			func(arch, outDir string) error { return runCmd(zzBin, "x", "-q", arch, outDir) },
 			rawBytes, workDir, ".zz",
 		))
+	}
+	if zzOnly {
+		return
 	}
 
 	if _, err := exec.LookPath("7zz"); err == nil {
@@ -711,6 +717,7 @@ func runCLIBenchmarks(zzBin, title, dirPath string, workDir string) {
 func main() {
 	onlyGo := flag.Bool("go-only", false, "run only in-memory Go library benchmarks")
 	onlyCLI := flag.Bool("cli-only", false, "run only disk-to-disk CLI benchmarks")
+	zzOnly := flag.Bool("zz-only", false, "run only zz rows")
 	corpusMB := flag.Int("mb", 32, "in-memory Go library corpus size in MB")
 	flag.Parse()
 
@@ -725,8 +732,8 @@ func main() {
 
 	if !*onlyCLI {
 		srcCorpus, binCorpus := buildInMemoryCorpora(goroot, *corpusMB*1_000_000)
-		runGoLibraryBenchmarks("Go Stdlib Source Corpus", srcCorpus)
-		runGoLibraryBenchmarks("ARM64 Native Toolchain Binaries", binCorpus)
+		runGoLibraryBenchmarks("Go Stdlib Source Corpus", srcCorpus, *zzOnly)
+		runGoLibraryBenchmarks("ARM64 Native Toolchain Binaries", binCorpus, *zzOnly)
 	}
 
 	if !*onlyGo {
@@ -768,7 +775,7 @@ func main() {
 			panic(err)
 		}
 
-		runCLIBenchmarks(zzBin, "ARM64 Toolchain Binaries", binDir, workDir)
-		runCLIBenchmarks(zzBin, "Go Stdlib Source Tree (GOROOT/src)", srcTree, workDir)
+		runCLIBenchmarks(zzBin, "ARM64 Toolchain Binaries", binDir, workDir, *zzOnly)
+		runCLIBenchmarks(zzBin, "Go Stdlib Source Tree (GOROOT/src)", srcTree, workDir, *zzOnly)
 	}
 }

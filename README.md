@@ -255,10 +255,10 @@ All benchmarks below are reproducible from the isolated [`bench/`](bench/main.go
 
 | Dataset | `zz -1` (Fast) | `zz -2` (Default) | `zz -3` (Best) | `7zz -mx=5 -mmt=on` | `zstd -3 -T0` | `zstd -19 -T0` |
 |---|---|---|---|---|---|---|
-| **ARM64 Binaries** (71.72 MB, 7 files) | **22.23 MB** (31.0%)<br>`0.46s` / `0.09s` | **13.54 MB (18.9%)**<br>`2.34s` / `0.31s` | **12.70 MB (17.7%)**<br>`10.52s` / `0.29s` | 12.50 MB (17.4%)<br>`10.95s` / `0.53s` | 26.11 MB (36.4%)<br>`0.09s` / `0.14s` | 19.26 MB (26.9%)<br>`9.76s` / `0.14s` |
-| **Go Stdlib `src`** (132.59 MB, 12,064 files) | **32.20 MB** (24.3%)<br>`1.15s` / `2.29s` | **23.47 MB (17.7%)**<br>`2.70s` / `2.77s` | **22.10 MB (16.67%)**<br>`20.59s` / `2.67s` | 22.43 MB (16.92%)<br>`21.43s` / `2.21s` | 30.93 MB (23.3%)<br>`6.16s` / `6.03s` | 24.24 MB (18.3%)<br>`16.28s` / `5.90s` |
-| **Single `go-src.tar`** (170.00 MB, 1 file) | **35.12 MB** (20.7%)<br>`0.38s` / `0.10s` | **24.69 MB** (14.5%)<br>`2.38s` / `0.60s` | **22.89 MB (13.46%)**<br>`22.62s` / `0.63s` | 22.75 MB (13.38%)<br>`23.10s` / `0.88s` | 30.13 MB (17.7%)<br>`0.10s` / `0.18s` | 23.56 MB (13.86%)<br>`11.25s` / `0.14s` |
-| **`GOMODCACHE` `.zip`s** (36.58 MB, 163 files) | **32.88 MB** (89.9%)<br>`0.08s` / `0.04s` | **22.26 MB (60.9%)** (`-z`)<br>`2.76s` / `0.71s` | **21.19 MB (57.9%)** (`-z`)<br>`16.25s` / `0.80s` | 31.10 MB (85.0%)<br>`4.12s` / `0.38s` | 31.76 MB (86.8%)<br>`0.11s` / `0.13s` | 31.14 MB (85.1%)<br>`5.29s` / `0.19s` |
+| **ARM64 Binaries** (71.72 MB, 7 files) | **22.23 MB** (31.0%)<br>`0.44s` / `0.06s` | **13.55 MB (18.9%)**<br>`1.17s` / `0.29s` | **12.70 MB (17.7%)**<br>`4.09s` / `0.26s` | 12.50 MB (17.4%)<br>`10.95s` / `0.53s` | 26.11 MB (36.4%)<br>`0.09s` / `0.14s` | 19.26 MB (26.9%)<br>`9.76s` / `0.14s` |
+| **Go Stdlib `src`** (132.59 MB, 12,064 files) | **32.20 MB** (24.3%)<br>`0.97s` / `2.23s` | **23.47 MB (17.7%)**<br>`2.14s` / `2.58s` | **22.10 MB (16.67%)**<br>`9.01s` / `2.64s` | 22.43 MB (16.92%)<br>`21.43s` / `2.21s` | 30.93 MB (23.3%)<br>`6.16s` / `6.03s` | 24.24 MB (18.3%)<br>`16.28s` / `5.90s` |
+| **Single `go-src.tar`** (170.00 MB, 1 file) | **35.12 MB** (20.7%)<br>`0.17s` / `0.10s` | **24.68 MB** (14.5%)<br>`1.47s` / `0.63s` | **22.94 MB (13.50%)**<br>`9.57s` / `0.81s` | 22.75 MB (13.38%)<br>`23.10s` / `0.88s` | 30.13 MB (17.7%)<br>`0.10s` / `0.18s` | 23.56 MB (13.86%)<br>`11.25s` / `0.14s` |
+| **`GOMODCACHE` `.zip`s** (36.58 MB, 163 files) | **32.88 MB** (89.9%)<br>`0.10s` / `0.04s` | **22.26 MB (60.9%)** (`-z`)<br>`1.92s` / `0.65s` | **21.20 MB (58.0%)** (`-z`)<br>`8.32s` / `0.81s` | 31.10 MB (85.0%)<br>`4.12s` / `0.38s` | 31.76 MB (86.8%)<br>`0.12s` / `0.13s` | 31.14 MB (85.1%)<br>`5.29s` / `0.19s` |
 
 *(Times shown are `pack / unpack` wall-clock seconds including disk I/O; single-stream baselines for directory datasets include `tar`.)*
 
@@ -270,9 +270,9 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,469 MB/s** | **3,186 MB/s** |
-| **`zz` `LevelDefault` (`-2`)** | **3.97 MB** | **12.41%** | **132 MB/s** | **329 MB/s** |
-| **`zz` `LevelBest` (`-3`)** | **3.81 MB** | **11.90%** | **7 MB/s** | **159 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,505 MB/s** | **3,224 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **3.97 MB** | **12.41%** | **139 MB/s** | **294 MB/s** |
+| **`zz` `LevelBest` (`-3`)** | **3.81 MB** | **11.89%** | **15 MB/s** | **170 MB/s** |
 | `klauspost/compress/zstd` (Fastest) | 5.54 MB | 17.32% | 636 MB/s | 1,846 MB/s |
 | `klauspost/compress/zstd` (Default) | 5.15 MB | 16.09% | 560 MB/s | 1,948 MB/s |
 | `klauspost/compress/zstd` (Best) | 4.37 MB | 13.66% | 75 MB/s | 2,131 MB/s |
@@ -290,9 +290,9 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **10.21 MB** | **31.92%** | **814 MB/s** | **2,216 MB/s** |
-| **`zz` `LevelDefault` (`-2`)** | **7.70 MB** | **24.06%** | **33 MB/s** | **437 MB/s** |
-| **`zz` `LevelBest` (`-3`)** | **7.19 MB** | **22.45%** | **5 MB/s** | **292 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **10.21 MB** | **31.92%** | **836 MB/s** | **2,331 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **7.70 MB** | **24.07%** | **73 MB/s** | **436 MB/s** |
+| **`zz` `LevelBest` (`-3`)** | **7.17 MB** | **22.41%** | **14 MB/s** | **292 MB/s** |
 | `klauspost/compress/zstd` (Fastest) | 11.52 MB | 35.99% | 549 MB/s | 1,259 MB/s |
 | `klauspost/compress/zstd` (Default) | 10.90 MB | 34.08% | 397 MB/s | 1,304 MB/s |
 | `klauspost/compress/zstd` (Best) | 9.46 MB | 29.57% | 30 MB/s | 1,203 MB/s |
@@ -314,9 +314,9 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 
 | CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
 |---|---:|---:|---:|---:|---:|---:|
-| **`zz -1` (Fast)** | **22.23 MB** | **31.00%** | **0.61s** | **117 MB/s** | **0.09s** | **817 MB/s** |
-| **`zz -2` (Default)** | **13.54 MB** | **18.89%** | **2.39s** | **30 MB/s** | **0.31s** | **230 MB/s** |
-| **`zz -3` (Best)** | **12.70 MB** | **17.71%** | **10.52s** | **7 MB/s** | **0.29s** | **244 MB/s** |
+| **`zz -1` (Fast)** | **22.23 MB** | **31.00%** | **0.44s** | **164 MB/s** | **0.06s** | **1,294 MB/s** |
+| **`zz -2` (Default)** | **13.55 MB** | **18.89%** | **1.17s** | **61 MB/s** | **0.29s** | **251 MB/s** |
+| **`zz -3` (Best)** | **12.70 MB** | **17.71%** | **4.09s** | **18 MB/s** | **0.26s** | **276 MB/s** |
 | `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 12.50 MB | 17.43% | 10.95s | 7 MB/s | 0.53s | 135 MB/s |
 | `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 12.08 MB | 16.85% | 13.16s | 5 MB/s | 0.53s | 137 MB/s |
 | `tar + lz4 -1` | 38.25 MB | 53.33% | 0.10s | 747 MB/s | 0.09s | 809 MB/s |
@@ -333,9 +333,9 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 
 | CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
 |---|---:|---:|---:|---:|---:|---:|
-| **`zz -1` (Fast)** | **32.20 MB** | **24.29%** | **1.15s** | **115 MB/s** | **2.29s** | **58 MB/s** |
-| **`zz -2` (Default)** | **23.47 MB** | **17.70%** | **2.70s** | **49 MB/s** | **2.77s** | **48 MB/s** |
-| **`zz -3` (Best)** | **22.10 MB** | **16.67%** | **20.59s** | **6 MB/s** | **2.67s** | **50 MB/s** |
+| **`zz -1` (Fast)** | **32.20 MB** | **24.29%** | **0.97s** | **136 MB/s** | **2.23s** | **59 MB/s** |
+| **`zz -2` (Default)** | **23.47 MB** | **17.70%** | **2.14s** | **62 MB/s** | **2.58s** | **51 MB/s** |
+| **`zz -3` (Best)** | **22.10 MB** | **16.67%** | **9.01s** | **15 MB/s** | **2.64s** | **50 MB/s** |
 | `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 22.43 MB | 16.92% | 21.43s | 6 MB/s | 2.21s | 60 MB/s |
 | `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 21.56 MB | 16.26% | 31.81s | 4 MB/s | 2.21s | 60 MB/s |
 | `tar + lz4 -1` | 52.14 MB | 39.33% | 7.50s | 18 MB/s | 5.85s | 23 MB/s |
