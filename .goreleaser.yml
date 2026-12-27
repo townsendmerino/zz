@@ -62,17 +62,18 @@ changelog:
       - "Merge branch"
 
 release:
+  prerelease: auto
   header: |
     Content-aware multi-lane lossless compressor & archiver in pure Go — zero external dependencies, deterministic across platforms, built with `GOEXPERIMENT=simd` (ARM64 NEON / AMD64 AVX2).
 
     **Release highlights and format details:** [CHANGELOG.md](https://github.com/townsendmerino/zz/blob/main/CHANGELOG.md) · [docs/FORMAT.md](https://github.com/townsendmerino/zz/blob/main/docs/FORMAT.md)
 
-    **Install / upgrade**
+    **Install / upgrade (`{{ .Tag }}`)**
     ```bash
-    brew install --cask townsendmerino/tap/zz                 # macOS / Linux
-    scoop install zz                                          # Windows (after: scoop bucket add townsendmerino https://github.com/townsendmerino/scoop-bucket)
-    GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
-    go get github.com/townsendmerino/zz@latest
+    brew install --cask townsendmerino/tap/zz                 # macOS / Linux (stable releases)
+    scoop install zz                                          # Windows (stable releases; after: scoop bucket add townsendmerino https://github.com/townsendmerino/scoop-bucket)
+    GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@{{ .Tag }}
+    go get github.com/townsendmerino/zz@{{ .Tag }}
     ```
   footer: |
     **Full changelog:** https://github.com/townsendmerino/zz/blob/main/CHANGELOG.md
@@ -81,7 +82,7 @@ homebrew_casks:
   - name: zz
     binaries:
       - zz
-    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
     repository:
       owner: townsendmerino
       name: homebrew-tap
@@ -93,7 +94,7 @@ homebrew_casks:
 
 scoops:
   - name: zz
-    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}false{{ else }}true{{ end }}"
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
     repository:
       owner: townsendmerino
       name: scoop-bucket

@@ -4,6 +4,14 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.1] - 2026-12-26
+
+First `1.0` Release Candidate freezing the proposed `v1` Go library API (`package zz`) and wire formats (`ZFRM\x00\x02` streams and `ZARC\x00\x02` multi-file archives) for a 1-week community review window ahead of `v1.0.0`.
+
+### Highlights
+- **Candidate `v1.0` Stability Freeze:** Freezes exported `package zz` APIs (`Compress`, `Decompress`, `MaxCompressedLen`, `SIMDEnabled`, `NewWriter`, `NewReader`, `PackFiles`, `PackDir`, `ListArchive`, `UnpackFiles`, `UnpackBytes`, `UnpackDir`, `ExtractDir`, `OpenArchive`, and functional `Option`s) and both `ZFRM\x00\x02` / `ZARC\x00\x02` specifications ([`docs/FORMAT.md`](docs/FORMAT.md)) for final pre-`1.0` testing.
+- **Release Engineering & Documentation:** Configured GoReleaser `skip_upload: auto` so pre-releases publish prebuilt `GOEXPERIMENT=simd` binaries on GitHub Releases while keeping Homebrew and Scoop pinned to the latest stable tag (`v0.2.0`) until `v1.0.0`; added the [docs/pareto.svg](docs/pareto.svg) Ratio vs. Throughput Pareto frontier chart to `README.md`.
+
 ## [v0.2.0] - 2026-12-26
 
 100% wire-compatible compression ratio and throughput upgrade (`ZFRM\x00\x02` and `ZARC\x00\x02` unchanged).
