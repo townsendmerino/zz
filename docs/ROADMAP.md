@@ -30,7 +30,7 @@ Universal portability is a core strength of `.zz`: any standard `zz` CLI binary 
 - **Uncompressed Raster & PCM Audio Pre-Filters:**
   Bijective 2D spatial predictors (`Sub` / `Up` / `Paeth` + channel decorrelation) for raw uncompressed textures and images (`.bmp`, `.tga`, raw game/UI asset bundles) and 16/24-bit multi-channel PCM audio delta coding.
 - **`riscv64` Machine-Code Branch Filter:**
-  Extending `exeSpans` (`arch=3`) with bijective RISC-V PC-relative branch/jump (`JAL` / `AUIPC`) target conversion alongside the existing `x86-64` (`arch=1`) and `arm64` (`arch=2`) filters in [`internal/exe`](../internal/exe/exe.go).
+  Extending `exeSpans` (`arch=3`) with bijective RISC-V PC-relative branch/jump (`JAL` / `AUIPC`) target conversion alongside the existing `arm64` (`arch=1`) and `x86-64` (`arch=2`) filters in [`internal/exe`](../internal/exe/exe.go).
 
 ---
 

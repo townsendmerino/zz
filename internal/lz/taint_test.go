@@ -100,4 +100,25 @@ func TestDecodeWindowTaintAndDeferredCopy(t *testing.T) {
 			}
 		}
 	}
+
+	// Poisoned SharedU32 arena test across efforts 1..3 to verify zero stale-state reads.
+	poisoned := make([]uint32, 4<<20)
+	for i := range poisoned {
+		poisoned[i] = 0xDEADBEEF
+	}
+	ws.SharedU32 = &poisoned
+	sample := stream[:96*1024]
+	for effort := 1; effort <= 3; effort++ {
+		for i := range poisoned {
+			poisoned[i] = 0xDEADBEEF
+		}
+		enc := Encode(sample, ws, effort)
+		if len(enc) == 0 {
+			t.Fatalf("Encode effort=%d with poisoned SharedU32 returned empty", effort)
+		}
+		got, ok := Decode(enc, len(sample), nil, ws)
+		if !ok || !bytes.Equal(got, sample) {
+			t.Fatalf("Decode effort=%d with poisoned SharedU32 mismatch", effort)
+		}
+	}
 }

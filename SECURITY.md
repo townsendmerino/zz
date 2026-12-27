@@ -11,7 +11,7 @@
 - **Progressive header-bomb protection:** `zz.Decompress` caps eager output preallocation to `max(4 MiB, 64 * len(src))`. If a small input declares a large uncompressed output, `Decompress` switches automatically to bounded batch decoding so a crafted 30-byte header bomb fails on block 0 without allocating gigabytes of RAM.
 - **Metadata & intermediate transform accounting:** Archive index sizes, copy tables (`minCDCCopyLen = 1024`), entry descriptors, per-block headers, cross-block LZ `DeferredCopy` queues, and intermediate `WordDict`/`LZP`/`BWT` transform lengths are strictly bounded (`0 < compLen < rawLen`, `midLen < rawLen`, `lzpLen < upper`) and charged against the active memory budget before allocation.
 - **Disjoint `.zip` & file extents:** Archive index validation enforces pairwise-disjoint stream extents across regular files and `.zip` reconstruction recipes, preventing CPU or memory amplification via overlapping member references.
-- **Bounded pool retention:** Internal `sync.Pool` workspaces automatically trim buffers exceeding `8 MiB` upon release so occasional large blocks never permanently pin high-water heap allocations.
+- **Bounded pool retention:** Internal `sync.Pool` workspaces automatically trim byte buffers exceeding `8 MiB` (and shared `[]uint32` BWT/LZ arenas exceeding `10 MiB`) upon release so occasional large blocks never permanently pin high-water heap allocations.
 
 ### 2. Filesystem Confinement & Path Safety
 - **Kernel-confined `os.Root` traversal:** Both `zz.PackDir` and `zz.UnpackDir` / `zz.ExtractDir` operate exclusively through Go's kernel-confined `os.OpenRoot` descriptor handles (`openat` / `RESOLVE_BENEATH` semantics), blocking TOCTOU symlink swaps from escaping the root or destination directory.

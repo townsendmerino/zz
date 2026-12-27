@@ -529,8 +529,8 @@ func allocTablesU32(ws *Workspace, nH3, nHead4, nH8, nChain4 int) (h3, head4, h8
 		buf := *ws.SharedU32
 		if cap(buf) < tot {
 			allocCap := tot
-			// Pre-size 8 MiB LevelBest shared arena to 8M uint32s so subsequent BWT SA (8M int32) reuses it without reallocation.
-			if tot > 2<<20 && tot < 8<<20 {
+			// Pre-size 8 MiB LevelBest shared arena (>3M uint32s) to 8M uint32s so subsequent BWT SA reuses it without inflating LevelDefault (2.19M uint32s).
+			if tot > 3<<20 && tot < 8<<20 {
 				allocCap = 8 << 20
 			}
 			buf = make([]uint32, tot, allocCap)

@@ -553,4 +553,156 @@ func TestCLIAndMmapFastPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(extractOut, "skip", "other.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected skip/other.txt excluded by filter, got err=%v", err)
 	}
+
+	// Clustered short flags, -j<N>, and --max-memory=<N>B suffix support.
+	clustArch := filepath.Join(work, "clustered.zz")
+	if out, err := runZZ("c", "-1zq", "-j2", "--max-memory=128MB", clustArch, inDir); err != nil {
+		t.Fatalf("clustered flags zz c failed: %v\n%s", err, out)
+	}
+
+	// Symlinked directory self-inclusion rejection.
+	if runtime.GOOS != "windows" {
+		symDir := filepath.Join(work, "sym-tree")
+		if err := os.Symlink(inDir, symDir); err == nil {
+			if _, err := runZZ("c", filepath.Join(symDir, "inside.zz"), inDir); err == nil {
+				t.Fatal("expected zz c to reject output archive inside symlinked input tree")
+			}
+		}
+	}
+
+	// Same-file input/output rejection on zz s / zz d.
+	if _, err := runZZ("s", bigFile, bigFile); err == nil {
+		t.Fatal("expected zz s to reject identical input and output file")
+	}
+}
+
+func TestPre10CarbonReviewRegressions(t *testing.T) {
+	// 1. ParseWordDict malformed nPref=255, nTwo=0 must return false without panicking.
+	badDict := make([]byte, 3+255+32)
+	badDict[0] = 0   // nSing = 0
+	badDict[1] = 255 // nPref = 255
+	for i := range 255 {
+		badDict[3+i] = byte(i)
+	}
+	// nTwo = 0 at badDict[3+255 : 3+255+2]
+	if _, ok := text.ParseWordDict(badDict); ok {
+		t.Fatal("expected ParseWordDict to reject nPref=255 with nTwo=0")
+	}
+
+	// 2. Empty-frame concatenation metadata bomb in Decompress.
+	var emptyFrame bytes.Buffer
+	emptyFrame.WriteString("ZFRM\x00\x02")
+	emptyFrame.WriteByte(0) // frameFlags = 0
+	emptyFrame.WriteByte(0) // EOF rawLen = 0
+	var zeroCRC [4]byte
+	binary.LittleEndian.PutUint32(zeroCRC[:], crc32.Checksum(nil, crc32.MakeTable(crc32.Castagnoli)))
+	emptyFrame.Write(zeroCRC[:])
+	concatEmpty := bytes.Repeat(emptyFrame.Bytes(), 5000)
+	if _, err := zz.Decompress(nil, concatEmpty, zz.WithMaxMemory(4096)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded on concatenated empty-frame metadata bomb, got %v", err)
+	}
+
+	// 3. Reader.Close -> io.ErrClosedPipe and immediate first-byte magic rejection.
+	validStream, err := zz.Compress(nil, []byte("hello world"), zz.WithLevel(zz.LevelFast))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd, err := zz.NewReader(bytes.NewReader(validStream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := rd.Read(one[:]); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe after Reader.Close, got %v", err)
+	}
+
+	badMagicRd, err := zz.NewReader(strings.NewReader("X"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badMagicRd.Read(one[:]); !errors.Is(err, zz.ErrCorrupt) {
+		t.Fatalf("expected immediate ErrCorrupt on 1-byte bad magic, got %v", err)
+	}
+
+	// 4. CompressTo multi-block parity & Archive.ReadFile empty non-nil slice.
+	multiPayload := bytes.Repeat(makeSyntheticText(64*1024), 4)
+	var ctoBuf bytes.Buffer
+	if err := zz.CompressTo(&ctoBuf, multiPayload, zz.WithLevel(zz.LevelDefault), zz.WithBlockSize(64*1024), zz.WithWorkers(2)); err != nil {
+		t.Fatalf("CompressTo failed: %v", err)
+	}
+	decCto, err := zz.Decompress(nil, ctoBuf.Bytes())
+	if err != nil || !bytes.Equal(decCto, multiPayload) {
+		t.Fatalf("CompressTo round-trip mismatch: err=%v", err)
+	}
+
+	var emptyArchBuf bytes.Buffer
+	if err := zz.PackFiles(&emptyArchBuf, []zz.File{{Path: "empty.txt", Data: nil}}); err != nil {
+		t.Fatal(err)
+	}
+	archFS, err := zz.OpenArchive(emptyArchBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyData, err := archFS.ReadFile("empty.txt")
+	if err != nil || emptyData == nil || len(emptyData) != 0 {
+		t.Fatalf("expected non-nil empty []byte{} from Archive.ReadFile, got nil=%v len=%d err=%v", emptyData == nil, len(emptyData), err)
+	}
+
+	// 5. ExtractDir pre-existing 0500 implicit ancestor preservation and local conflict error classification.
+	if runtime.GOOS != "windows" {
+		dst := t.TempDir()
+		anc := filepath.Join(dst, "vault")
+		if err := os.MkdirAll(anc, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(anc, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(anc, 0700) })
+
+		if err := zz.ExtractDir(dst, []zz.File{{Path: "vault/item.txt", Data: []byte("ok")}}); err != nil {
+			t.Fatalf("ExtractDir into 0500 ancestor failed: %v", err)
+		}
+		stAnc, err := os.Stat(anc)
+		if err != nil || stAnc.Mode().Perm() != 0500 {
+			t.Fatalf("expected pre-existing implicit ancestor perm 0500 preserved, got %04o (err=%v)", stAnc.Mode().Perm(), err)
+		}
+
+		// Local destination conflict (existing file obstructing directory) must NOT masquerade as ErrCorrupt.
+		conflictDst := t.TempDir()
+		if err := os.WriteFile(filepath.Join(conflictDst, "blocker"), []byte("file"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cErr := zz.ExtractDir(conflictDst, []zz.File{{Path: "blocker/child.txt", Data: []byte("x")}})
+		if cErr == nil || errors.Is(cErr, zz.ErrCorrupt) || !errors.Is(cErr, fs.ErrExist) {
+			t.Fatalf("expected fs.ErrExist (not ErrCorrupt) on local destination conflict, got %v", cErr)
+		}
+	}
+
+	// 6. Case-insensitive preflight rejection for file-vs-dir prefix ("App" vs "app/x") and dir-vs-dir ("DirA" vs "dira").
+	probeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probeDir, "CaseCheck"), []byte("1"), 0644); err == nil {
+		if _, errLower := os.Stat(filepath.Join(probeDir, "casecheck")); errLower == nil {
+			ciDest := t.TempDir()
+			keepFile := filepath.Join(ciDest, "untouched.txt")
+			if err := os.WriteFile(keepFile, []byte("safe"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := zz.ExtractDir(ciDest, []zz.File{
+				{Path: "App", Data: []byte("bin")},
+				{Path: "app/config.json", Data: []byte("{}")},
+			}); !errors.Is(err, zz.ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt on case-colliding file/dir prefix, got %v", err)
+			}
+			if err := zz.ExtractDir(ciDest, []zz.File{
+				{Path: "DirA", Mode: fs.ModeDir | 0700},
+				{Path: "dira", Mode: fs.ModeDir | 0755},
+			}); !errors.Is(err, zz.ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt on case-colliding explicit dirs, got %v", err)
+			}
+		}
+	}
 }

@@ -34,6 +34,9 @@ archives:
       - SECURITY.md
       - CHANGELOG.md
       - docs/FORMAT.md
+      - docs/DEEP_DIVE.md
+      - docs/ROADMAP.md
+      - docs/pareto.svg
 
 checksum:
   name_template: "checksums.txt"
@@ -91,6 +94,12 @@ homebrew_casks:
     homepage: "https://github.com/townsendmerino/zz"
     description: "Content-aware multi-lane compressor and archiver in pure Go"
     license: "Apache-2.0"
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/zz"]
+          end
 
 scoops:
   - name: zz

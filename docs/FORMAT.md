@@ -1,8 +1,8 @@
-# `zz` Wire Format Specification (`v0.2` Magic / `zz v0.1.0`)
+# `zz` Wire Format Specification (`ZFRM\x00\x02` & `ZARC\x00\x02`)
 
 This document specifies the two binary container formats produced and consumed by `zz`:
 
-1. **Framed Stream Format (`ZFRM\x00\x02`)** — produced by `zz.Compress`, `zz.NewWriter`, and `zz s`; consumed by `zz.Decompress`, `zz.NewReader`, and `zz d`.
+1. **Framed Stream Format (`ZFRM\x00\x02`)** — produced by `zz.Compress`, `zz.CompressTo`, `zz.NewWriter`, and `zz s`; consumed by `zz.Decompress`, `zz.NewReader`, and `zz d`.
 2. **Multi-File Archive Format (`ZARC\x00\x02`)** — produced by `zz.PackFiles`, `zz.PackDir`, and `zz c`; consumed by `zz.ListArchive`, `zz.UnpackFiles`, `zz.UnpackBytes`, `zz.UnpackDir`, `zz.OpenArchive`, and `zz x` / `zz l` / `zz t`.
 
 Both formats are strictly **architecture-independent**: any compliant encoder produces bit-identical output across little-endian and big-endian CPUs, 32-bit and 64-bit word sizes, pure-Go vs. SIMD builds, and arbitrary worker goroutine counts.
@@ -31,8 +31,8 @@ A stream consists of one or more concatenated **frames**. Concatenating two vali
 +------------------------+-----------------------+-------------------+-----+--------------------+
 ```
 
-- **`Magic` (6 bytes):** ASCII `"ZFRM"` followed by `0x00, 0x02` (`4A 46 52 4D 00 02` — `5A 46 52 4D 00 02`).
-- **`frameFlags` (`uvarint`):** Reserved frame-level feature flags; `0` in `v0.1.0`. Decoders MUST reject any frame with unknown bits set (`ErrCorrupt`).
+- **`Magic` (6 bytes):** ASCII `"ZFRM"` followed by `0x00, 0x02` (`5A 46 52 4D 00 02`).
+- **`frameFlags` (`uvarint`):** Reserved frame-level feature flags; `0` in `v1.0`. Decoders MUST reject any frame with unknown bits set (`ErrCorrupt`).
 - **`Blocks` (0 or more):** Sequence of independently decodable compressed blocks (§2.2).
 - **`EOF Trailer` (5 bytes):** A single `uvarint` `0` (`0x00`, signifying `rawLen == 0`), immediately followed by the 4-byte little-endian `CRC-32C` over all uncompressed bytes emitted in this frame.
 
@@ -43,22 +43,24 @@ Each non-terminal block begins with `rawLen` (`uvarint`), constrained to `1 <= r
 1. **`rawLen` (`uvarint`):** Uncompressed byte length of this block (`1..16777216`).
 2. **`flags` (`uint8`):**
    - Bits `0..2` (`flags & 0x07`) — **Primary Codec**:
-     - `0` (`codecStored`): Uncompressed raw bytes (`compLen == rawLen`).
-     - `1` (`codecQuick`): Fast 2-way LZ77 + 4-stream 11-bit canonical table Huffman (`rawLen <= 1 MiB`, or `midLen <= 1 MiB` when `flagWordDict` is set).
+     - `0` (`codecStored`): Uncompressed raw bytes (`compLen == rawLen`; bits `3..7` MUST all be `0`).
+     - `1` (`codecQuick`): Fast 2-way LZ77 + 4-stream 11-bit canonical table Huffman (`rawLen <= 2 MiB`, or `midLen <= 2 MiB` when `flagWordDict` is set).
      - `2` (`codecLZ`): Context-mixed 16-lane 4-state rANS + LZ77.
      - `3` (`codecTextBWT`): SA-IS Burrows-Wheeler Transform (20-byte header) + 3-state adaptive rANS run coder (`bwtLen < 16 MiB`).
+     - `4..7`: Reserved; MUST be rejected with `ErrCorrupt`.
    - Bit `3` (`0x08`, `flagExeSpans`): Executable machine-code branch filter spans follow.
    - Bit `4` (`0x10`, `flagDelta`): Fixed-stride ZigZag delta stride byte follows.
    - Bit `5` (`0x20`, `flagWordDict`): Per-block `WordDict` dictionary and intermediate length follow.
-   - Bit `6` (`0x40`, `flagLZP`): Order-4 LZP intermediate length follows (valid only when `codec == codecTextBWT`).
+   - Bit `6` (`0x40`, `flagLZP`): Order-6 (48-bit) LZP intermediate length follows (valid only when `codec == codecTextBWT`; rejected on all other codecs).
    - Bit `7` (`0x80`): Reserved; MUST be `0`.
+   - Decoders MUST reject mutually exclusive or unused pre-filter combinations (`codecStored` with any pre-filter flag; `flagLZP` on non-`codecTextBWT`; `flagWordDict` combined with `flagExeSpans` or `flagDelta`; `flagExeSpans` combined with `flagDelta`).
 3. **`compLen` (`uvarint`, omitted when `codec == codecStored`):** Byte length of `payload`. Must satisfy `0 < compLen < rawLen`.
 4. **`blockCRC32` (`uint32` LE, 4 bytes):** `CRC-32C` of the fully reconstructed `rawLen` output bytes of this block.
 5. **Optional `exeSpans` (present iff `flagExeSpans` set):**
-   - `numSpans` (`uvarint`, `1..4096`), followed by `numSpans` tuples of `(arch uint8, offset uvarint, size uvarint)` where `arch` is `1` (x86-64 `E8`/`E9` relative `CALL`/`JMP`) or `2` (ARM64 4-byte aligned `B`/`BL`/`ADRP`). Spans MUST be non-overlapping, sorted, and within `rawLen` (ARM64 spans 4-byte aligned).
-6. **Optional `deltaStride` (present iff `flagDelta` set):** `uint8` stride in `{1, 2, 3, 4, 8, 16}`.
+   - `numSpans` (`uvarint`, `1..4096`), followed by `numSpans` tuples of `(arch uint8, offset uvarint, size uvarint)` where `arch` is `1` (`ArchARM64`: 4-byte aligned ARM64 `B`/`BL`/`ADRP`) or `2` (`ArchX86`: x86/x86-64 `E8`/`E9` relative `CALL`/`JMP`). Each span MUST satisfy `size >= 64`, `offset + size <= rawLen`, sorted non-overlapping order (`offset >= prevEnd`), and 4-byte alignment (`(offset & 3) == 0 && (size & 3) == 0`) when `arch == 1`.
+6. **Optional `deltaStride` (present iff `flagDelta` set):** `uint8` stride in `{1, 2, 3, 4, 8}`.
 7. **Optional `WordDict` (present iff `flagWordDict` set):**
-   - `dictLen` (`uvarint`, `1 <= dictLen < rawLen`, `<= 1 MiB`), `dictBytes` (`dictLen` bytes), and `midLen` (`uvarint`, `1 <= midLen < rawLen`).
+   - `dictLen` (`uvarint`, `1 <= dictLen < rawLen`, `<= 1 MiB`), valid `WordDict` `dictBytes` (`dictLen` bytes), and `midLen` (`uvarint`, `1 <= midLen < rawLen`).
 8. **Optional `lzpLen` (present iff `flagLZP` set):**
    - `lzpLen` (`uvarint`), satisfying `1 <= lzpLen < upper` (where `upper` is `midLen` if `flagWordDict` is set, else `rawLen`) and `lzpLen < 16 MiB`.
 9. **`payload` (`compLen` bytes, or `rawLen` bytes if `codecStored`):** Compressed bitstream for the selected codec.
@@ -76,57 +78,73 @@ A `ZARC\x00\x02` archive places a verified, compressed **header index** up front
 ```text
 Offset  Size   Field
 0       6      Magic: "ZARC\x00\x02" (5A 41 52 43 00 02)
-6       1      idxFlag: 0 = Raw index, 1 = LZ-compressed index, 2 = Quick-compressed index
+6       1      idxFlag: 0 = Raw index, 1 = LZ-compressed index, 2 = Quick-compressed index (rawIdxLen <= 2 MiB)
 7       4      rawIdxLen (uint32 LE, <= 64 MiB)
 11      4      compIdxLen (uint32 LE, <= 64 MiB)
 15      4      idxCRC (uint32 LE): CRC-32C of bytes [19 : 19+compIdxLen]
 19      var    Compressed index bytes (compIdxLen bytes)
-19+C    var    Concatenated block payloads (sum of all block payloadLen values)
+19+C    var    Concatenated block payloads (exact sum of all block payloadLen values; no trailing bytes)
 ```
 
 ### 3.2 Decompressed Index Layout
 
 Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
 
-1. **`archFlags` (`uvarint`):** Reserved archive feature flags (`0` in `v0.1.0`; unknown bits rejected).
+1. **`archFlags` (`uvarint`):** Reserved archive feature flags (`0` in `v1.0`; unknown bits rejected with `ErrCorrupt`).
 2. **`streamLen` (`uvarint`):** Total byte length of the post-dedup reconstructed virtual stream (`<= 4 GiB - 1`).
 3. **`liveLen` (`uvarint`):** Total byte length of the deduplicated `live` stream (`liveLen <= streamLen`), equal to the sum of all block `rawLen` values.
-4. **Shared `WordDict`:** `dictLen` (`uvarint`, `0..4 MiB`) followed by `dictLen` raw dictionary bytes shared across archive text blocks.
+4. **Shared `WordDict`:** `dictLen` (`uvarint`, `0..4 MiB`, `<= streamLen`) followed by `dictLen` raw dictionary bytes shared across archive text blocks.
 5. **FastCDC Copy Table:** `nCopies` (`uvarint`, `<= streamLen / 1024`), followed by `nCopies` triples:
    - `liveBefore` (`uvarint`): Literal bytes copied from `live` before this duplicate extent.
    - `srcOffset` (`uvarint`): Earlier offset in `stream` (`srcOffset + length <= currentStreamPos`).
    - `length` (`uvarint`): Duplicate byte length (`>= 1024`).
+   - When `nCopies > 0`, the remaining literal tail `liveLen - sum(liveBefore)` MUST equal `streamLen - currentStreamPos`.
 6. **Entry Table:** `nFiles` (`uvarint`, `<= 1,048,576`), followed by `nFiles` entry descriptors:
    - `pathLen` (`uvarint`, `1..4096`) + UTF-8 canonical forward-slash relative `path` (maximum depth `128`, maximum component `255` bytes; no `..`, leading/trailing `/`, NUL/control bytes, `:`, `\`, trailing space/dot, Windows device names, or file/directory prefix conflicts).
    - `mode` (`uvarint`): POSIX permission bits (`mode & 0777`).
    - `entryFlags` (`uint8`):
      - `0x01` (`entryFlagCracked`): Reconstructed from a `.zip` recipe rather than a contiguous `stream` slice.
-     - `0x02` (`entryFlagExe`): File was pre-filtered with file-wide `exeSpans` prior to stream assembly.
+     - `0x02` (`entryFlagExe`): File was pre-filtered with file-wide `exeSpans` prior to stream assembly (incompatible with `entryFlagCracked` and `entryFlagDir`).
      - `0x04` (`entryFlagModTime`): ZigZag UTC Unix seconds `uvarint` follows `crc32`.
-     - `0x08` (`entryFlagDir`): Entry is a directory (`streamOff == 0`, `size == 0`, `crc32 == CRC32C("")`).
+     - `0x08` (`entryFlagDir`): Entry is a directory (`streamOff == 0`, `size == 0`, `crc32 == CRC32C("")`, neither `entryFlagCracked` nor `entryFlagExe`).
      - Bits `4..7`: Reserved; MUST be `0`.
    - `streamOff` (`uvarint`) and `size` (`uvarint`).
    - `crc32` (`uint32` LE): `CRC-32C` of the final restored file bytes.
    - Optional `modTime` (`uvarint`, ZigZag Unix seconds) if `entryFlagModTime` set.
-   - Optional `exeSpans` (`numSpans` + `(arch, offset, size)` tuples) if `entryFlagExe` set.
-7. **`.zip` Reconstruction Recipes:** `nRecipes` (`uvarint`, MUST equal the count of entries with `entryFlagCracked`), each containing:
-   - `fileIdx`, `origSize`, `skelLiveOff`, `skelSize`, `notesLiveOff`, `notesSize`, `rawStreamOff`, `rawTotalSize` (`uvarint`s).
-   - `nMembers` (`uvarint`, `1..65536`), followed by contiguous non-overlapping member records `(compOffset, compSize, rawOffset, rawSize, noteOffset, noteSize)`.
+   - Optional `exeSpans` (`numSpans` + `(arch, offset, size)` tuples validated against `size` per §2.2.5) if `entryFlagExe` set.
+7. **`.zip` Reconstruction Recipes:** `nRecipes` (`uvarint`, MUST equal the count of entries with `entryFlagCracked`, at most one recipe per entry), each containing:
+   - `fileIdx`, `origSize` (`== entry.size`), `skelStreamOff`, `skelSize`, `notesStreamOff`, `notesSize`, `rawStreamOff`, `rawTotalSize` (`uvarint`s; all three `(offset, size)` slices lie within `[0, streamLen]`).
+   - `nMembers` (`uvarint`, `1..262,144`), followed by monotonically ordered, non-overlapping member records `(compOffset, compSize, rawOffset, rawSize, noteOffset, noteSize)` whose raw and note sizes sum exactly to `rawTotalSize` and `notesSize`.
    - All non-empty regular file slices and recipe `skeleton`, `notes`, and `raw` slices in `stream` MUST be pairwise disjoint.
 8. **Archive Block Table:** `nBlocks` (`uvarint`, `<= 1,048,576`), each containing:
-   - `flags` (`uint8`): Bits `0..3` lane (`0=Stored`, `1=TextBWT`, `2=TextLZ`, `3=Exe`, `4=GenericLZ`, `5=Quick`), bit `4` `usedDict`, bit `5` `usedLZP`, bit `6` `hasSpans`, bit `7` `hasDelta`.
-   - `rawLen`, `midLen`, `lzpLen`, `payloadLen` (`uvarint`s) + `blockCRC32` (`uint32` LE).
-   - Optional `exeSpans` (if `hasSpans`) and `deltaStride` (`uint8`, if `hasDelta`).
+   - `flags` (`uint8`):
+     - Bits `0..3` (`flags & 0x0F`) — **Lane**:
+       - `0` (`laneStored`): Raw uncompressed block (`payloadLen == rawLen`; bits `4..7` MUST be `0`).
+       - `1` (`laneTextBWT`): SA-IS BWT + 3-state rANS runs (allows `usedDict` and/or `usedLZP`; `hasSpans` and `hasDelta` MUST be `0`).
+       - `2` (`laneTextLZ`): Self-contained LZ + rANS (allows `usedDict` OR `hasDelta`, never both; `usedLZP` and `hasSpans` MUST be `0`).
+       - `3` (`laneExe`): Block-local EXE filter + LZ + rANS (`hasSpans` MUST be `1`; `usedDict`, `usedLZP`, and `hasDelta` MUST be `0`).
+       - `4` (`laneGenericLZ`): Cross-block window + `FarIndex` LZ + rANS (bits `4..7` MUST be `0`).
+       - `5` (`laneQuick`): Table-Huffman LZ (`rawLen <= 2 MiB` or `midLen <= 2 MiB`; allows at most one of `usedDict`, `hasSpans`, or `hasDelta`; `usedLZP` MUST be `0`).
+       - `6..15`: Reserved; MUST be rejected with `ErrCorrupt`.
+     - Bit `4` (`0x10`): `usedDict` (requires shared `WordDict` present and `1 <= midLen < rawLen`).
+     - Bit `5` (`0x20`): `usedLZP` (`laneTextBWT` only).
+     - Bit `6` (`0x40`): `hasSpans`.
+     - Bit `7` (`0x80`): `hasDelta`.
+   - `rawLen`, `midLen`, `lzpLen`, `payloadLen` (`uvarint`s, `1 <= rawLen <= 16 MiB`, `1 <= payloadLen <= rawLen`) + `blockCRC32` (`uint32` LE):
+     - When `usedLZP` is set (`laneTextBWT` only): if `usedDict` is false then `midLen == rawLen`; `1 <= lzpLen < midLen` and `lzpLen < 16 MiB`.
+     - When `lane == laneTextBWT` and `usedLZP` is false: `lzpLen == (midLen if usedDict else rawLen) < 16 MiB`, and `midLen == 0` if `usedDict` is false.
+     - On all other lanes: `lzpLen == 0`, and `midLen == 0` unless `usedDict` is set.
+   - Optional `exeSpans` (if `hasSpans`, validated per §2.2.5) and `deltaStride` (`uint8` in `{1, 2, 3, 4, 8}`, if `hasDelta`).
 
 ---
 
 ## 4. Sub-Codec Bitstream Summary
 
-- **`internal/quick` (`codecQuick` / `laneQuick`):** Columnar LZ77 + 4-way interleaved 11-bit canonical Huffman (`MaxCodeLen = 11`, MSB-first bitstreams) over 5 streams: `literals`, `token` (`litlen:4 | (matchlen-4):3 | repflag:1`), `litlenOverflow`, `matchlenOverflow`, and `offsetClass` + raw extra offset bits.
+- **`internal/quick` (`codecQuick` / `laneQuick`):** Columnar 2-way 4-byte hash LZ77 (3 repeat offsets, `MaxBlock = 2 MiB`, `256 KiB` segments) + 4-way interleaved 11-bit canonical table Huffman (`huffMaxBits = 11`, LSB-first 64-bit bitstreams) over 5 symbol streams: `literals`, `tokens` (`litlen`, `matchlen`, `repflag`), `litRests`, `lenRests`, and `distCls` (`84` classes) + raw extra offset bits.
 - **`internal/lz` (`codecLZ` / `laneGenericLZ` / `laneExe` / `laneTextLZ`) + `internal/cdf`:** 16-symbol adaptive `Cdf16` cumulative probability models (`1/32768` fixed-point scale, floor `16`) combined via 2-way or 3-way online Expectation-Maximization weight mixing and coded by a 4-state interleaved 32-bit rANS coder (`RansLow = 1 << 16`, segmented at 64 KiB literal boundaries so 24-bit segment headers never overflow). Supports 3 repeat-offset slots and cross-block `FarIndex` anchors in `ZARC`.
 - **`internal/text` + `internal/runs` (`codecTextBWT` / `laneTextBWT`):**
-  - `WordDict`: Up to 4,480 frequency-ranked `[A-Za-z]{3,24}` tokens assigned 1-byte (`0x80..0xDF`) and 2-byte (`0xE0..0xFE`) codes, escaping existing `>= 0x80` bytes behind `0xFF`.
-  - `LZP`: Order-4 hash context prediction replacing ≥4-byte context matches with escape `0xF5` + length.
+  - `WordDict`: Scans `[A-Za-z_][A-Za-z0-9_]*` identifier/prose tokens and assigns top-scoring tokens (plus implied trailing-space variants) to dynamically selected unused 1-byte and 2-byte prefix codes, reserving the rarest byte as a 2-byte literal escape when all 256 byte values occur in the sample.
+  - `LZP`: Order-6 (48-bit preceding context) 64K-entry hash table prediction replacing context-predicted repeats (`>= minLen`, multiple of 8, `>= 32`) with a dynamically chosen rarest-byte escape + encoded length.
   - `BWT`: Induced-sorting SA-IS Burrows-Wheeler Transform (`N < 16 MiB`) with a 20-byte header (`primaryIdx uint32 LE` + 4 checkpoint ranks `uint32 LE` enabling 4-way parallel inverse LF-mapping).
   - `runs`: Zero-run/symbol transform + 3-state interleaved 32-bit rANS over adaptive nibble `Cdf16` contexts.
 - **`internal/deflate` (`WithZipOpen`):** Parses standard RFC-1951 DEFLATE blocks (`BTYPE` 0, 1, 2), extracts uncompressed member payloads + container `Skeleton`, and records compact `Notes` (block headers, canonical code lengths, and hash-chain hop-rank residuals where rank `0` elides greedy matches) so `ReconstructZip` replays the exact original DEFLATE bitstream bit-for-bit and verifies the outer `CRC-32C`.

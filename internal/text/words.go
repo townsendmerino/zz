@@ -409,7 +409,8 @@ func ParseWordDict(raw []byte) (*WordDict, bool) {
 	if nTwo > nPref*256 {
 		return nil, false
 	}
-	d.twoWords = make([][256][]byte, nPref)
+	needPref := (nTwo + 255) / 256
+	d.twoWords = make([][256][]byte, needPref)
 	pIdx, sIdx := 0, 0
 	for range nTwo {
 		if pos >= len(arena) {
@@ -559,10 +560,11 @@ func (d *WordDict) Decode(src []byte, dst []byte, maxOutLen int) ([]byte, bool) 
 			copy(dst[outPos:outPos+wl], w)
 			outPos += wl
 		case decKindPrefix:
-			if i >= n {
+			pRow := int(prefIdx[b])
+			if i >= n || pRow >= len(twoWords) {
 				return nil, false
 			}
-			w := twoWords[prefIdx[b]][src[i]]
+			w := twoWords[pRow][src[i]]
 			i++
 			wl := len(w)
 			if w == nil || wl > maxOutLen-outPos {

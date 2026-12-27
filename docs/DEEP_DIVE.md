@@ -12,7 +12,7 @@ While building **[`zz`](../README.md)**—a zero-dependency, `CGO_ENABLED=0` com
 
 ![zz Pareto Frontier: Compression Ratio vs. Throughput](pareto.svg)
 
-Under the hood, `zz` routes blocks across specialized pre-filters (bijective ARM64 `BL`/`B` and x86-64 `E8`/`E9` branch target filters in [`internal/exe`](../internal/exe/exe.go), auto-detected fixed-stride ZigZag deltas in [`internal/delta`](../internal/delta/delta.go)), a linear-time SA-IS Burrows-Wheeler + order-4 LZP + arena word-dictionary text lane in [`internal/text`](../internal/text), and a multi-stage LZ77 + entropy-coding lane:
+Under the hood, `zz` routes blocks across specialized pre-filters (bijective ARM64 `BL`/`B` and x86-64 `E8`/`E9` branch target filters in [`internal/exe`](../internal/exe/exe.go), auto-detected fixed-stride ZigZag deltas in [`internal/delta`](../internal/delta/delta.go)), a linear-time SA-IS Burrows-Wheeler + order-6 LZP + arena word-dictionary text lane in [`internal/text`](../internal/text), and a multi-stage LZ77 + entropy-coding lane:
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,7 @@ flowchart LR
     CDC --> Cls["Integer Entropy & Content Classifier"]
     Cls -->|"High Entropy"| St["Zero-Expansion Stored Block"]
     Cls -->|"Fast (-1)"| Qk["Branch/Delta Filter + 2-Way LZ + 4x Table Huffman"]
-    Cls -->|"Text (-2 / -3)"| Tx["Arena WordDict + Order-4 LZP + SA-IS BWT + rANS"]
+    Cls -->|"Text (-2 / -3)"| Tx["Arena WordDict + Order-6 LZP + SA-IS BWT + rANS"]
     Cls -->|"Binary / Structured (-2 / -3)"| Lz["Branch/Delta + Ring-Bucket / DP-Optimal LZ + 16-Lane SIMD rANS"]
 ```
 

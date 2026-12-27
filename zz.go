@@ -7,7 +7,7 @@
 //   - LevelDefault (-2) & LevelBest (-3) binary/structured lane: hash-chain +
 //     lazy lookahead LZ77, cross-block 8-byte FarIndex anchors, stride-aware
 //     context mixing, and 4-state 32-bit rANS (internal/lz, internal/cdf).
-//   - Text/source lane: frequency-ranked WordDict token preprocessing, order-4
+//   - Text/source lane: frequency-ranked WordDict token preprocessing, order-6
 //     LZP, SA-IS Burrows-Wheeler Transform (Nong-Zhang-Chan 2009) with 4-way
 //     LF checkpoints, and 3-state adaptive rANS run coding (internal/text, internal/runs).
 //   - Pre-filters & archive transforms: bijective ARM64 (B/BL/ADRP) and x86-64
@@ -17,7 +17,7 @@
 //   - Integrity: hardware-accelerated Castagnoli CRC-32C on every block, file,
 //     archive index, and stream frame.
 //
-// Building with GOEXPERIMENT=simd on Go 1.26+ enables ARM64 NEON or runtime-detected
+// Building with GOEXPERIMENT=simd on Go 1.27+ enables ARM64 NEON or runtime-detected
 // AMD64 AVX2 acceleration while producing bit-identical streams across all platforms.
 package zz
 
@@ -63,10 +63,11 @@ const (
 	frameMagic      = "ZFRM\x00\x02"
 	knownFrameFlags = uint64(0)
 
-	minBlockSize  = 64 << 10
-	maxBlockSize  = 16 << 20
-	defaultLimit  = 1 << 30
-	maxPoolRetain = 8 << 20
+	minBlockSize           = 64 << 10
+	maxBlockSize           = 16 << 20
+	defaultLimit           = 1 << 30
+	maxPoolRetain          = 8 << 20
+	maxU32ArenaRetainBytes = 10 << 20
 
 	codecStored  uint8 = 0
 	codecQuick   uint8 = 1
@@ -172,8 +173,10 @@ func WithZipOpen(enable bool) Option {
 }
 
 // WithMaxMemory sets the maximum uncompressed bytes permitted for in-memory operations
-// ([Decompress], [PackFiles], [PackDir], [UnpackFiles], [UnpackDir], [OpenArchive]) and
-// the maximum single-block size permitted in streaming [Reader] (default 1 GiB).
+// ([Decompress], [ListArchive], [PackFiles], [PackDir], [UnpackFiles], [UnpackBytes],
+// [UnpackDir], [OpenArchive]) and the maximum single-block size permitted in streaming
+// [Reader] (default 1 GiB). Frame compression entry points ([Compress], [CompressTo],
+// [NewWriter]) size workspaces strictly by block size and worker count.
 func WithMaxMemory(bytes int64) Option {
 	return func(c *config) { c.maxMemory = bytes }
 }
@@ -245,7 +248,7 @@ func releaseLaneWS(ws *laneWorkspace) {
 	ws.lzWS.Trim(maxPoolRetain)
 	ws.runWS.Trim(maxPoolRetain)
 	ws.bwtWS.Trim(maxPoolRetain)
-	if cap(ws.u32Arena)*4 > maxPoolRetain {
+	if cap(ws.u32Arena)*4 > maxU32ArenaRetainBytes {
 		ws.u32Arena = nil
 	}
 	if cap(ws.filtBuf) > maxPoolRetain {
@@ -790,7 +793,11 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 		return nil, err
 	}
 	if slicesOverlap(dst, src) {
-		dst = slices.Clone(dst)
+		if len(src) < len(dst) || cap(dst)-len(dst) >= MaxCompressedLen(len(src)) {
+			src = bytes.Clone(src)
+		} else {
+			dst = slices.Clone(dst)
+		}
 	}
 	bSize := cfg.effectiveBlockSize()
 
@@ -887,6 +894,18 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 	}
 	pb.codec = flags & 0x07
 	if pb.codec > codecTextBWT {
+		return pb, false, 0, ErrCorrupt
+	}
+	if pb.codec == codecStored && flags != codecStored {
+		return pb, false, 0, ErrCorrupt
+	}
+	if (flags&flagWordDict) != 0 && pb.codec != codecTextBWT && pb.codec != codecQuick {
+		return pb, false, 0, ErrCorrupt
+	}
+	if (flags&(flagExeSpans|flagDelta)) != 0 && pb.codec == codecTextBWT {
+		return pb, false, 0, ErrCorrupt
+	}
+	if (flags&flagExeSpans) != 0 && (flags&flagDelta) != 0 {
 		return pb, false, 0, ErrCorrupt
 	}
 
@@ -1035,8 +1054,8 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 			fOut += uint64(pb.rawLen)
 			totalOut += uint64(pb.rawLen)
 			var metaOverhead uint64
-			if len(blocks) >= 8 {
-				metaOverhead = uint64(len(blocks)-7) * 128
+			if items := len(blocks) + len(frames); items >= 8 {
+				metaOverhead = uint64(items-7) * 128
 			}
 			if totalOut > uint64(cfg.maxMemory) || totalOut > maxAdd || metaOverhead > uint64(cfg.maxMemory)-totalOut {
 				return nil, fmt.Errorf("%w: %d > %d", ErrLimitExceeded, totalOut+metaOverhead, cfg.maxMemory)
@@ -1045,6 +1064,13 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 		}
 		if !gotEOF {
 			return nil, ErrCorrupt
+		}
+		var frameOverhead uint64
+		if items := len(blocks) + len(frames); items >= 8 {
+			frameOverhead = uint64(items-7) * 128
+		}
+		if frameOverhead > uint64(cfg.maxMemory)-totalOut {
+			return nil, fmt.Errorf("%w: %d > %d", ErrLimitExceeded, totalOut+frameOverhead, cfg.maxMemory)
 		}
 		frames = append(frames, parsedFrame{
 			startIdx:  fStartIdx,

@@ -58,4 +58,19 @@ func TestBWTWordDictLZPEdgeCases(t *testing.T) {
 	if _, okTooSmall := LZPDecode(encL, len(sample)-1, nil, &lws); okTooSmall {
 		t.Fatal("LZPDecode did not enforce maxOutLen")
 	}
+
+	// Poisoned SharedU32 arena test for BWTEncode and BWTDecodeParts.
+	poisoned := make([]uint32, len(sample)+1024)
+	for i := range poisoned {
+		poisoned[i] = 0xDEADBEEF
+	}
+	bws.SharedU32 = &poisoned
+	bwtEnc := BWTEncode(sample, nil, &bws)
+	for i := range poisoned {
+		poisoned[i] = 0xFEEDFACE
+	}
+	bwtDec, okB := BWTDecodeParts(bwtEnc[:20], bwtEnc[20:], nil, &bws)
+	if !okB || !bytes.Equal(bwtDec, sample) {
+		t.Fatalf("BWTDecodeParts with poisoned SharedU32 failed ok=%v", okB)
+	}
 }

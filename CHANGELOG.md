@@ -4,6 +4,20 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.3] - 2026-12-27
+
+Final pre-`1.0.0` audit, memory, and edge-case hardening release candidate (**100% wire-compatible** with `v1.0.0-rc.1` / `rc.2` `ZFRM\x00\x02` and `ZARC\x00\x02`).
+
+### Fixed & Hardened
+- **Lower `-2` (`LevelDefault`) Peak RSS & Bounded Pool Retention (`internal/lz`, `zz.go`, `stream.go`, `archive.go`, `cmd/zz`):**
+  - Fixed an off-by-window (`2 MiB + 256 KiB` cross-block warmup) threshold in `lz.Workspace` that previously pre-allocated `32 MiB`/worker `-3` ring-bucket tables at `-2` (`zz c -2` Peak RSS drops another **62 MiB** from `456.1 MiB` to **`393.9 MiB`**, now beating `7zz -mx=5`'s `397.9 MiB` while packing **7.8× faster**).
+  - Capped pooled `[]uint32` worker arenas at `10 MiB`, trimmed `Reader` compressed-block buffers on `Close`/`Reset`, switched `CompressTo` to a bounded `O(workers)` sliding ring buffer with streaming `CRC-32C`, streamed `UnpackFiles(io.Reader)` block payloads after index verification, and unmapped CLI input archives prior to disk extraction.
+- **Pre-`1.0.0` Security & Filesystem Edge-Case Hardening (`archive.go`, `zz.go`, `stream.go`, `internal/{cdf,deflate,exe,text}`, `cmd/zz`):**
+  - Enforced concurrent unpack memory ceilings (`liveLen + streamLen` on FastCDC copy expansion and `streamLen + sum(origSize)` on `.zip` recipe reconstruction) and empty-frame concatenation metadata limits under `WithMaxMemory`.
+  - Preserved pre-existing implicit ancestor directory permissions (e.g. `0500`) during `ExtractDir` without widening group/world bits, added APFS/NTFS case-insensitive preflight checks across file-vs-directory prefixes and explicit directories, and distinguished local filesystem conflicts (`fs.ErrExist` / `fs.ErrInvalid`) from corrupt archive data (`zz.ErrCorrupt`).
+  - Added malformed `WordDict` (`nPref=255, nTwo=0`) bounds validation, overflow-safe `RansReader.Init` & unsigned ARM64/x86 `exe` span clamps, strict unused codec/lane flag rejection, strict-alignment `uint16` loads on non-x86/arm64 targets, `Reader.Close` `io.ErrClosedPipe` semantics, `0600`-safe atomic CLI temp files, Windows read-only atomic overwrite handling, clustered CLI short flags (`-3zq`, `-j4`), and symlink-aware `zz c` self-inclusion checks.
+  - Synchronized [`docs/FORMAT.md`](docs/FORMAT.md) (`ArchARM64=1`/`ArchX86=2`, `deltaStride` `{1,2,3,4,8}`, `codecQuick <= 2 MiB`, `nMembers <= 262,144`, order-6 LZP, LSB-first Huffman, dynamic `WordDict`), release workflows, and Go `1.27.0` module floor.
+
 ## [v1.0.0-rc.2] - 2026-12-27
 
 100% wire-compatible memory footprint and streaming throughput release candidate (`ZFRM\x00\x02` and `ZARC\x00\x02` bit-identical to `v1.0.0-rc.1`).

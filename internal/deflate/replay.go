@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 	"math/bits"
 )
 
@@ -1110,12 +1111,17 @@ type OpenedZip struct {
 	OrigSize uint32
 }
 
+func maxZipSafeBytes() int64 {
+	return int64(min(uint64(math.MaxUint32), uint64(math.MaxInt)) - (1 << 20))
+}
+
 // EstimateZipRawBytes scans zipBytes's central directory and returns the maximum raw+working
 // byte budget needed to crack eligible DEFLATE members (up to capBytes), or 0 if ineligible.
 func EstimateZipRawBytes(zipBytes []byte, capBytes int64) (rawCap int64, peakExtra int64) {
 	if capBytes <= 0 || len(zipBytes) < 30 || uint64(len(zipBytes)) > 1<<30 || binary.LittleEndian.Uint32(zipBytes[:4]) != 0x04034b50 {
 		return 0, 0
 	}
+	capBytes = min(capBytes, maxZipSafeBytes())
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil || len(zr.File) == 0 {
 		return 0, 0
@@ -1152,6 +1158,10 @@ func EstimateZipRawBytes(zipBytes []byte, capBytes int64) (rawCap int64, peakExt
 func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
 	if len(zipBytes) < 30 || uint64(len(zipBytes)) > 1<<30 || binary.LittleEndian.Uint32(zipBytes[:4]) != 0x04034b50 {
 		return nil, false
+	}
+	safeCap := maxZipSafeBytes()
+	if maxRawBudget <= 0 || maxRawBudget > safeCap {
+		maxRawBudget = safeCap
 	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil || len(zr.File) == 0 {

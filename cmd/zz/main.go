@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -44,8 +45,8 @@ Archive commands:
   zz t [flags] <archive.zz>                      Verify archive integrity and CRC-32C checksums
 
 Stream commands:
-  zz s [flags] [input|-] [output|-]              Compress single stream
-  zz d [flags] [input|-] [output|-]              Decompress single or concatenated stream
+  zz s | compress   [flags] [input|-] [output|-]  Compress single stream
+  zz d | decompress [flags] [input|-] [output|-]  Decompress single or concatenated stream
 
 Other commands:
   zz version                                     Print version, toolchain, and SIMD status
@@ -67,8 +68,8 @@ func failUsage() {
 	os.Exit(2)
 }
 
-func parseByteSize(s string) (int64, error) {
-	s = strings.TrimSpace(s)
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, fmt.Errorf("empty size")
 	}
@@ -81,6 +82,7 @@ func parseByteSize(s string) (int64, error) {
 		{"KIB", 1 << 10}, {"KB", 1 << 10}, {"K", 1 << 10},
 		{"MIB", 1 << 20}, {"MB", 1 << 20}, {"M", 1 << 20},
 		{"GIB", 1 << 30}, {"GB", 1 << 30}, {"G", 1 << 30},
+		{"B", 1},
 	} {
 		if strings.HasSuffix(upper, suf.k) {
 			mult = suf.m
@@ -90,7 +92,7 @@ func parseByteSize(s string) (int64, error) {
 	}
 	v, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || v <= 0 || v > math.MaxInt64/mult {
-		return 0, fmt.Errorf("invalid byte size %q", s)
+		return 0, fmt.Errorf("invalid byte size %q", raw)
 	}
 	return v * mult, nil
 }
@@ -104,12 +106,12 @@ func safeDisplayPath(p string) string {
 	return p
 }
 
-func createTempRespectUmask(dir string) (*os.File, error) {
+func createTempWithPerm(dir string, perm fs.FileMode) (*os.File, error) {
 	var rnd [8]byte
 	for range 8 {
 		_, _ = rand.Read(rnd[:])
 		name := filepath.Join(dir, ".zz-tmp-"+hex.EncodeToString(rnd[:]))
-		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err == nil {
 			return f, nil
 		}
@@ -118,6 +120,29 @@ func createTempRespectUmask(dir string) (*os.File, error) {
 		}
 	}
 	return os.CreateTemp(dir, ".zz-tmp-*")
+}
+
+func resolveCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) error) (int64, error) {
@@ -153,7 +178,11 @@ func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) 
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return 0, err
 	}
-	tmp, err := createTempRespectUmask(dir)
+	initPerm := fs.FileMode(0666)
+	if hasExistingPerm {
+		initPerm = 0600
+	}
+	tmp, err := createTempWithPerm(dir, initPerm)
 	if err != nil {
 		return 0, err
 	}
@@ -162,6 +191,9 @@ func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) 
 	defer func() {
 		if !ok {
 			_ = tmp.Close()
+			if runtime.GOOS == "windows" {
+				_ = os.Chmod(tmpName, 0600)
+			}
 			_ = os.Remove(tmpName)
 		}
 	}()
@@ -172,7 +204,8 @@ func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if hasExistingPerm {
+	winReadOnlyTarget := runtime.GOOS == "windows" && hasExistingPerm && (keepPerm&0200) == 0
+	if hasExistingPerm && !winReadOnlyTarget {
 		if err := tmp.Chmod(keepPerm); err != nil {
 			return 0, err
 		}
@@ -185,8 +218,19 @@ func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) 
 	if err := tmp.Close(); err != nil {
 		return 0, err
 	}
+	if winReadOnlyTarget {
+		_ = os.Chmod(destPath, 0600)
+	}
 	if err := os.Rename(tmpName, destPath); err != nil {
+		if winReadOnlyTarget {
+			_ = os.Chmod(destPath, keepPerm)
+		}
 		return 0, err
+	}
+	if winReadOnlyTarget {
+		if err := os.Chmod(destPath, keepPerm); err != nil {
+			return 0, err
+		}
 	}
 	ok = true
 	return sz, nil
@@ -232,13 +276,17 @@ func openArchiveSource(path string, maxMem int64) (f *os.File, mapped []byte, cl
 	}
 	if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxBytes {
 		if data, unmap, ok := mmapReadOnly(f, fi.Size()); ok {
+			var once sync.Once
 			return f, data, func() {
-				unmap()
-				_ = f.Close()
+				once.Do(func() {
+					unmap()
+					_ = f.Close()
+				})
 			}, nil
 		}
 	}
-	return f, nil, func() { _ = f.Close() }, nil
+	var once sync.Once
+	return f, nil, func() { once.Do(func() { _ = f.Close() }) }, nil
 }
 
 func main() {
@@ -299,6 +347,18 @@ func main() {
 				failUsage()
 			}
 			workers = v
+		case strings.HasPrefix(a, "-j="):
+			v, err := strconv.Atoi(strings.TrimPrefix(a, "-j="))
+			if err != nil || v <= 0 {
+				failUsage()
+			}
+			workers = v
+		case len(a) > 2 && strings.HasPrefix(a, "-j"):
+			v, err := strconv.Atoi(a[2:])
+			if err != nil || v <= 0 {
+				failUsage()
+			}
+			workers = v
 		case a == "--max-memory":
 			if i+1 >= len(args) {
 				failUsage()
@@ -317,6 +377,30 @@ func main() {
 				os.Exit(2)
 			}
 			maxMem = sz
+		case len(a) > 2 && a[0] == '-' && a[1] != '-':
+			for _, ch := range a[1:] {
+				switch ch {
+				case '1':
+					level = zz.LevelFast
+				case '2':
+					level = zz.LevelDefault
+				case '3':
+					level = zz.LevelBest
+				case 'z':
+					openZips = true
+				case 'q':
+					quiet = true
+				case 'h':
+					printUsage(os.Stdout)
+					return
+				case 'V':
+					fmt.Printf("zz %s (%s %s/%s, simd=%v)\n", resolvedVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH, zz.SIMDEnabled())
+					return
+				default:
+					fmt.Fprintf(os.Stderr, "zz: unknown flag %q\n", a)
+					failUsage()
+				}
+			}
 		case len(a) > 1 && a[0] == '-':
 			fmt.Fprintf(os.Stderr, "zz: unknown flag %q\n", a)
 			failUsage()
@@ -328,8 +412,8 @@ func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
-	if os.Getenv("GOMEMLIMIT") == "" && maxMem > 0 && maxMem < math.MaxInt64/2 {
-		debug.SetMemoryLimit(maxMem)
+	if os.Getenv("GOMEMLIMIT") == "" && maxMem >= 256<<20 && maxMem < math.MaxInt64/2 {
+		debug.SetMemoryLimit(maxMem + maxMem/4)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -349,19 +433,29 @@ func main() {
 			failUsage()
 		}
 		archPath, inPath := posArgs[0], posArgs[1]
-		if absArch, err1 := filepath.Abs(archPath); err1 == nil {
-			if absIn, err2 := filepath.Abs(inPath); err2 == nil {
-				if absArch == absIn || strings.HasPrefix(absArch, absIn+string(filepath.Separator)) {
+		if canonArch, err1 := resolveCanonicalPath(archPath); err1 == nil {
+			if canonIn, err2 := resolveCanonicalPath(inPath); err2 == nil {
+				if canonArch == canonIn || strings.HasPrefix(canonArch, canonIn+string(filepath.Separator)) {
 					fmt.Fprintf(os.Stderr, "zz c error: output archive %q must not reside inside input path %q\n", archPath, inPath)
 					os.Exit(1)
 				}
 			}
 		}
+		if stIn, err1 := os.Stat(inPath); err1 == nil {
+			if stArch, err2 := os.Lstat(archPath); err2 == nil && os.SameFile(stIn, stArch) {
+				fmt.Fprintf(os.Stderr, "zz c error: output archive %q and input %q refer to the same file\n", archPath, inPath)
+				os.Exit(1)
+			}
+		}
 		t0 := time.Now()
 		sz, err := writeFileAtomic(ctx, archPath, func(w io.Writer) error {
+			origBase := filepath.Base(filepath.Clean(inPath))
 			resolvedIn := inPath
 			if r, rErr := filepath.EvalSymlinks(inPath); rErr == nil {
 				resolvedIn = r
+			}
+			if origBase == "." || origBase == string(filepath.Separator) || origBase == "" {
+				origBase = filepath.Base(resolvedIn)
 			}
 			if fi, stErr := os.Lstat(resolvedIn); stErr == nil && !fi.IsDir() && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxMem {
 				inF, oErr := os.Open(resolvedIn)
@@ -371,7 +465,7 @@ func main() {
 						if mapped, unmap, ok := mmapReadOnly(inF, fi2.Size()); ok {
 							defer unmap()
 							return zz.PackFiles(w, []zz.File{{
-								Path:    filepath.Base(resolvedIn),
+								Path:    origBase,
 								Data:    mapped,
 								Mode:    fi2.Mode().Perm(),
 								ModTime: fi2.ModTime().UTC().Truncate(time.Second),
@@ -422,6 +516,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "zz x unpack error: %v\n", err)
 			os.Exit(1)
 		}
+		cleanup()
+		mapped = nil
 		if len(filters) > 0 {
 			selected := files[:0]
 			for _, fl := range files {
@@ -517,28 +613,51 @@ func main() {
 		if len(posArgs) > 2 {
 			failUsage()
 		}
+		if len(posArgs) == 2 && posArgs[0] != "-" && posArgs[1] != "-" {
+			if stIn, e1 := os.Stat(posArgs[0]); e1 == nil {
+				if stOut, e2 := os.Lstat(posArgs[1]); e2 == nil && os.SameFile(stIn, stOut) {
+					fmt.Fprintf(os.Stderr, "zz s error: input and output refer to the same file %q\n", posArgs[0])
+					os.Exit(1)
+				}
+			}
+		}
 		var in io.Reader = os.Stdin
 		var mappedIn []byte
+		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {
 			f, err := os.Open(posArgs[0])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "zz s open error: %v\n", err)
 				os.Exit(1)
 			}
-			defer f.Close()
-			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold {
+			var unmapFn func()
+			var stopIn func() bool
+			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxMem {
 				if data, unmap, ok := mmapReadOnly(f, fi.Size()); ok {
-					defer unmap()
 					mappedIn = data
+					unmapFn = unmap
 				}
 			}
 			if mappedIn == nil {
-				stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
-				defer stopIn()
+				stopIn = context.AfterFunc(ctx, func() { _ = f.Close() })
 				in = f
 			}
+			var once sync.Once
+			closeInput = func() {
+				once.Do(func() {
+					if stopIn != nil {
+						stopIn()
+					}
+					if unmapFn != nil {
+						unmapFn()
+					}
+					_ = f.Close()
+				})
+			}
+			defer closeInput()
 		}
 		runCompress := func(out io.Writer) error {
+			defer closeInput()
 			if mappedIn != nil {
 				return zz.CompressTo(out, mappedIn, opts...)
 			}
@@ -567,28 +686,51 @@ func main() {
 		if len(posArgs) > 2 {
 			failUsage()
 		}
+		if len(posArgs) == 2 && posArgs[0] != "-" && posArgs[1] != "-" {
+			if stIn, e1 := os.Stat(posArgs[0]); e1 == nil {
+				if stOut, e2 := os.Lstat(posArgs[1]); e2 == nil && os.SameFile(stIn, stOut) {
+					fmt.Fprintf(os.Stderr, "zz d error: input and output refer to the same file %q\n", posArgs[0])
+					os.Exit(1)
+				}
+			}
+		}
 		var in io.Reader = os.Stdin
 		var mappedIn []byte
+		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {
 			f, err := os.Open(posArgs[0])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "zz d open error: %v\n", err)
 				os.Exit(1)
 			}
-			defer f.Close()
-			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold {
+			var unmapFn func()
+			var stopIn func() bool
+			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxMem {
 				if data, unmap, ok := mmapReadOnly(f, fi.Size()); ok {
-					defer unmap()
 					mappedIn = data
+					unmapFn = unmap
 				}
 			}
 			if mappedIn == nil {
-				stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
-				defer stopIn()
+				stopIn = context.AfterFunc(ctx, func() { _ = f.Close() })
 				in = f
 			}
+			var once sync.Once
+			closeInput = func() {
+				once.Do(func() {
+					if stopIn != nil {
+						stopIn()
+					}
+					if unmapFn != nil {
+						unmapFn()
+					}
+					_ = f.Close()
+				})
+			}
+			defer closeInput()
 		}
 		runDecompress := func(out io.Writer) error {
+			defer closeInput()
 			var src io.Reader = in
 			if mappedIn != nil {
 				src = newByteSliceReader(mappedIn)

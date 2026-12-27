@@ -13,6 +13,20 @@ import (
 	"github.com/townsendmerino/zz/internal/exe"
 )
 
+func writeFull(w io.Writer, b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	n, err := w.Write(b)
+	if err != nil {
+		return err
+	}
+	if n != len(b) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 // Writer implements [io.WriteCloser], compressing writes into concurrent framed blocks.
 // Streams produced by Writer interoperate with both [NewReader] and [Decompress].
 type Writer struct {
@@ -61,7 +75,7 @@ func (w *Writer) writeHeaderIfNeeded() error {
 	var hdr [len(frameMagic) + 1]byte
 	copy(hdr[:], frameMagic)
 	hdr[len(frameMagic)] = 0
-	if _, err := w.dst.Write(hdr[:]); err != nil {
+	if err := writeFull(w.dst, hdr[:]); err != nil {
 		w.err = err
 		return err
 	}
@@ -116,11 +130,11 @@ func serializeFrameBlockHeader(dst []byte, eb *encodedFrameBlock) []byte {
 
 func (w *Writer) writeEncodedBlock(eb *encodedFrameBlock) error {
 	w.outBuf = serializeFrameBlockHeader(w.outBuf[:0], eb)
-	if _, err := w.dst.Write(w.outBuf); err != nil {
+	if err := writeFull(w.dst, w.outBuf); err != nil {
 		w.err = err
 		return err
 	}
-	if _, err := w.dst.Write(eb.payload); err != nil {
+	if err := writeFull(w.dst, eb.payload); err != nil {
 		w.err = err
 		return err
 	}
@@ -130,6 +144,10 @@ func (w *Writer) writeEncodedBlock(eb *encodedFrameBlock) error {
 func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
 	if len(chunk) == 0 {
 		return nil
+	}
+	if err := w.cfg.ctxErr(); err != nil {
+		w.err = err
+		return err
 	}
 	if err := w.writeHeaderIfNeeded(); err != nil {
 		return err
@@ -264,8 +282,8 @@ func (w *Writer) Write(p []byte) (int, error) {
 }
 
 // CompressTo compresses src in zero-copy parallel blocks and streams the framed output
-// directly to dst without batch-barrier stalls or intermediate input buffering.
-// Output is bit-identical to [Compress] and [NewWriter].
+// directly to dst in bounded O(workers) control memory without batch-barrier stalls.
+// Output is bit-identical to [Compress] (and to [NewWriter] without intermediate [Writer.Flush] calls).
 func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
@@ -273,34 +291,26 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	}
 	bSize := cfg.effectiveBlockSize()
 
-	var hdr [len(frameMagic) + 1]byte
-	copy(hdr[:], frameMagic)
-	hdr[len(frameMagic)] = 0
-	if _, err := dst.Write(hdr[:]); err != nil {
-		return err
-	}
 	if len(src) == 0 {
-		var tr [5]byte
-		tr[0] = 0
-		binary.LittleEndian.PutUint32(tr[1:5], checksum32(nil))
-		_, err := dst.Write(tr[:])
-		return err
+		var emptyFrame [len(frameMagic) + 1 + 5]byte
+		copy(emptyFrame[:], frameMagic)
+		emptyFrame[len(frameMagic)] = 0
+		emptyFrame[len(frameMagic)+1] = 0
+		binary.LittleEndian.PutUint32(emptyFrame[len(frameMagic)+2:], checksum32(nil))
+		return writeFull(dst, emptyFrame[:])
 	}
 
 	var hdrBuf [256]byte
-	writeEB := func(w io.Writer, eb *encodedFrameBlock) error {
-		hb := serializeFrameBlockHeader(hdrBuf[:0], eb)
-		if _, err := w.Write(hb); err != nil {
-			return err
-		}
-		_, err := w.Write(eb.payload)
-		return err
-	}
-
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
-		wErr := writeEB(dst, &eb)
+		hb := append(hdrBuf[:0], frameMagic...)
+		hb = append(hb, 0)
+		hb = serializeFrameBlockHeader(hb, &eb)
+		wErr := writeFull(dst, hb)
+		if wErr == nil {
+			wErr = writeFull(dst, eb.payload)
+		}
 		releaseLaneWS(ws)
 		if wErr != nil {
 			return wErr
@@ -308,13 +318,28 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 		var tr [5]byte
 		tr[0] = 0
 		binary.LittleEndian.PutUint32(tr[1:5], eb.crc32)
-		_, err := dst.Write(tr[:])
+		return writeFull(dst, tr[:])
+	}
+
+	var hdr [len(frameMagic) + 1]byte
+	copy(hdr[:], frameMagic)
+	hdr[len(frameMagic)] = 0
+	if err := writeFull(dst, hdr[:]); err != nil {
 		return err
+	}
+
+	writeEB := func(w io.Writer, eb *encodedFrameBlock) error {
+		hb := serializeFrameBlockHeader(hdrBuf[:0], eb)
+		if err := writeFull(w, hb); err != nil {
+			return err
+		}
+		return writeFull(w, eb.payload)
 	}
 
 	nBlocks := (len(src) + bSize - 1) / bSize
 	nW := min(cfg.workers, nBlocks)
-	maxInFlight := max(nW*2, 8)
+	maxInFlight := min(nBlocks, max(nW*2, 8))
+	ring := maxInFlight + nW
 
 	type doneMsg struct {
 		idx int
@@ -325,7 +350,7 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	abortCh := make(chan struct{})
 	var abortOnce sync.Once
 	signalAbort := func() { abortOnce.Do(func() { close(abortCh) }) }
-	doneCh := make(chan doneMsg, nBlocks)
+	doneCh := make(chan doneMsg, ring)
 
 	var dispWG sync.WaitGroup
 	dispWG.Add(1)
@@ -380,8 +405,9 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	}()
 
 	bw := bufio.NewWriterSize(dst, 64<<10)
-	ready := make([]encodedFrameBlock, nBlocks)
-	have := make([]bool, nBlocks)
+	ready := make([]encodedFrameBlock, ring)
+	have := make([]bool, ring)
+	streamCRC := crc32.New(crcTable)
 	nextIdx := 0
 	var firstErr error
 
@@ -397,16 +423,25 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 			<-sem
 			continue
 		}
-		ready[msg.idx] = msg.eb
-		have[msg.idx] = true
-		for nextIdx < nBlocks && have[nextIdx] {
+		slot := msg.idx % ring
+		ready[slot] = msg.eb
+		have[slot] = true
+		for nextIdx < nBlocks {
+			rSlot := nextIdx % ring
+			if !have[rSlot] {
+				break
+			}
 			if firstErr == nil {
-				if err := writeEB(bw, &ready[nextIdx]); err != nil {
+				s := nextIdx * bSize
+				e := min(len(src), s+bSize)
+				_, _ = streamCRC.Write(src[s:e])
+				if err := writeEB(bw, &ready[rSlot]); err != nil {
 					firstErr = err
 					signalAbort()
 				}
 			}
-			ready[nextIdx] = encodedFrameBlock{}
+			ready[rSlot] = encodedFrameBlock{}
+			have[rSlot] = false
 			nextIdx++
 			<-sem
 		}
@@ -419,8 +454,8 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	}
 	var tr [5]byte
 	tr[0] = 0
-	binary.LittleEndian.PutUint32(tr[1:5], checksum32(src))
-	if _, err := bw.Write(tr[:]); err != nil {
+	binary.LittleEndian.PutUint32(tr[1:5], streamCRC.Sum32())
+	if err := writeFull(bw, tr[:]); err != nil {
 		return err
 	}
 	return bw.Flush()
@@ -446,7 +481,7 @@ func (w *Writer) Close() error {
 	var trailer [5]byte
 	trailer[0] = 0
 	binary.LittleEndian.PutUint32(trailer[1:5], w.crc.Sum32())
-	if _, err := w.dst.Write(trailer[:]); err != nil {
+	if err := writeFull(w.dst, trailer[:]); err != nil {
 		w.err = err
 		return err
 	}
@@ -472,6 +507,7 @@ type Reader struct {
 	blockPos    int
 	readHeader  bool
 	multistream bool
+	closed      bool
 	eof         bool
 	err         error
 }
@@ -493,6 +529,9 @@ func NewReader(src io.Reader, opts ...Option) (*Reader, error) {
 // and re-enabling multistream mode without mutating any caller-supplied [*bufio.Reader].
 func (r *Reader) Reset(src io.Reader) error {
 	if brr, ok := src.(byteReadReader); ok {
+		if r.ownedBR != nil {
+			r.ownedBR.Reset(nil)
+		}
 		r.src = brr
 	} else {
 		if r.ownedBR == nil {
@@ -507,6 +546,7 @@ func (r *Reader) Reset(src io.Reader) error {
 	r.blockPos = 0
 	r.readHeader = false
 	r.multistream = true
+	r.closed = false
 	r.eof = false
 	r.err = nil
 	return nil
@@ -565,10 +605,27 @@ func mapStreamReadErr(err error) error {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return io.ErrUnexpectedEOF
 	}
-	if err.Error() == "binary: varint overflows a 64-bit integer" {
-		return ErrCorrupt
-	}
 	return err
+}
+
+func readStreamUvarint(r io.ByteReader) (uint64, error) {
+	var x uint64
+	var s uint
+	for i := range 10 {
+		b, err := r.ReadByte()
+		if err != nil {
+			return 0, mapStreamReadErr(err)
+		}
+		if b < 0x80 {
+			if i == 9 && b > 1 {
+				return 0, ErrCorrupt
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return 0, ErrCorrupt
 }
 
 func readSliceBounded(r io.Reader, n int) ([]byte, error) {
@@ -601,6 +658,9 @@ func (r *Reader) readFrameHeader(allowCleanEOF bool) error {
 		}
 		return mapStreamReadErr(err)
 	}
+	if b0 != frameMagic[0] {
+		return ErrCorrupt
+	}
 	var hdr [len(frameMagic)]byte
 	hdr[0] = b0
 	if _, err := io.ReadFull(r.src, hdr[1:]); err != nil {
@@ -609,9 +669,9 @@ func (r *Reader) readFrameHeader(allowCleanEOF bool) error {
 	if string(hdr[:]) != frameMagic {
 		return ErrCorrupt
 	}
-	fFlags, err := binary.ReadUvarint(r.src)
+	fFlags, err := readStreamUvarint(r.src)
 	if err != nil {
-		return mapStreamReadErr(err)
+		return err
 	}
 	if (fFlags &^ knownFrameFlags) != 0 {
 		return ErrCorrupt
@@ -631,9 +691,9 @@ func (r *Reader) decodeNextBlock() error {
 			}
 		}
 
-		rawLenU, err := binary.ReadUvarint(r.src)
+		rawLenU, err := readStreamUvarint(r.src)
 		if err != nil {
-			return mapStreamReadErr(err)
+			return err
 		}
 		if rawLenU == 0 {
 			var tr [4]byte
@@ -677,12 +737,24 @@ func (r *Reader) decodeNextBlock() error {
 		if pb.codec > codecTextBWT {
 			return ErrCorrupt
 		}
+		if pb.codec == codecStored && flags != codecStored {
+			return ErrCorrupt
+		}
+		if (flags&flagWordDict) != 0 && pb.codec != codecTextBWT && pb.codec != codecQuick {
+			return ErrCorrupt
+		}
+		if (flags&(flagExeSpans|flagDelta)) != 0 && pb.codec == codecTextBWT {
+			return ErrCorrupt
+		}
+		if (flags&flagExeSpans) != 0 && (flags&flagDelta) != 0 {
+			return ErrCorrupt
+		}
 
 		compLenU := rawLenU
 		if pb.codec != codecStored {
-			compLenU, err = binary.ReadUvarint(r.src)
+			compLenU, err = readStreamUvarint(r.src)
 			if err != nil {
-				return mapStreamReadErr(err)
+				return err
 			}
 			if compLenU == 0 || compLenU >= rawLenU {
 				return ErrCorrupt
@@ -695,9 +767,9 @@ func (r *Reader) decodeNextBlock() error {
 		pb.crc32 = binary.LittleEndian.Uint32(crcBuf[:])
 
 		if (flags & flagExeSpans) != 0 {
-			ns, err := binary.ReadUvarint(r.src)
+			ns, err := readStreamUvarint(r.src)
 			if err != nil {
-				return mapStreamReadErr(err)
+				return err
 			}
 			if ns == 0 || ns > exe.MaxSpans {
 				return ErrCorrupt
@@ -708,13 +780,13 @@ func (r *Reader) decodeNextBlock() error {
 				if errA != nil {
 					return mapStreamReadErr(errA)
 				}
-				off, errO := binary.ReadUvarint(r.src)
+				off, errO := readStreamUvarint(r.src)
 				if errO != nil {
-					return mapStreamReadErr(errO)
+					return errO
 				}
-				sz, errS := binary.ReadUvarint(r.src)
+				sz, errS := readStreamUvarint(r.src)
 				if errS != nil {
-					return mapStreamReadErr(errS)
+					return errS
 				}
 				if off > rawLenU || sz > rawLenU-off {
 					return ErrCorrupt
@@ -736,9 +808,9 @@ func (r *Reader) decodeNextBlock() error {
 			pb.deltaStride = ds
 		}
 		if (flags & flagWordDict) != 0 {
-			dLen, err := binary.ReadUvarint(r.src)
+			dLen, err := readStreamUvarint(r.src)
 			if err != nil {
-				return mapStreamReadErr(err)
+				return err
 			}
 			if dLen == 0 || dLen >= rawLenU || dLen > 1<<20 {
 				return ErrCorrupt
@@ -747,9 +819,9 @@ func (r *Reader) decodeNextBlock() error {
 			if err != nil {
 				return mapStreamReadErr(err)
 			}
-			mLen, err := binary.ReadUvarint(r.src)
+			mLen, err := readStreamUvarint(r.src)
 			if err != nil {
-				return mapStreamReadErr(err)
+				return err
 			}
 			if mLen == 0 || mLen >= rawLenU {
 				return ErrCorrupt
@@ -764,9 +836,9 @@ func (r *Reader) decodeNextBlock() error {
 			if (flags & flagWordDict) != 0 {
 				upper = uint64(pb.midLen)
 			}
-			lLen, err := binary.ReadUvarint(r.src)
+			lLen, err := readStreamUvarint(r.src)
 			if err != nil {
-				return mapStreamReadErr(err)
+				return err
 			}
 			if lLen == 0 || lLen >= upper || lLen >= (1<<24) {
 				return ErrCorrupt
@@ -795,6 +867,9 @@ func (r *Reader) decodeNextBlock() error {
 
 // Read decompresses up to len(p) bytes from the stream.
 func (r *Reader) Read(p []byte) (int, error) {
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
 	if r.err != nil {
 		return 0, r.err
 	}
@@ -830,10 +905,15 @@ func (r *Reader) releaseWS() {
 	if cap(r.compBuf) > maxPoolRetain {
 		r.compBuf = nil
 	}
+	if cap(r.blockBuf) > maxPoolRetain {
+		r.blockBuf = nil
+	}
 }
 
-// Close releases pooled workspaces held by Reader.
+// Close releases pooled workspaces and oversized scratch buffers held by Reader.
+// Subsequent Read calls return [io.ErrClosedPipe] until [Reader.Reset] is called.
 func (r *Reader) Close() error {
+	r.closed = true
 	r.releaseWS()
 	return nil
 }

@@ -33,7 +33,7 @@
 
 - **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`). Compiles out of the box across macOS, Linux, Windows, BSD, and 32-bit or big-endian targets (`arm64`, `amd64`, `386`, `s390x`, `riscv64`).
 - **Deterministic across platforms & worker counts:** Pure-integer entropy estimation, fixed-point probability mixing, and 2 MiB-sharded FastCDC chunking produce **bit-identical** compressed streams and archives regardless of CPU architecture (`arm64` vs. `amd64`), SIMD acceleration, or `-j` thread count.
-- **Optional Go 1.26+ hardware SIMD:** Building with `GOEXPERIMENT=simd` activates ARM64 NEON or runtime-detected AMD64 AVX2 vector acceleration for 16-lane CDF updates and online EM probability mixing while preserving bit-exact wire compatibility.
+- **Optional Go 1.27+ hardware SIMD:** Building with `GOEXPERIMENT=simd` activates ARM64 NEON or runtime-detected AMD64 AVX2 vector acceleration for 16-lane CDF updates and online EM probability mixing while preserving bit-exact wire compatibility.
 - **Three clean Go APIs:**
   1. **Single-buffer:** `zz.Compress`, `zz.CompressTo`, `zz.Decompress`, `zz.MaxCompressedLen`
   2. **Streaming I/O:** `zz.NewWriter` (`io.WriteCloser`) and `zz.NewReader` (`io.ReadCloser`) with `Multistream` concatenation support
@@ -68,7 +68,7 @@ scoop install zz
 # Standard portable build:
 go install github.com/townsendmerino/zz/cmd/zz@latest
 
-# With Go 1.26+ hardware SIMD acceleration (ARM64 NEON / AMD64 AVX2):
+# With Go 1.27+ hardware SIMD acceleration (ARM64 NEON / AMD64 AVX2):
 GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
 ```
 
@@ -79,7 +79,7 @@ GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
 | Level / Flag | Default Block | Active Transforms & Entropy Coders | Best For |
 |---|---|---|---|
 | `LevelFast` (`-1`) | `1 MiB` | Bijective ARM64/x86-64 branch filter or stride ZigZag delta + 2-way 4-byte hash LZ77 (3 repeat offsets) + 4-stream interleaved 11-bit canonical table Huffman | Real-time caching, CI artifacts, fast disk backups (up to **3.0 GB/s** encode / **6.7 GB/s** decode per core in memory) |
-| `LevelDefault` (`-2`) | `2 MiB` | **Text:** Shared `WordDict` + order-4 `LZP` + SA-IS `BWT` + 3-state adaptive rANS runs (with automatic mid-block LZ racing)<br>**Binaries/Structured:** ARM64/x86-64 or stride delta filter + hash-chain lazy LZ77 + cross-block 8-byte `FarIndex` + stride-aware `Cdf16` context mixing + 4-state 32-bit rANS | Default general-purpose archiving, source trees, SDK distributions, mixed executable + asset bundles |
+| `LevelDefault` (`-2`) | `2 MiB` | **Text:** Shared `WordDict` + order-6 `LZP` + SA-IS `BWT` + 3-state adaptive rANS runs (with automatic mid-block LZ racing)<br>**Binaries/Structured:** ARM64/x86-64 or stride delta filter + hash-chain lazy LZ77 + cross-block 8-byte `FarIndex` + stride-aware `Cdf16` context mixing + 4-state 32-bit rANS | Default general-purpose archiving, source trees, SDK distributions, mixed executable + asset bundles |
 | `LevelBest` (`-3`) | `8 MiB` | Forward-DP optimal LZ parsing (`optLimit=2048`) with `rep[0]` gap-bridging, stratified CSR `FarIndex`, 512 KiB cross-block sliding warmup, and full BWT/LZP vs. LZ racing | Cold storage, release tarballs, maximum ratio while remaining faster than LZMA2/`7zz` |
 | `WithZipOpen` (`-z`) | *(modifier)* | Losslessly cracks nested `.zip`/`.jar`/`.whl`/`.nupkg` RFC-1951 DEFLATE entries into raw payloads + compact hop-rank replay notes so content deduplicates across `.zip` boundaries, then reconstructs **bit-exact** `.zip` bytes on unpack | Go module caches, Java `.jar`/Maven trees, Python wheelhouse bundles |
 
@@ -203,8 +203,8 @@ Archive commands:
   zz t [flags] <archive.zz>                      Verify archive integrity and CRC-32C checksums
 
 Stream commands:
-  zz s [flags] [input|-] [output|-]              Compress single stream
-  zz d [flags] [input|-] [output|-]              Decompress single or concatenated stream
+  zz s | compress   [flags] [input|-] [output|-]  Compress single stream
+  zz d | decompress [flags] [input|-] [output|-]  Decompress single or concatenated stream
 
 Other commands:
   zz version                                     Print version, toolchain, and SIMD status
@@ -357,12 +357,12 @@ Measured via `/usr/bin/time -l` (`maximum resident set size`) on a **107.55 MiB*
 
 | CLI Utility & Mode | Compressed (% of tar) | Compress Time | Compress Peak RSS | Decompress Time | Decompress Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| **`zz c -1`** (multi-file archive) | 21.95 MiB (20.41%) | **0.76s** | **310.0 MiB** | 1.59s | 218.4 MiB |
-| **`zz c -2`** (multi-file archive) | **15.83 MiB (14.71%)** | **1.70s** | **456.1 MiB** | 1.84s | 380.2 MiB |
-| **`zz c -3`** (multi-file archive) | **15.02 MiB (13.96%)** | **6.92s** | **791.5 MiB** | 1.94s | 411.6 MiB |
-| **`zz s -1`** (single stream) | 24.02 MiB (22.33%) | **0.10s** | **146.0 MiB** | 0.25s | **34.5 MiB** |
-| **`zz s -2`** (single stream) | 17.70 MiB (16.46%) | **0.83s** | **323.9 MiB** | 1.49s | **56.8 MiB** |
-| **`zz s -3`** (single stream) | 16.50 MiB (15.34%) | **4.34s** | **610.0 MiB** | 1.57s | **145.7 MiB** |
+| **`zz c -1`** (multi-file archive) | 21.95 MiB (20.41%) | **0.72s** | **313.2 MiB** | 1.62s | 210.1 MiB |
+| **`zz c -2`** (multi-file archive) | **15.83 MiB (14.71%)** | **1.68s** | **393.9 MiB** | 1.85s | 373.8 MiB |
+| **`zz c -3`** (multi-file archive) | **15.02 MiB (13.96%)** | **6.54s** | **802.6 MiB** | 1.91s | 422.0 MiB |
+| **`zz s -1`** (single stream) | 24.02 MiB (22.33%) | **0.10s** | **147.9 MiB** | 0.32s | **34.5 MiB** |
+| **`zz s -2`** (single stream) | 17.70 MiB (16.46%) | **0.85s** | **317.3 MiB** | 1.47s | **57.0 MiB** |
+| **`zz s -3`** (single stream) | 16.50 MiB (15.34%) | **4.09s** | **589.4 MiB** | 1.49s | **145.7 MiB** |
 | `7zz -mx=1` (archive) | 18.51 MiB (17.21%) | 0.85s | 57.5 MiB | 0.89s | 20.4 MiB |
 | `7zz -mx=5` (archive) | 15.05 MiB (13.99%) | 13.09s | 397.9 MiB | 1.31s | 110.3 MiB |
 | `7zz -mx=9` (archive) | 14.78 MiB (13.74%) | 16.16s | 790.4 MiB | 1.30s | 108.3 MiB |

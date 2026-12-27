@@ -560,7 +560,7 @@ type RansReader struct {
 
 // Init initializes RansReader from paddedBuf[:size]. len(paddedBuf) must be >= size + 8.
 func (r *RansReader) Init(paddedBuf []byte, size, states int) bool {
-	if size < 4*states || len(paddedBuf) < size+8 {
+	if states <= 0 || states > 4 || size < 4*states || len(paddedBuf) < 8 || size > len(paddedBuf)-8 {
 		return false
 	}
 	for i := range states {

@@ -303,11 +303,11 @@ func filterARM64Forward(seg []byte, start int, totalPages int32) {
 	}
 	seg = seg[:n]
 	_ = seg[n-1]
-	wWords := min(int32(n>>2), 1<<24)
+	wWords := int32(min(uint64(n)>>2, 1<<24))
 	patch := func(off int, ins uint32) {
 		if (ins & 0x7C000000) == 0x14000000 {
-			pc := int32(off >> 2)
-			if pc < wWords {
+			if (uint64(off) >> 2) < uint64(wWords) {
+				pc := int32(uint64(off) >> 2)
 				rel := signExt26(ins & 0x03FFFFFF)
 				out := permuteForward(rel, pc, wWords)
 				binary.LittleEndian.PutUint32(seg[off:], (ins&0xFC000000)|(uint32(out)&0x03FFFFFF))
@@ -315,8 +315,8 @@ func filterARM64Forward(seg []byte, start int, totalPages int32) {
 			return
 		}
 		if (ins & 0x9F000000) == 0x90000000 {
-			pcPage := int32((start + off) >> 12)
-			if pcPage < totalPages {
+			if ((uint64(start) + uint64(off)) >> 12) < uint64(totalPages) {
+				pcPage := int32((uint64(start) + uint64(off)) >> 12)
 				immlo := (ins >> 29) & 3
 				immhi := (ins >> 5) & 0x7FFFF
 				rel := signExt21((immhi << 2) | immlo)
@@ -362,11 +362,11 @@ func filterARM64Inverse(seg []byte, start int, totalPages int32) {
 	}
 	seg = seg[:n]
 	_ = seg[n-1]
-	wWords := min(int32(n>>2), 1<<24)
+	wWords := int32(min(uint64(n)>>2, 1<<24))
 	patch := func(off int, ins uint32) {
 		if (ins & 0x7C000000) == 0x14000000 {
-			pc := int32(off >> 2)
-			if pc < wWords {
+			if (uint64(off) >> 2) < uint64(wWords) {
+				pc := int32(uint64(off) >> 2)
 				val := signExt26(ins & 0x03FFFFFF)
 				orig := permuteInverse(val, pc, wWords)
 				binary.LittleEndian.PutUint32(seg[off:], (ins&0xFC000000)|(uint32(orig)&0x03FFFFFF))
@@ -374,8 +374,8 @@ func filterARM64Inverse(seg []byte, start int, totalPages int32) {
 			return
 		}
 		if (ins & 0x9F000000) == 0x90000000 {
-			pcPage := int32((start + off) >> 12)
-			if pcPage < totalPages {
+			if ((uint64(start) + uint64(off)) >> 12) < uint64(totalPages) {
+				pcPage := int32((uint64(start) + uint64(off)) >> 12)
 				immlo := (ins >> 29) & 3
 				immhi := (ins >> 5) & 0x7FFFF
 				val := signExt21((immhi << 2) | immlo)
@@ -416,7 +416,7 @@ func filterARM64Inverse(seg []byte, start int, totalPages int32) {
 
 // FilterForward transforms PC-relative calls/jumps/pages to absolute offsets in-place with zero size change.
 func FilterForward(buf []byte, spans []CodeSpan) {
-	totalPages := min(int32((len(buf)+4095)>>12)+16384, 1<<19)
+	totalPages := int32(min(((uint64(len(buf))+4095)>>12)+16384, 1<<19))
 	for _, sp := range spans {
 		start := int(sp.Offset)
 		end := start + int(sp.Size)
@@ -428,7 +428,7 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 		} else if sp.Arch == ArchX86 {
 			seg := buf[start:end]
 			n := len(seg)
-			wBytes := min(int32(n), 1<<24)
+			wBytes := int32(min(uint64(n), 1<<24))
 			pos := 0
 			for pos+12 <= n {
 				m := e8OrE9Mask(binary.LittleEndian.Uint64(seg[pos:]))
@@ -437,8 +437,8 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 					continue
 				}
 				pos += bits.TrailingZeros64(m) >> 3
-				pc := int32(pos)
-				if pc < wBytes {
+				if uint64(pos) < uint64(wBytes) {
+					pc := int32(pos)
 					rel := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 					out := permuteForward(rel, pc, wBytes)
 					binary.LittleEndian.PutUint32(seg[pos+1:], uint32(out))
@@ -448,8 +448,8 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 			for pos+5 <= n {
 				b := seg[pos]
 				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos)
-					if pc < wBytes {
+					if uint64(pos) < uint64(wBytes) {
+						pc := int32(pos)
 						rel := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 						out := permuteForward(rel, pc, wBytes)
 						binary.LittleEndian.PutUint32(seg[pos+1:], uint32(out))
@@ -465,7 +465,7 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 
 // FilterInverse restores the exact original bytes modified by FilterForward.
 func FilterInverse(buf []byte, spans []CodeSpan) {
-	totalPages := min(int32((len(buf)+4095)>>12)+16384, 1<<19)
+	totalPages := int32(min(((uint64(len(buf))+4095)>>12)+16384, 1<<19))
 	for idx := len(spans) - 1; idx >= 0; idx-- {
 		sp := spans[idx]
 		start := int(sp.Offset)
@@ -478,7 +478,7 @@ func FilterInverse(buf []byte, spans []CodeSpan) {
 		} else if sp.Arch == ArchX86 {
 			seg := buf[start:end]
 			n := len(seg)
-			wBytes := min(int32(n), 1<<24)
+			wBytes := int32(min(uint64(n), 1<<24))
 			pos := 0
 			for pos+12 <= n {
 				m := e8OrE9Mask(binary.LittleEndian.Uint64(seg[pos:]))
@@ -487,8 +487,8 @@ func FilterInverse(buf []byte, spans []CodeSpan) {
 					continue
 				}
 				pos += bits.TrailingZeros64(m) >> 3
-				pc := int32(pos)
-				if pc < wBytes {
+				if uint64(pos) < uint64(wBytes) {
+					pc := int32(pos)
 					val := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 					orig := permuteInverse(val, pc, wBytes)
 					binary.LittleEndian.PutUint32(seg[pos+1:], uint32(orig))
@@ -498,8 +498,8 @@ func FilterInverse(buf []byte, spans []CodeSpan) {
 			for pos+5 <= n {
 				b := seg[pos]
 				if b == 0xE8 || b == 0xE9 {
-					pc := int32(pos)
-					if pc < wBytes {
+					if uint64(pos) < uint64(wBytes) {
+						pc := int32(pos)
 						val := int32(binary.LittleEndian.Uint32(seg[pos+1:]))
 						orig := permuteInverse(val, pc, wBytes)
 						binary.LittleEndian.PutUint32(seg[pos+1:], uint32(orig))
