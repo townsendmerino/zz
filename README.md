@@ -249,6 +249,8 @@ zz d logs.tar.zz - | tar -xf -
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)
 
+![zz Pareto Frontier: Compression Ratio vs. Throughput](docs/pareto.svg)
+
 All benchmarks below are reproducible from the isolated [`bench/`](bench/main.go) sub-module (`cd bench && GOEXPERIMENT=simd go run .`), keeping `zz`'s root [`go.mod`](go.mod) completely zero-dependency.
 
 ### 1. Multi-Dataset Overview (Disk-to-Disk)
