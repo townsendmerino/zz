@@ -119,7 +119,7 @@ func (c *config) effectiveBlockSize() int {
 	case c.level == LevelDefault:
 		return 2 << 20
 	default:
-		return 4 << 20
+		return 8 << 20
 	}
 }
 
@@ -396,7 +396,7 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 	if isTxt && level >= LevelDefault {
 		work := chunk
 		var dictBytes []byte
-		if len(chunk) >= 2048 {
+		if len(chunk) >= 2048 && len(chunk) < 256*1024 {
 			if wd, db := text.BuildWordDict(chunk); wd != nil {
 				enc := wd.Encode(chunk, nil)
 				if len(enc)+len(db)+32 < len(chunk) {
@@ -414,7 +414,7 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
 			trun := runs.Encode(tbwt[20:], &ws.runWS)
 			tlz := lz.Encode(tSlice, &ws.lzWS, 1)
-			if len(tlz)*100 < len(trun)*102 {
+			if len(tlz)*100 < len(trun)*96 {
 				tryBWT = false
 				tryLZ = true
 			}
@@ -425,26 +425,43 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		var bestDict []byte
 		var bestMidLen, bestLzpLen uint32
 
-		if tryBWT && len(work) < (1<<24) {
-			bwtIn := work
+		runBWT := func(in []byte, dict []byte, midL uint32, useLZP bool) {
+			bwtIn := in
 			usedL := false
-			if lzpOut, ok := text.LZPEncode(work, 48, nil, &ws.lzpWS); ok {
-				bwtIn = lzpOut
-				usedL = true
+			if useLZP {
+				if lzpOut, ok := text.LZPEncode(in, 48, nil, &ws.lzpWS); ok {
+					bwtIn = lzpOut
+					usedL = true
+				} else {
+					return
+				}
+			}
+			if len(bwtIn) >= (1 << 24) {
+				return
 			}
 			bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
 			runComp := runs.Encode(bwtOut[20:], &ws.runWS)
 			payload := make([]byte, 20+len(runComp))
 			copy(payload[:20], bwtOut[:20])
 			copy(payload[20:], runComp)
-			if len(payload)+len(dictBytes)+16 < len(chunk) {
+			if len(payload)+len(dict)+16 < len(chunk) &&
+				(bestPayload == nil || len(payload)+len(dict) < len(bestPayload)+len(bestDict)) {
 				bestPayload = payload
 				bestCodec = codecTextBWT
-				bestDict = dictBytes
-				bestMidLen = uint32(len(work))
+				bestDict = dict
+				bestMidLen = midL
 				if usedL {
 					bestLzpLen = uint32(len(bwtIn))
+				} else {
+					bestLzpLen = 0
 				}
+			}
+		}
+
+		if tryBWT && len(work) < (1<<24) {
+			runBWT(work, dictBytes, uint32(len(work)), true)
+			if bestPayload == nil || level >= LevelBest {
+				runBWT(work, dictBytes, uint32(len(work)), false)
 			}
 		}
 
