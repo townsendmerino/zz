@@ -22,54 +22,152 @@ const (
 
 	minMatch     = 3
 	maxHash3Bits = 16
-	maxHash4Bits = 17
-	maxHash8Bits = 17
+	maxHash4Bits = 18
+	maxHash8Bits = 18
 	maxChainBits = 21
 	maxStride    = 32
 	weightEvery  = 8
 )
 
-// FarIndex indexes 8-byte anchors across a multi-block stream for long-range LZ matches.
+// FarIndex indexes content-defined 8-byte anchors across a multi-block stream for long-range LZ matches.
 type FarIndex struct {
-	slots [][4]uint32
-	mask  uint32
+	offs       []uint32
+	positions  []uint32
+	shift      uint
+	sampleMask uint64
 }
 
 func hashFar8(v uint64) uint64 {
-	h := v * 0x9E3779B97F4A7C15
-	return h ^ (h >> 32)
+	h := v * 0xBF58476D1CE4E5B9
+	h ^= h >> 31
+	h *= 0x94D049BB133111EB
+	return h ^ (h >> 31)
 }
 
 func BuildFarIndex(stream []byte) *FarIndex {
+	return BuildFarIndexEffort(stream, 1, 2)
+}
+
+func BuildFarIndexEffort(stream []byte, workers int, effort int) *FarIndex {
 	n := len(stream)
 	if n < 65536 {
 		return nil
 	}
-	targetBuckets := max(4096, n/32)
-	bBits := min(21, max(12, bits.Len(uint(targetBuckets))))
-	size := 1 << bBits
-	fi := &FarIndex{
-		slots: make([][4]uint32, size),
-		mask:  uint32(size - 1),
-	}
-	var ring [1 << 12]uint8
-	limit := n - 8
-	for pos := 0; pos < limit; pos += 4 {
-		u8 := binary.LittleEndian.Uint64(stream[pos:])
-		idx := uint32(hashFar8(u8)) & fi.mask
-		p1 := uint32(pos + 1)
-		sl := &fi.slots[idx]
-		if sl[0] == 0 {
-			sl[0] = p1
-		} else if sl[1] == 0 {
-			sl[1] = p1
+	var sampleMask uint64
+	if effort >= 3 {
+		if n <= 192<<20 {
+			sampleMask = 3
 		} else {
-			r := 2 + (ring[idx&4095] & 1)
-			sl[r] = p1
-			ring[idx&4095] ^= 1
+			sampleMask = 7
+		}
+	} else {
+		if n <= 96<<20 {
+			sampleMask = 3
+		} else {
+			sampleMask = 7
 		}
 	}
-	return fi
+	maxBucket := uint32(24)
+	if effort >= 3 {
+		maxBucket = 32
+	}
+	targetBuckets := max(4096, n/32)
+	bBits := uint(min(21, max(12, bits.Len(uint(targetBuckets)))))
+	size := 1 << bBits
+	shift := 64 - bBits
+
+	const shardSize = 2 << 20
+	limit := n - 8
+	numShards := (limit + shardSize - 1) / shardSize
+	shardPos := make([][]uint32, numShards)
+
+	scanShard := func(s int) {
+		a := s * shardSize
+		b := min(limit, a+shardSize)
+		est := (b - a) / int(sampleMask+1)
+		out := make([]uint32, 0, est+est/8+16)
+		for pos := a; pos < b; pos++ {
+			h := hashFar8(binary.LittleEndian.Uint64(stream[pos:]))
+			if (h & sampleMask) == 0 {
+				out = append(out, uint32(pos))
+			}
+		}
+		shardPos[s] = out
+	}
+
+	if numShards == 1 || workers <= 1 {
+		for s := range numShards {
+			scanShard(s)
+		}
+	} else {
+		ch := make(chan int, numShards)
+		for s := range numShards {
+			ch <- s
+		}
+		close(ch)
+		nW := min(workers, numShards)
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				for s := range ch {
+					scanShard(s)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	rawCnt := make([]uint32, size)
+	for _, sp := range shardPos {
+		for _, pos := range sp {
+			h := hashFar8(binary.LittleEndian.Uint64(stream[pos:]))
+			rawCnt[h>>shift]++
+		}
+	}
+
+	offs := make([]uint32, size+1)
+	var total uint32
+	for i := range size {
+		offs[i] = total
+		c := rawCnt[i]
+		if c > maxBucket {
+			c = maxBucket
+		}
+		total += c
+	}
+	offs[size] = total
+
+	positions := make([]uint32, total)
+	seen := make([]uint32, size)
+	written := make([]uint32, size)
+	for _, sp := range shardPos {
+		for _, pos := range sp {
+			b := uint32(hashFar8(binary.LittleEndian.Uint64(stream[pos:])) >> shift)
+			c := rawCnt[b]
+			if c <= maxBucket {
+				w := written[b]
+				positions[offs[b]+w] = pos
+				written[b] = w + 1
+				continue
+			}
+			s := seen[b]
+			seen[b] = s + 1
+			w := written[b]
+			if w < maxBucket && uint64(s)*uint64(maxBucket) >= uint64(w)*uint64(c) {
+				positions[offs[b]+w] = pos
+				written[b] = w + 1
+			}
+		}
+	}
+
+	return &FarIndex{
+		offs:       offs,
+		positions:  positions,
+		shift:      shift,
+		sampleMask: sampleMask,
+	}
 }
 
 type DeferredCopy struct {
@@ -150,6 +248,8 @@ type Workspace struct {
 	col    cdf.Collector
 	raw    []byte
 	pad    []byte
+	opt    []optNode
+	prices *optPrices
 }
 
 var wsPool = sync.Pool{
@@ -181,6 +281,9 @@ func (ws *Workspace) Trim(maxBytes int) {
 	}
 	if cap(ws.pad) > maxBytes {
 		ws.pad = nil
+	}
+	if cap(ws.opt)*32 > maxBytes {
+		ws.opt = nil
 	}
 }
 
@@ -232,8 +335,11 @@ func chooseStride(data []byte) int {
 	step := max(1, len(data)/4096)
 	for i := maxStride; i < len(data); i += step {
 		b := data[i]
+		if b == data[i-1] {
+			continue
+		}
 		hi := b & 0xF0
-		for s := 1; s <= maxStride; s++ {
+		for s := 2; s <= maxStride; s++ {
 			prev := data[i-s]
 			if prev == b {
 				scores[s] += 2
@@ -242,38 +348,15 @@ func chooseStride(data []byte) int {
 			}
 		}
 	}
-	best := 1
+	best := 4
+	bestScore := scores[4]
 	for s := 2; s <= maxStride; s++ {
-		if scores[s] > scores[best] {
+		if scores[s] > bestScore {
 			best = s
+			bestScore = scores[s]
 		}
 	}
 	return best
-}
-
-// priceOfBytes estimates the empirical literal bit cost (clamped to [4..6] bits/byte)
-// on a fast 4096-point sample so low-entropy text/code blocks reject noisy far 4-byte matches.
-func priceOfBytes(data []byte) int {
-	const sampleBits = 12
-	step := len(data) >> sampleBits
-	if step == 0 {
-		return 6
-	}
-	var count [256]uint32
-	for i := range 1 << sampleBits {
-		count[data[i*step]]++
-	}
-	var sum uint32
-	for _, c := range count {
-		if c == 0 {
-			continue
-		}
-		whole := log2Floor(c)
-		part := ((c << (16 - whole)) & 0xffff) >> 8
-		sum += c * (sampleBits*256 - ((whole << 8) | part) - ((part * (256 - part) * 88) >> 16))
-	}
-	p := int(((sum >> sampleBits) + 128) >> 8)
-	return min(6, max(4, p))
 }
 
 func ensureClearU32(buf *[]uint32, size int) []uint32 {
@@ -295,12 +378,22 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		return seqs
 	}
 
-	winEst := n + min(blockStart, 65536)
+	warmTarget := 65536
+	if effort == 2 {
+		warmTarget = 256 << 10
+	} else if effort >= 3 {
+		warmTarget = 512 << 10
+	}
+	winEst := n + min(blockStart, warmTarget)
 	bLen := bits.Len(uint(winEst))
 	h3Bits := uint(min(maxHash3Bits, max(10, bLen-1)))
 	h4Bits := uint(min(maxHash4Bits, max(10, bLen)))
 	h8Bits := uint(min(maxHash8Bits, max(10, bLen)))
-	cBits := uint(min(maxChainBits, max(11, bLen)))
+	chainCap := maxChainBits
+	if effort >= 3 {
+		chainCap = 22
+	}
+	cBits := uint(min(chainCap, max(11, bLen)))
 
 	h3 := ensureClearU32(&ws.h3, 1<<h3Bits)
 	head4 := ensureClearU32(&ws.head4, 1<<h4Bits)
@@ -331,7 +424,7 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 
 	limit := blockEnd - 8
 
-	warmStart := max(0, blockStart-min(65536, cSize/2))
+	warmStart := max(0, blockStart-min(warmTarget, cSize/2))
 	insert := func(absPos int) {
 		if absPos >= limit {
 			return
@@ -344,11 +437,22 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		head4[k4] = uint32(absPos + 1)
 		h8[hash8(u8)] = uint32(absPos + 1)
 	}
-	for p := warmStart; p < blockStart; p += 2 {
-		if effort == 1 {
-			p += 2
+	if effort >= 3 {
+		for p := warmStart; p < blockStart; p++ {
+			insert(p)
 		}
-		insert(p)
+	} else if effort == 2 {
+		denseStart := max(warmStart, blockStart-65536)
+		for p := warmStart; p < denseStart; p += 2 {
+			insert(p)
+		}
+		for p := denseStart; p < blockStart; p++ {
+			insert(p)
+		}
+	} else {
+		for p := warmStart; p < blockStart; p += 4 {
+			insert(p)
+		}
 	}
 
 	rep := [4]int{1, 4, 8, 16}
@@ -399,7 +503,7 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 
-		tryCand := func(cand1 uint32, minLen int) {
+		tryCand := func(cand1 uint32, minLen int, checkTail bool) {
 			if cand1 == 0 {
 				return
 			}
@@ -407,7 +511,7 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			if cand >= p || cand < 0 {
 				return
 			}
-			if bestLen >= 4 && p+bestLen < blockEnd && stream[cand+bestLen] != stream[p+bestLen] {
+			if checkTail && bestLen >= 4 && p+bestLen < blockEnd && stream[cand+bestLen] != stream[p+bestLen] {
 				return
 			}
 			if binary.LittleEndian.Uint32(stream[cand:]) != u4 {
@@ -428,8 +532,6 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 
-		tryCand(h8[hash8(u8)], 4)
-
 		minChainCand := max(0, p-(cSize-64))
 		cur := head4[hash4(u4)]
 		for steps := 0; cur != 0 && steps < maxChain; steps++ {
@@ -437,9 +539,9 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			if cand < minChainCand {
 				break
 			}
-			tryCand(cur, 4)
+			tryCand(cur, 4, true)
 			if bestLen >= 128 {
-				return
+				break
 			}
 			next := chain4[cand&cMask]
 			if next >= cur {
@@ -448,25 +550,66 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			cur = next
 		}
 
-		if far != nil && bestLen < 32 {
-			fIdx := uint32(hashFar8(u8)) & far.mask
-			slots := far.slots[fIdx]
-			for k := range 4 {
-				c1 := slots[k]
-				if c1 == 0 || int(c1-1) >= p {
-					continue
-				}
-				cand := int(c1 - 1)
-				if binary.LittleEndian.Uint64(stream[cand:]) == u8 {
-					ml := 8 + matchLenStream(stream, cand+8, p+8, blockEnd)
-					d := p - cand
-					distCost := int(log2Floor(uint32(d))) + 6
-					sc := ml*6 - distCost
-					if sc > bestScore {
-						bestLen = ml
-						bestDist = d
-						bestKind = 0
-						bestScore = sc
+		if bestLen < 128 {
+			if c8 := h8[hash8(u8)]; c8 != 0 {
+				d8 := p - int(c8-1)
+				tryCand(c8, 4, bestKind != 0 || d8 >= bestDist)
+			}
+		}
+
+		if far != nil && bestLen < 256 {
+			fh := hashFar8(u8)
+			if (fh & far.sampleMask) == 0 {
+				fIdx := uint32(fh >> far.shift)
+				lo := far.offs[fIdx]
+				hi := far.offs[fIdx+1]
+				if hi > lo {
+					end := hi
+					if end-lo > 8 {
+						l, r := lo, hi
+						for l < r {
+							mid := (l + r) >> 1
+							if far.positions[mid] < uint32(p) {
+								l = mid + 1
+							} else {
+								r = mid
+							}
+						}
+						end = l
+					} else {
+						for end > lo && far.positions[end-1] >= uint32(p) {
+							end--
+						}
+					}
+					maxProbes := 8
+					if effort >= 3 {
+						maxProbes = 16
+					}
+					checked := 0
+					for idx := end; idx > lo && checked < maxProbes; idx-- {
+						cand := int(far.positions[idx-1])
+						if binary.LittleEndian.Uint64(stream[cand:]) != u8 {
+							continue
+						}
+						checked++
+						ml := 8 + matchLenStream(stream, cand+8, p+8, blockEnd)
+						back := 0
+						maxBack := min(p-litStart, cand)
+						for back < maxBack && stream[cand-back-1] == stream[p-back-1] {
+							back++
+						}
+						d := p - cand
+						distCost := int(log2Floor(uint32(d))) + 6
+						sc := (ml+back)*6 - distCost
+						if sc > bestScore {
+							bestLen = ml
+							bestDist = d
+							bestKind = 0
+							bestScore = sc
+							if ml >= 256 {
+								break
+							}
+						}
 					}
 				}
 			}
@@ -612,7 +755,14 @@ func EncodeWindow(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Wo
 	}
 	block := stream[blockStart:blockEnd]
 	stride := chooseStride(block)
-	seqs := findSequencesStream(stream, blockStart, blockEnd, far, ws, effort)
+	var seqs []Sequence
+	if effort >= 3 {
+		seqs = findSequencesOptimal(stream, blockStart, blockEnd, far, ws, stride)
+	} else if effort == 2 {
+		seqs = findSequencesGuided(stream, blockStart, blockEnd, far, ws, stride)
+	} else {
+		seqs = findSequencesStream(stream, blockStart, blockEnd, far, ws, effort)
+	}
 
 	if cap(ws.pass1) < n {
 		ws.pass1 = make([]byte, n)

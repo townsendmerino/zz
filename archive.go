@@ -141,11 +141,11 @@ type cdcChunk struct {
 
 func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 	const (
-		minChunk = minCDCCopyLen
-		avgMask  = (1 << 9) - 1
-		maxChunk = 8192
+		minChunk  = 256
+		maxChunk  = 1024
+		cutThresh = uint64(1) << 56
 	)
-	out := make([]cdcChunk, 0, (end-start)/2500+4)
+	out := make([]cdcChunk, 0, (end-start)/512+4)
 	pos := start
 	for pos < end {
 		rem := end - pos
@@ -155,12 +155,15 @@ func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 		} else {
 			limit := min(end, pos+maxChunk)
 			var h uint64
-			i := (pos + minChunk + 3) &^ 3
+			warmStart := pos + minChunk - 64
+			for k := warmStart; k < pos+minChunk; k++ {
+				h = (h << 1) + gearTable[stream[k]]
+			}
 			cut = limit
-			for ; i+4 <= limit; i += 4 {
-				h = (h << 4) + gearTable[stream[i]] + gearTable[stream[i+1]] + gearTable[stream[i+2]] + gearTable[stream[i+3]]
-				if (h & avgMask) == 0 {
-					cut = i
+			for i := pos + minChunk; i < limit; i++ {
+				h = (h << 1) + gearTable[stream[i]]
+				if h < cutThresh {
+					cut = i + 1
 					break
 				}
 			}
@@ -181,7 +184,7 @@ func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyEx
 	if n < 8192 {
 		return stream, nil
 	}
-	const minChunk = minCDCCopyLen
+	const minChunk = 256
 
 	numShards := (n + cdcShardSize - 1) / cdcShardSize
 	shardChunks := make([][]cdcChunk, numShards)
@@ -235,62 +238,94 @@ func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyEx
 	}
 	spans := make([]liveSpan, 0, 64)
 	curLiveStart := 0
-	var liveSinceLast uint32
 	var savedBytes int
-	skipUntil := 0
 
 	for _, sc := range shardChunks {
 		for _, ck := range sc {
-			if ck.off < skipUntil {
-				if ck.off+ck.len <= skipUntil {
-					continue
-				}
-				tailLen := (ck.off + ck.len) - skipUntil
-				liveSinceLast += uint32(tailLen)
+			if ck.off < curLiveStart || ck.len < minChunk {
 				continue
 			}
-			if ck.len >= minChunk {
-				idx := ck.hash & tMask
-				matched := false
-				for probe := range 4 {
-					sl := &table[(idx+uint64(probe))&tMask]
-					if !sl.used {
-						*sl = chunkSlot{hash: ck.hash, off: uint64(ck.off), len: uint32(ck.len), used: true}
-						break
-					}
-					if sl.hash == ck.hash && int(sl.len) == ck.len &&
-						bytes.Equal(stream[sl.off:sl.off+uint64(sl.len)], stream[ck.off:ck.off+ck.len]) {
-						ext := ck.len
-						maxExt := n - ck.off
-						pOff := int(sl.off)
-						for ext+8 <= maxExt && pOff+ext+8 <= ck.off &&
-							binary.LittleEndian.Uint64(stream[pOff+ext:]) == binary.LittleEndian.Uint64(stream[ck.off+ext:]) {
-							ext += 8
-						}
-						if ck.off+ext < n {
-							ext &= ^3
-						}
-						if ck.off > curLiveStart {
-							spans = append(spans, liveSpan{start: curLiveStart, end: ck.off})
-						}
-						copies = append(copies, copyExtent{
-							liveBefore: liveSinceLast,
-							srcOffset:  sl.off,
-							length:     uint32(ext),
-						})
-						liveSinceLast = 0
-						savedBytes += ext
-						skipUntil = ck.off + ext
-						curLiveStart = skipUntil
-						matched = true
-						break
-					}
+			idx := ck.hash & tMask
+			bestLen := 0
+			bestDst := 0
+			bestSrc := 0
+			emptySlot := -1
+			for probe := range 8 {
+				slotIdx := int((idx + uint64(probe)) & tMask)
+				sl := &table[slotIdx]
+				if !sl.used {
+					emptySlot = slotIdx
+					break
 				}
-				if matched {
+				if sl.hash != ck.hash || int(sl.len) != ck.len {
 					continue
 				}
+				pOff := int(sl.off)
+				if !bytes.Equal(stream[pOff:pOff+ck.len], stream[ck.off:ck.off+ck.len]) {
+					continue
+				}
+				maxDist := ck.off - pOff
+				fwd := ck.len
+				maxFwd := min(n-ck.off, maxDist)
+				for fwd+8 <= maxFwd {
+					diff := binary.LittleEndian.Uint64(stream[pOff+fwd:]) ^ binary.LittleEndian.Uint64(stream[ck.off+fwd:])
+					if diff != 0 {
+						fwd += bits.TrailingZeros64(diff) >> 3
+						goto doneFwd
+					}
+					fwd += 8
+				}
+				for fwd < maxFwd && stream[pOff+fwd] == stream[ck.off+fwd] {
+					fwd++
+				}
+			doneFwd:
+				maxBack := min(ck.off-curLiveStart, min(pOff, maxDist-fwd))
+				back := 0
+				for back+8 <= maxBack {
+					diff := binary.LittleEndian.Uint64(stream[pOff-back-8:]) ^ binary.LittleEndian.Uint64(stream[ck.off-back-8:])
+					if diff != 0 {
+						back += bits.LeadingZeros64(diff) >> 3
+						goto doneBack
+					}
+					back += 8
+				}
+				for back < maxBack && stream[pOff-back-1] == stream[ck.off-back-1] {
+					back++
+				}
+			doneBack:
+				tot := back + fwd
+				if tot >= minCDCCopyLen && tot > bestLen {
+					bestLen = tot
+					bestDst = ck.off - back
+					bestSrc = pOff - back
+					if bestLen >= 16384 {
+						break
+					}
+				}
 			}
-			liveSinceLast += uint32(ck.len)
+
+			if bestLen >= minCDCCopyLen {
+				if bestDst+bestLen < n && bestLen >= minCDCCopyLen+4 {
+					bestLen &= ^3
+				}
+				if bestDst > curLiveStart {
+					spans = append(spans, liveSpan{start: curLiveStart, end: bestDst})
+				}
+				copies = append(copies, copyExtent{
+					liveBefore: uint32(bestDst - curLiveStart),
+					srcOffset:  uint64(bestSrc),
+					length:     uint32(bestLen),
+				})
+				savedBytes += bestLen
+				curLiveStart = bestDst + bestLen
+				continue
+			}
+
+			if emptySlot >= 0 {
+				table[emptySlot] = chunkSlot{hash: ck.hash, off: uint64(ck.off), len: uint32(ck.len), used: true}
+			} else {
+				table[(idx+7)&tMask] = chunkSlot{hash: ck.hash, off: uint64(ck.off), len: uint32(ck.len), used: true}
+			}
 		}
 	}
 
@@ -776,14 +811,6 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 	}
 
 	slices.SortFunc(fileItems, func(a, b pathItem) int {
-		ca, cb := fileCategoryOrder(a.rel), fileCategoryOrder(b.rel)
-		if ca != cb {
-			return cmp.Compare(ca, cb)
-		}
-		ea, eb := strings.ToLower(filepath.Ext(a.rel)), strings.ToLower(filepath.Ext(b.rel))
-		if ea != eb {
-			return cmp.Compare(ea, eb)
-		}
 		return cmp.Compare(a.rel, b.rel)
 	})
 
@@ -1209,6 +1236,132 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		}
 	}
 
+	if len(textOrder) > 1 {
+		type textKey struct {
+			cat  int
+			ext  string
+			dir  string
+			stem string
+			rel  string
+		}
+		keys := make([]textKey, len(files))
+		for _, i := range textOrder {
+			rel := cleanRel[i]
+			base := strings.ToLower(path.Base(rel))
+			ext := path.Ext(base)
+			stem := strings.TrimSuffix(strings.TrimSuffix(base, ext), "_test")
+			d := path.Dir(rel)
+			if d == "." {
+				d = ""
+			}
+			keys[i] = textKey{cat: fileCategoryOrder(rel), ext: ext, dir: strings.ToLower(d), stem: stem, rel: rel}
+		}
+		slices.SortFunc(textOrder, func(a, b int) int {
+			ka, kb := keys[a], keys[b]
+			if ka.cat != kb.cat {
+				return cmp.Compare(ka.cat, kb.cat)
+			}
+			if ka.ext != kb.ext {
+				return cmp.Compare(ka.ext, kb.ext)
+			}
+			if ka.dir != kb.dir {
+				return cmp.Compare(ka.dir, kb.dir)
+			}
+			if ka.stem != kb.stem {
+				return cmp.Compare(ka.stem, kb.stem)
+			}
+			return cmp.Compare(ka.rel, kb.rel)
+		})
+	}
+	if len(exeOrder) > 1 {
+		slices.SortFunc(exeOrder, func(a, b int) int {
+			ea := strings.ToLower(path.Ext(cleanRel[a]))
+			eb := strings.ToLower(path.Ext(cleanRel[b]))
+			if ea != eb {
+				return cmp.Compare(ea, eb)
+			}
+			if c := cmp.Compare(len(files[b].Data), len(files[a].Data)); c != 0 {
+				return c
+			}
+			return cmp.Compare(cleanRel[a], cleanRel[b])
+		})
+		if len(exeOrder) >= 3 && len(exeOrder) <= 256 {
+			// Greedy nearest-neighbor clustering on deterministic 64-slot MinHash sketches
+			// keeps executables sharing common libraries/runtime packages adjacent.
+			const sigN = 64
+			sigs := make([][sigN]uint64, len(exeOrder))
+			for idx, fi := range exeOrder {
+				data := files[fi].Data
+				if preFiltered[fi] != nil {
+					data = preFiltered[fi]
+				}
+				for s := range sigN {
+					sigs[idx][s] = math.MaxUint64
+				}
+				if len(data) >= 8 {
+					step := max(4, ((len(data)-8)/4096)&^3)
+					for off := 0; off+8 <= len(data); off += step {
+						v := binary.LittleEndian.Uint64(data[off:])
+						h := v * 0xBF58476D1CE4E5B9
+						h ^= h >> 31
+						h *= 0x94D049BB133111EB
+						h ^= h >> 31
+						slot := h & (sigN - 1)
+						if h < sigs[idx][slot] {
+							sigs[idx][slot] = h
+						}
+					}
+				}
+			}
+			used := make([]bool, len(exeOrder))
+			ordered := make([]int, 0, len(exeOrder))
+			cur := 0
+			used[0] = true
+			ordered = append(ordered, exeOrder[0])
+			for len(ordered) < len(exeOrder) {
+				bestJ := -1
+				bestSim := -1
+				for j := range exeOrder {
+					if used[j] {
+						continue
+					}
+					sim := 0
+					for s := range sigN {
+						if sigs[cur][s] != math.MaxUint64 && sigs[cur][s] == sigs[j][s] {
+							sim++
+						}
+					}
+					if sim > bestSim {
+						bestSim = sim
+						bestJ = j
+					}
+				}
+				used[bestJ] = true
+				ordered = append(ordered, exeOrder[bestJ])
+				cur = bestJ
+			}
+			exeOrder = ordered
+		}
+	}
+	if len(binOrder) > 1 {
+		slices.SortFunc(binOrder, func(a, b int) int {
+			ea := strings.ToLower(path.Ext(cleanRel[a]))
+			eb := strings.ToLower(path.Ext(cleanRel[b]))
+			if ea != eb {
+				return cmp.Compare(ea, eb)
+			}
+			ba := strings.ToLower(path.Base(cleanRel[a]))
+			bb := strings.ToLower(path.Base(cleanRel[b]))
+			if ba != bb {
+				return cmp.Compare(ba, bb)
+			}
+			if c := cmp.Compare(len(files[b].Data), len(files[a].Data)); c != 0 {
+				return c
+			}
+			return cmp.Compare(cleanRel[a], cleanRel[b])
+		})
+	}
+
 	var stream []byte
 	var exeStreamStart, exeStreamEnd int
 	var recipes []zipRecipe
@@ -1324,7 +1477,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		alreadyExeFilt bool
 	}
 	var rawBlocks []rawBlock
-	var textSample []byte
+	nTextBlocks := 0
 	for off := 0; off < len(live); {
 		end := min(len(live), off+blockSize)
 		if off < exeLiveStart && end > exeLiveStart {
@@ -1335,9 +1488,8 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		chunk := live[off:end]
 		inPreExe := (off >= exeLiveStart && end <= exeLiveEnd && exeLiveEnd > exeLiveStart)
 		txt := !inPreExe && isLikelyText(chunk)
-		if cfg.level >= LevelDefault && txt && len(textSample) < 4*1024*1024 {
-			take := min(len(chunk), 256*1024)
-			textSample = append(textSample, chunk[:take]...)
+		if txt {
+			nTextBlocks++
 		}
 		rawBlocks = append(rawBlocks, rawBlock{
 			idx:            len(rawBlocks),
@@ -1350,6 +1502,27 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		off = end
 	}
 
+	var textSample []byte
+	hasSmallText := false
+	for _, rb := range rawBlocks {
+		if rb.isText && len(rb.data) < 256*1024 {
+			hasSmallText = true
+			break
+		}
+	}
+	if cfg.level >= LevelDefault && hasSmallText && nTextBlocks > 0 {
+		const maxSample = 4 * 1024 * 1024
+		perBlock := min(256*1024, max(4096, maxSample/nTextBlocks))
+		for _, rb := range rawBlocks {
+			if !rb.isText || len(textSample) >= maxSample {
+				continue
+			}
+			take := min(len(rb.data), min(perBlock, maxSample-len(textSample)))
+			start := (len(rb.data) - take) / 2
+			textSample = append(textSample, rb.data[start:start+take]...)
+		}
+	}
+
 	var sharedDict *text.WordDict
 	var sharedDictBytes []byte
 	if cfg.level >= LevelDefault && len(textSample) >= 1024 {
@@ -1358,14 +1531,31 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 
 	var farIdx *lz.FarIndex
 	if cfg.level >= LevelDefault {
-		farIdx = lz.BuildFarIndex(live)
+		farIdx = lz.BuildFarIndexEffort(live, cfg.workers, cfg.level)
 	}
 
 	metas := make([]archBlockMeta, len(rawBlocks))
 	if len(rawBlocks) > 0 {
+		jobOrder := make([]int, len(rawBlocks))
+		for i := range jobOrder {
+			jobOrder[i] = i
+		}
+		slices.SortFunc(jobOrder, func(a, b int) int {
+			ra, rb := rawBlocks[a], rawBlocks[b]
+			if ra.isText != rb.isText {
+				if !ra.isText {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(len(rb.data), len(ra.data)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
 		jobCh := make(chan rawBlock, len(rawBlocks))
-		for _, rb := range rawBlocks {
-			jobCh <- rb
+		for _, idx := range jobOrder {
+			jobCh <- rawBlocks[idx]
 		}
 		close(jobCh)
 
@@ -1427,13 +1617,36 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 					if !rb.alreadyExeFilt && !rb.isText {
 						spans := exe.DetectSpans(chunk)
 						if len(spans) > 0 {
-							ws.filtBuf = append(ws.filtBuf[:0], chunk...)
-							exe.FilterForward(ws.filtBuf, spans)
-							comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
-							if len(comp) > 0 && len(comp) < len(chunk) {
-								bm.lane = laneExe
-								bm.spans = spans
-								bm.payload = comp
+							var spanBytes int
+							for _, sp := range spans {
+								spanBytes += int(sp.Size)
+							}
+							var bestPayload []byte
+							var bestLane uint8
+							var bestSpans []exe.CodeSpan
+							if spanBytes*3 >= len(chunk) {
+								ws.filtBuf = append(ws.filtBuf[:0], chunk...)
+								exe.FilterForward(ws.filtBuf, spans)
+								comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+								if len(comp) > 0 && len(comp) < len(chunk) {
+									bestPayload = comp
+									bestLane = laneExe
+									bestSpans = spans
+								}
+							}
+							if effort >= LevelBest || bestPayload == nil {
+								lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+								if len(lzComp) > 0 && len(lzComp) < len(chunk) &&
+									(bestPayload == nil || len(lzComp) <= len(bestPayload)+len(bestSpans)*8) {
+									bestPayload = lzComp
+									bestLane = laneGenericLZ
+									bestSpans = nil
+								}
+							}
+							if bestPayload != nil {
+								bm.lane = bestLane
+								bm.spans = bestSpans
+								bm.payload = bestPayload
 								metas[rb.idx] = bm
 								continue
 							}
@@ -1443,7 +1656,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 					if rb.isText && effort >= LevelDefault {
 						work := chunk
 						usedD := false
-						if sharedDict != nil {
+						if sharedDict != nil && len(chunk) < 256*1024 {
 							enc := sharedDict.Encode(chunk, nil)
 							if len(enc) < len(chunk) {
 								work = enc
@@ -1458,8 +1671,9 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							tSlice := work[mid-32768 : mid+32768]
 							tbwt := text.BWTEncode(tSlice, nil, &ws.bwtWS)
 							trun := runs.Encode(tbwt[20:], &ws.runWS)
-							tlz := lz.Encode(tSlice, &ws.lzWS, 1)
-							if len(tlz)*100 < len(trun)*102 {
+							cMid := len(chunk) / 2
+							tlz := lz.EncodeWindow(live, rb.liveStart+cMid-32768, rb.liveStart+cMid+32768, farIdx, &ws.lzWS, 1)
+							if uint64(len(tlz))*uint64(len(chunk))*100 < uint64(len(trun))*uint64(len(work))*86 {
 								tryBWT = false
 								tryStreamLZ = true
 							}
@@ -1470,27 +1684,43 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 						var bestUsedDict, bestUsedLZP bool
 						var bestMidLen, bestLzpLen uint32
 
-						if tryBWT && len(work) < (1<<24) {
-							bwtIn := work
+						runArchBWT := func(in []byte, useD, useLZP bool) {
+							bwtIn := in
 							usedL := false
-							if lzpOut, ok := text.LZPEncode(work, 48, nil, &ws.lzpWS); ok {
-								bwtIn = lzpOut
-								usedL = true
+							if useLZP {
+								if lzpOut, ok := text.LZPEncode(in, 48, nil, &ws.lzpWS); ok {
+									bwtIn = lzpOut
+									usedL = true
+								} else {
+									return
+								}
+							}
+							if len(bwtIn) >= (1 << 24) {
+								return
 							}
 							bwtOut := text.BWTEncode(bwtIn, nil, &ws.bwtWS)
 							runComp := runs.Encode(bwtOut[20:], &ws.runWS)
 							payload := make([]byte, 20+len(runComp))
 							copy(payload[:20], bwtOut[:20])
 							copy(payload[20:], runComp)
-							if len(payload) < len(chunk) {
+							if len(payload) < len(chunk) && (bestPayload == nil || len(payload) < len(bestPayload)) {
 								bestPayload = payload
 								bestLane = laneTextBWT
-								bestUsedDict = usedD
+								bestUsedDict = useD
 								bestUsedLZP = usedL
-								if usedD || usedL {
-									bestMidLen = uint32(len(work))
+								if useD || usedL {
+									bestMidLen = uint32(len(in))
+								} else {
+									bestMidLen = 0
 								}
 								bestLzpLen = uint32(len(bwtIn))
+							}
+						}
+
+						if tryBWT && len(work) < (1<<24) {
+							runArchBWT(work, usedD, true)
+							if bestPayload == nil || effort >= LevelBest {
+								runArchBWT(work, usedD, false)
 							}
 						}
 
@@ -1693,7 +1923,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		}
 	} else {
 		lws := lz.AcquireWorkspace()
-		lComp := lz.Encode(rawIndex, lws, 2)
+		lComp := lz.Encode(rawIndex, lws, cfg.level)
 		lz.ReleaseWorkspace(lws)
 		if len(lComp) > 0 && len(lComp) < len(rawIndex) {
 			idxStored = lComp
