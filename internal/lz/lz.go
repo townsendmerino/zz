@@ -76,23 +76,59 @@ func BuildFarIndexEffort(stream []byte, workers int, effort int) *FarIndex {
 	size := 1 << bBits
 	shift := 64 - bBits
 
-	const shardSize = 2 << 20
+	const (
+		shardSize = 2 << 20
+		numParts  = 8
+		partBits  = 3
+		subShift  = 14
+		subSize   = 1 << subShift
+		subMask   = subSize - 1
+	)
+	localBits := bBits - partBits
+	localSize := 1 << localBits
+	localMask := uint32(localSize - 1)
+
 	limit := n - 8
 	numShards := (limit + shardSize - 1) / shardSize
-	shardPos := make([][]uint32, numShards)
+
+	type farShard struct {
+		start   int
+		numSubs int
+		parts   [numParts][]uint32
+		subOffs [numParts][]uint32
+	}
+	shards := make([]farShard, numShards)
 
 	scanShard := func(s int) {
 		a := s * shardSize
 		b := min(limit, a+shardSize)
-		est := (b - a) / int(sampleMask+1)
-		out := make([]uint32, 0, est+est/8+16)
-		for pos := a; pos < b; pos++ {
-			h := hashFar8(binary.LittleEndian.Uint64(stream[pos:]))
-			if (h & sampleMask) == 0 {
-				out = append(out, uint32(pos))
+		numSubs := (b - a + subSize - 1) / subSize
+		estPart := (b-a)/(int(sampleMask+1)*numParts) + 32
+		sh := &shards[s]
+		sh.start = a
+		sh.numSubs = numSubs
+		for p := range numParts {
+			sh.parts[p] = make([]uint32, 0, estPart)
+			sh.subOffs[p] = make([]uint32, numSubs+1)
+		}
+		for sub := range numSubs {
+			subA := a + sub*subSize
+			subB := min(b, subA+subSize)
+			for p := range numParts {
+				sh.subOffs[p][sub] = uint32(len(sh.parts[p]))
+			}
+			for pos := subA; pos < subB; pos++ {
+				h := hashFar8(binary.LittleEndian.Uint64(stream[pos:]))
+				if (h & sampleMask) == 0 {
+					bkt := uint32(h >> shift)
+					p := bkt >> localBits
+					sh.parts[p] = append(sh.parts[p], ((bkt&localMask)<<subShift)|uint32(pos-subA))
+				}
 			}
 		}
-		shardPos[s] = out
+		for p := range numParts {
+			sh.subOffs[p][numSubs] = uint32(len(sh.parts[p]))
+		}
 	}
 
 	if numShards == 1 || workers <= 1 {
@@ -119,47 +155,128 @@ func BuildFarIndexEffort(stream []byte, workers int, effort int) *FarIndex {
 		wg.Wait()
 	}
 
-	rawCnt := make([]uint32, size)
-	for _, sp := range shardPos {
-		for _, pos := range sp {
-			h := hashFar8(binary.LittleEndian.Uint64(stream[pos:]))
-			rawCnt[h>>shift]++
+	var partRawCnt [numParts][]uint32
+	var partTotals [numParts]uint32
+	countPart := func(p int) {
+		cnt := make([]uint32, localSize)
+		for s := range shards {
+			for _, v := range shards[s].parts[p] {
+				cnt[v>>subShift]++
+			}
 		}
+		var tot uint32
+		for i := range localSize {
+			c := cnt[i]
+			if c > maxBucket {
+				c = maxBucket
+			}
+			tot += c
+		}
+		partRawCnt[p] = cnt
+		partTotals[p] = tot
+	}
+
+	if workers <= 1 {
+		for p := range numParts {
+			countPart(p)
+		}
+	} else {
+		var wg sync.WaitGroup
+		nW := min(workers, numParts)
+		ch := make(chan int, numParts)
+		for p := range numParts {
+			ch <- p
+		}
+		close(ch)
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				for p := range ch {
+					countPart(p)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var partBase [numParts]uint32
+	var total uint32
+	for p := range numParts {
+		partBase[p] = total
+		total += partTotals[p]
 	}
 
 	offs := make([]uint32, size+1)
-	var total uint32
-	for i := range size {
-		offs[i] = total
-		c := rawCnt[i]
-		if c > maxBucket {
-			c = maxBucket
-		}
-		total += c
-	}
 	offs[size] = total
-
 	positions := make([]uint32, total)
-	seen := make([]uint32, size)
-	written := make([]uint32, size)
-	for _, sp := range shardPos {
-		for _, pos := range sp {
-			b := uint32(hashFar8(binary.LittleEndian.Uint64(stream[pos:])) >> shift)
-			c := rawCnt[b]
-			if c <= maxBucket {
-				w := written[b]
-				positions[offs[b]+w] = pos
-				written[b] = w + 1
-				continue
+
+	scatterPart := func(p int) {
+		bStart := p << localBits
+		cnt := partRawCnt[p]
+		cur := partBase[p]
+		offSlice := offs[bStart : bStart+localSize]
+		for i := range localSize {
+			offSlice[i] = cur
+			c := cnt[i]
+			if c > maxBucket {
+				c = maxBucket
 			}
-			s := seen[b]
-			seen[b] = s + 1
-			w := written[b]
-			if w < maxBucket && uint64(s)*uint64(maxBucket) >= uint64(w)*uint64(c) {
-				positions[offs[b]+w] = pos
-				written[b] = w + 1
+			cur += c
+		}
+		seen := make([]uint32, localSize)
+		written := make([]uint32, localSize)
+		for s := range shards {
+			sh := &shards[s]
+			buf := sh.parts[p]
+			so := sh.subOffs[p]
+			for sub := range sh.numSubs {
+				subA := uint32(sh.start + sub*subSize)
+				endOff := so[sub+1]
+				for k := so[sub]; k < endOff; k++ {
+					v := buf[k]
+					lb := v >> subShift
+					pos := subA + (v & subMask)
+					c := cnt[lb]
+					w := written[lb]
+					if c <= maxBucket {
+						positions[offSlice[lb]+w] = pos
+						written[lb] = w + 1
+						continue
+					}
+					sn := seen[lb]
+					seen[lb] = sn + 1
+					if w < maxBucket && uint64(sn)*uint64(maxBucket) >= uint64(w)*uint64(c) {
+						positions[offSlice[lb]+w] = pos
+						written[lb] = w + 1
+					}
+				}
 			}
 		}
+	}
+
+	if workers <= 1 {
+		for p := range numParts {
+			scatterPart(p)
+		}
+	} else {
+		var wg sync.WaitGroup
+		nW := min(workers, numParts)
+		ch := make(chan int, numParts)
+		for p := range numParts {
+			ch <- p
+		}
+		close(ch)
+		wg.Add(nW)
+		for range nW {
+			go func() {
+				defer wg.Done()
+				for p := range ch {
+					scatterPart(p)
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	return &FarIndex{
@@ -240,6 +357,7 @@ type Workspace struct {
 	models LzModels
 	h3     []uint32
 	head4  []uint32
+	head4b []uint8
 	chain4 []uint32
 	h8     []uint32
 	pass1  []byte
@@ -265,6 +383,9 @@ func (ws *Workspace) Trim(maxBytes int) {
 		if cap(*u)*4 > maxBytes {
 			*u = nil
 		}
+	}
+	if cap(ws.head4b) > maxBytes {
+		ws.head4b = nil
 	}
 	if cap(ws.pass1) > maxBytes {
 		ws.pass1 = nil
@@ -327,6 +448,21 @@ func matchLenStream(stream []byte, a, b, endPos int) int {
 	return l
 }
 
+func backMatchLenStream(stream []byte, a, b, maxBack int) int {
+	back := 0
+	for back+8 <= maxBack {
+		diff := binary.LittleEndian.Uint64(stream[a-back-8:]) ^ binary.LittleEndian.Uint64(stream[b-back-8:])
+		if diff != 0 {
+			return back + (bits.LeadingZeros64(diff) >> 3)
+		}
+		back += 8
+	}
+	for back < maxBack && stream[a-back-1] == stream[b-back-1] {
+		back++
+	}
+	return back
+}
+
 func chooseStride(data []byte) int {
 	if len(data) < 128 {
 		return 4
@@ -362,6 +498,17 @@ func chooseStride(data []byte) int {
 func ensureClearU32(buf *[]uint32, size int) []uint32 {
 	if cap(*buf) < size {
 		*buf = make([]uint32, size)
+		return *buf
+	}
+	s := (*buf)[:size]
+	clear(s)
+	*buf = s
+	return s
+}
+
+func ensureClearU8(buf *[]uint8, size int) []uint8 {
+	if cap(*buf) < size {
+		*buf = make([]uint8, size)
 		return *buf
 	}
 	s := (*buf)[:size]
@@ -563,22 +710,25 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 				fIdx := uint32(fh >> far.shift)
 				lo := far.offs[fIdx]
 				hi := far.offs[fIdx+1]
-				if hi > lo {
+				if hi > lo && far.positions[lo] < uint32(p) {
 					end := hi
-					if end-lo > 8 {
-						l, r := lo, hi
-						for l < r {
-							mid := (l + r) >> 1
-							if far.positions[mid] < uint32(p) {
-								l = mid + 1
-							} else {
-								r = mid
+					if far.positions[hi-1] >= uint32(p) {
+						if hi-lo > 8 {
+							l, r := lo, hi
+							for l < r {
+								mid := (l + r) >> 1
+								if far.positions[mid] < uint32(p) {
+									l = mid + 1
+								} else {
+									r = mid
+								}
 							}
-						}
-						end = l
-					} else {
-						for end > lo && far.positions[end-1] >= uint32(p) {
+							end = l
+						} else {
 							end--
+							for end > lo && far.positions[end-1] >= uint32(p) {
+								end--
+							}
 						}
 					}
 					maxProbes := 8
@@ -593,11 +743,8 @@ func findSequencesStream(stream []byte, blockStart, blockEnd int, far *FarIndex,
 						}
 						checked++
 						ml := 8 + matchLenStream(stream, cand+8, p+8, blockEnd)
-						back := 0
 						maxBack := min(p-litStart, cand)
-						for back < maxBack && stream[cand-back-1] == stream[p-back-1] {
-							back++
-						}
+						back := backMatchLenStream(stream, cand, p, maxBack)
 						d := p - cand
 						distCost := int(log2Floor(uint32(d))) + 6
 						sc := (ml+back)*6 - distCost

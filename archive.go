@@ -145,6 +145,7 @@ func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 		maxChunk  = 1024
 		cutThresh = uint64(1) << 56
 	)
+	gt := &gearTable
 	out := make([]cdcChunk, 0, (end-start)/512+4)
 	pos := start
 	for pos < end {
@@ -155,18 +156,52 @@ func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 		} else {
 			limit := min(end, pos+maxChunk)
 			var h uint64
-			warmStart := pos + minChunk - 64
-			for k := warmStart; k < pos+minChunk; k++ {
-				h = (h << 1) + gearTable[stream[k]]
+			ws := stream[pos+minChunk-64 : pos+minChunk]
+			_ = ws[63]
+			for k := 0; k < 64; k += 8 {
+				u := binary.LittleEndian.Uint64(ws[k:])
+				h = (h << 1) + gt[byte(u)]
+				h = (h << 1) + gt[byte(u>>8)]
+				h = (h << 1) + gt[byte(u>>16)]
+				h = (h << 1) + gt[byte(u>>24)]
+				h = (h << 1) + gt[byte(u>>32)]
+				h = (h << 1) + gt[byte(u>>40)]
+				h = (h << 1) + gt[byte(u>>48)]
+				h = (h << 1) + gt[byte(u>>56)]
 			}
 			cut = limit
-			for i := pos + minChunk; i < limit; i++ {
-				h = (h << 1) + gearTable[stream[i]]
+			base := pos + minChunk
+			scan := stream[base:limit]
+			sLen := len(scan)
+			i := 0
+			for ; i+4 <= sLen; i += 4 {
+				u := binary.LittleEndian.Uint32(scan[i:])
+				h0 := (h << 1) + gt[byte(u)]
+				h1 := (h0 << 1) + gt[byte(u>>8)]
+				h2 := (h1 << 1) + gt[byte(u>>16)]
+				h3 := (h2 << 1) + gt[byte(u>>24)]
+				if ((h0>>56)*(h1>>56))*((h2>>56)*(h3>>56)) == 0 {
+					if h0 < cutThresh {
+						cut = base + i + 1
+					} else if h1 < cutThresh {
+						cut = base + i + 2
+					} else if h2 < cutThresh {
+						cut = base + i + 3
+					} else {
+						cut = base + i + 4
+					}
+					goto gotCut
+				}
+				h = h3
+			}
+			for ; i < sLen; i++ {
+				h = (h << 1) + gt[scan[i]]
 				if h < cutThresh {
-					cut = i + 1
+					cut = base + i + 1
 					break
 				}
 			}
+		gotCut:
 		}
 		cLen := cut - pos
 		var ch uint64
@@ -1142,6 +1177,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		path      string
 		mode      uint32
 		isDir     bool
+		isText    bool
 		modTime   time.Time
 		isCracked bool
 		streamOff uint64
@@ -1196,6 +1232,9 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							}
 						}
 					}
+					if !cracked[i].ok && len(entries[i].exeSpans) == 0 {
+						entries[i].isText = isLikelyText(files[i].Data)
+					}
 				}
 			}()
 		}
@@ -1229,7 +1268,7 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 		}
 		if len(entries[i].exeSpans) > 0 {
 			exeOrder = append(exeOrder, i)
-		} else if isLikelyText(f.Data) {
+		} else if entries[i].isText {
 			textOrder = append(textOrder, i)
 		} else {
 			binOrder = append(binOrder, i)
@@ -1721,6 +1760,13 @@ func packArchiveBytes(files []File, cfg config) ([]byte, error) {
 							runArchBWT(work, usedD, true)
 							if bestPayload == nil || effort >= LevelBest {
 								runArchBWT(work, usedD, false)
+							}
+						}
+
+						if tryStreamLZ && effort >= LevelBest && bestPayload != nil && len(chunk) >= probeMinBlock {
+							estBytes := lz.EstimateWindowBytes(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS)
+							if estBytes*100 > len(bestPayload)*129 {
+								tryStreamLZ = false
 							}
 						}
 

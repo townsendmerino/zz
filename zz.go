@@ -275,23 +275,38 @@ func (eb *encodedFrameBlock) metadataOverhead() int {
 	return ov
 }
 
+var textByteClass = func() [256]uint64 {
+	var t [256]uint64
+	for b := range 256 {
+		switch {
+		case b == 0:
+			t[b] = 1
+		case (b >= 32 && b < 127) || b == '\n' || b == '\r' || b == '\t' || b >= 128:
+			t[b] = 1 << 20
+		default:
+			t[b] = 1 << 40
+		}
+	}
+	return t
+}()
+
 func isLikelyText(sample []byte) bool {
 	if len(sample) == 0 {
 		return false
 	}
-	var printable, nul, weird, total int
+	var acc uint64
+	var total int
 	checkSlice := func(s []byte) {
-		for _, b := range s {
-			switch {
-			case b == 0:
-				nul++
-			case (b >= 32 && b < 127) || b == '\n' || b == '\r' || b == '\t' || b >= 128:
-				printable++
-			default:
-				weird++
-			}
+		n := len(s)
+		total += n
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			u := binary.LittleEndian.Uint32(s[i:])
+			acc += textByteClass[byte(u)] + textByteClass[byte(u>>8)] + textByteClass[byte(u>>16)] + textByteClass[byte(u>>24)]
 		}
-		total += len(s)
+		for ; i < n; i++ {
+			acc += textByteClass[s[i]]
+		}
 	}
 	if len(sample) <= 32768 {
 		checkSlice(sample)
@@ -302,6 +317,9 @@ func isLikelyText(sample []byte) bool {
 		checkSlice(sample[2*len(sample)/3 : 2*len(sample)/3+win])
 		checkSlice(sample[len(sample)-win:])
 	}
+	nul := int(acc & ((1 << 20) - 1))
+	printable := int((acc >> 20) & ((1 << 20) - 1))
+	weird := int(acc >> 40)
 	if nul == 0 && printable*100 >= total*94 {
 		return true
 	}
@@ -312,6 +330,26 @@ func isLikelyText(sample []byte) bool {
 }
 
 const maxEntropyFastQ16 = 521011 // 7.95 * 65536
+
+const (
+	probeWinBytes   = 32768
+	probeMinBlock   = 256 * 1024
+	probeTotalBytes = probeWinBytes * 3
+)
+
+func probeWindowOffsets(n int) [3]int {
+	q := n / 6
+	return [3]int{q - probeWinBytes/2, n/2 - probeWinBytes/2, n - q - probeWinBytes/2}
+}
+
+func sampleThreeWindows(src []byte, dst []byte) []byte {
+	offs := probeWindowOffsets(len(src))
+	dst = dst[:0]
+	for _, off := range offs {
+		dst = append(dst, src[off:off+probeWinBytes]...)
+	}
+	return dst
+}
 
 func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOnly bool) encodedFrameBlock {
 	var eb encodedFrameBlock
@@ -462,6 +500,22 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			runBWT(work, dictBytes, uint32(len(work)), true)
 			if bestPayload == nil || level >= LevelBest {
 				runBWT(work, dictBytes, uint32(len(work)), false)
+			}
+		}
+
+		if tryLZ && level >= LevelBest && bestPayload != nil && len(chunk) >= probeMinBlock {
+			bwtTotal := uint64(len(bestPayload) + len(bestDict))
+			ws.filtBuf = sampleThreeWindows(chunk, ws.filtBuf[:0])
+			lz1 := lz.Encode(ws.filtBuf, &ws.lzWS, 1)
+			est1 := uint64(len(lz1)) * uint64(len(chunk))
+			bwtScaled := bwtTotal * uint64(probeTotalBytes)
+			if est1*100 > bwtScaled*120 {
+				tryLZ = false
+			} else if est1*100 > bwtScaled*105 {
+				lz2 := lz.Encode(ws.filtBuf, &ws.lzWS, 2)
+				if uint64(len(lz2))*uint64(len(chunk))*100 > bwtScaled*106 {
+					tryLZ = false
+				}
 			}
 		}
 

@@ -6,11 +6,15 @@ import (
 )
 
 const (
-	optLimit    = 2048
-	optMaxMatch = 512
-	optCap      = optLimit + optMaxMatch + 8
-	optNiceLen  = 112
-	optInfPrice = uint32(1) << 30
+	optLimit     = 2048
+	optMaxMatch  = 512
+	optCap       = optLimit + optMaxMatch + 8
+	optNiceLen   = 112
+	optFastExit  = 112
+	optInfPrice  = uint32(1) << 30
+	chainRelBits = 25
+	chainRelMask = (1 << chainRelBits) - 1
+	chainTagMask = ^uint32(chainRelMask)
 )
 
 // log2FracQ4[k] = round(16 * log2(1 + k/64)) computed via pure integer binary squaring.
@@ -63,9 +67,8 @@ func probPriceQ4(cnt, tot uint32, minP, maxP uint16) uint16 {
 }
 
 type optNode struct {
-	price    uint32
-	dist     uint32
 	rep      [4]uint32
+	dist     uint32
 	back     uint16
 	splitLen uint16
 	litRun   uint16
@@ -89,6 +92,7 @@ type optPrices struct {
 	litLogP       [16]uint16
 	repOlderP     [2]uint16
 	matLenP       [5][4][16]uint16
+	matLenFullP   [5][4][65]uint16
 	matLogP       [2][16]uint16
 	distLowP      [4][4][16]uint16
 	distSlotP     [4][64]uint16
@@ -302,6 +306,13 @@ func (pr *optPrices) recompute(useOrder1 bool) {
 	for r := range 2 {
 		for i := range 16 {
 			pr.matLogP[r][i] = probPriceQ4(pr.matLogCnt[r][i], pr.matLogTot[r], 8, 112)
+		}
+	}
+	for k := range 5 {
+		for al := range 4 {
+			for l := minMatch; l <= 64; l++ {
+				pr.matLenFullP[k][al][l] = uint16(pr.matLenCost(uint8(k), al, uint32(l)))
+			}
 		}
 	}
 	var s2P [3][16]uint16
@@ -593,10 +604,16 @@ func (pr *optPrices) matLenCost(kind uint8, matAl int, ml uint32) uint32 {
 }
 
 func (pr *optPrices) matchCost(kind uint8, tokAl, matAl int, lh uint32, ml, dist uint32) uint32 {
+	var mlCost uint32
+	if ml <= 64 {
+		mlCost = uint32(pr.matLenFullP[kind][matAl][ml])
+	} else {
+		mlCost = pr.matLenCost(kind, matAl, ml)
+	}
 	if kind == 0 {
 		low4, slot, extraBits := distSlotAndExtra(dist)
 		lc := min(ml-minMatch, 3)
-		return uint32(pr.tokPrice[tokAl][lh][0]) + pr.matLenCost(0, matAl, ml) +
+		return uint32(pr.tokPrice[tokAl][lh][0]) + mlCost +
 			uint32(pr.distLowP[lc][matAl][low4]) + uint32(pr.distSlotP[lc][slot]) + (extraBits << 4)
 	}
 	mg := kind
@@ -605,7 +622,7 @@ func (pr *optPrices) matchCost(kind uint8, tokAl, matAl int, lh uint32, ml, dist
 		mg = 3
 		extra = uint32(pr.repOlderP[kind-3])
 	}
-	return uint32(pr.tokPrice[tokAl][lh][mg]) + extra + pr.matLenCost(kind, matAl, ml)
+	return uint32(pr.tokPrice[tokAl][lh][mg]) + extra + mlCost
 }
 
 func distSlotAndExtra(dist uint32) (low4, slot, extraBits uint32) {
@@ -634,6 +651,84 @@ func nextRepState(r [4]uint32, dist uint32, kind uint8) [4]uint32 {
 	}
 }
 
+// EstimateWindowBytes returns a fast approximate compressed byte length for stream[blockStart:blockEnd]
+// using effort-1 LZ matching and Q4 symbol prices without running the rANS entropy coder.
+func EstimateWindowBytes(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace) int {
+	n := blockEnd - blockStart
+	if n == 0 {
+		return 0
+	}
+	if ws == nil {
+		ws = AcquireWorkspace()
+		defer ReleaseWorkspace(ws)
+	}
+	block := stream[blockStart:blockEnd]
+	stride := chooseStride(block)
+	seqs := findSequencesStream(stream, blockStart, blockEnd, far, ws, 1)
+	if ws.prices == nil {
+		ws.prices = &optPrices{}
+	}
+	pr := ws.prices
+	pr.initFromBlock(block, false)
+
+	s := stream[:blockEnd]
+	rep := [4]uint32{1, 4, 8, 16}
+	pos := blockStart
+	var totalQ4 uint64
+	nextUpd := blockStart + 8192
+
+	for _, sq := range seqs {
+		if pos >= nextUpd {
+			pr.decayAndRecompute(false)
+			nextUpd = pos + 32768
+		}
+		tokAl := (pos - blockStart) & 3
+		litLen := int(sq.litLen)
+		lh := min(sq.litLen, 3)
+		if sq.litLen >= 3 {
+			totalQ4 += uint64(pr.litExtraCost(uint16(min(sq.litLen, 65535))))
+		}
+		r0 := int(rep[0])
+		expStart := blockStart + r0
+		abvStart := blockStart + stride
+		expP := pr.expMatchPrice
+		abvP := pr.abvMatchPrice
+		for range litLen {
+			b := s[pos]
+			lp := pr.litPrice[(pos-blockStart)&3][b]
+			if pos >= expStart {
+				exp := s[pos-r0]
+				if b == exp {
+					if expP < lp {
+						lp = expP
+					}
+				} else if (b>>4) == (exp>>4) && lp > 24 {
+					lp -= 8
+				}
+			}
+			if pos >= abvStart && b == s[pos-stride] {
+				if abvP < lp {
+					lp = abvP
+				}
+			}
+			totalQ4 += uint64(lp)
+			pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
+			pos++
+		}
+		matAl := (pos - blockStart) & 3
+		totalQ4 += uint64(pr.matchCost(uint8(sq.kind), tokAl, matAl, lh, sq.matLen, sq.dist))
+		pr.recordSeq(sq, pos-litLen-blockStart, pos-blockStart)
+		rep = nextRepState(rep, sq.dist, uint8(sq.kind))
+		pos += int(sq.matLen)
+	}
+	for pos < blockEnd {
+		b := s[pos]
+		totalQ4 += uint64(pr.litPrice[(pos-blockStart)&3][b])
+		pos++
+	}
+	return int((totalQ4 + 127) >> 7)
+}
+
 // findSequencesGuided runs a fast price-guided 2-step lazy + rep0-lookahead parser for LevelDefault (-2).
 func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, stride int) []Sequence {
 	n := blockEnd - blockStart
@@ -650,27 +745,33 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	winEst := n + min(blockStart, warmTarget)
 	bLen := bits.Len(uint(winEst))
 	h3Bits := uint(min(15, max(10, bLen-2)))
-	h4Bits := uint(min(17, max(10, bLen-1)))
+	h4Bits := uint(min(17, max(10, bLen-3)))
 	h8Bits := uint(min(16, max(10, bLen-2)))
-	cBits := uint(min(21, max(11, bLen)))
+
+	warmStart := max(0, blockStart-warmTarget)
+	if blockEnd-warmStart >= chainRelMask {
+		return findSequencesStream(stream, blockStart, blockEnd, far, ws, 2)
+	}
+
+	s := stream[:blockEnd]
+	base := warmStart
 
 	h3 := ensureClearU32(&ws.h3, 2<<h3Bits)
-	head4 := ensureClearU32(&ws.head4, 1<<h4Bits)
+	head4 := ensureClearU8(&ws.head4b, 1<<h4Bits)
 	h8 := ensureClearU32(&ws.h8, 2<<h8Bits)
-	cSize := 1 << cBits
-	cMask := cSize - 1
-	if cap(ws.chain4) < cSize {
-		ws.chain4 = make([]uint32, cSize)
+	bSize := 1 << (h4Bits + 4)
+	if cap(ws.chain4) < bSize {
+		ws.chain4 = make([]uint32, bSize)
 	} else {
-		ws.chain4 = ws.chain4[:cSize]
+		ws.chain4 = ws.chain4[:bSize]
 	}
-	chain4 := ws.chain4
+	bucket4 := ws.chain4
 
 	if ws.prices == nil {
 		ws.prices = &optPrices{}
 	}
 	pr := ws.prices
-	pr.initFromBlock(stream[blockStart:blockEnd], false)
+	pr.initFromBlock(s[blockStart:blockEnd], false)
 
 	h3Shift := 32 - h3Bits
 	h4Shift := 32 - h4Bits
@@ -681,21 +782,28 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		if absPos >= limit {
 			return
 		}
-		u4 := binary.LittleEndian.Uint32(stream[absPos:])
-		u8 := binary.LittleEndian.Uint64(stream[absPos:])
-		p1 := uint32(absPos + 1)
-		b3 := (((u4 & 0xFFFFFF) * 0x1E35A7BD) >> h3Shift) << 1
+		u4 := binary.LittleEndian.Uint32(s[absPos:])
+		u8 := binary.LittleEndian.Uint64(s[absPos:])
+		rel1 := uint32(absPos - base + 1)
+		h3Hash := (u4 & 0xFFFFFF) * 0x1E35A7BD
+		b3 := (h3Hash >> h3Shift) << 1
 		h3[b3+1] = h3[b3]
-		h3[b3] = p1
-		k4 := (u4 * 0x9E3779B1) >> h4Shift
-		chain4[absPos&cMask] = head4[k4]
-		head4[k4] = p1
-		b8 := uint32((u8*0xBF58476D1CE4E5B9)>>h8Shift) << 1
+		h3[b3] = (h3Hash << chainRelBits) | rel1
+		h4 := u4 * 0x9E3779B1
+		k4 := h4 >> h4Shift
+		cnt := head4[k4]
+		bucket4[(k4<<4)|uint32(cnt&15)] = (h4 << chainRelBits) | rel1
+		nextCnt := cnt + 1
+		if nextCnt >= 32 {
+			nextCnt = 16
+		}
+		head4[k4] = nextCnt
+		h8Hash := u8 * 0xBF58476D1CE4E5B9
+		b8 := uint32(h8Hash>>h8Shift) << 1
 		h8[b8+1] = h8[b8]
-		h8[b8] = p1
+		h8[b8] = (uint32(h8Hash) << chainRelBits) | rel1
 	}
 
-	warmStart := max(0, blockStart-min(warmTarget, cSize/2))
 	denseStart := max(warmStart, blockStart-65536)
 	for p := warmStart; p < denseStart; p += 2 {
 		insert(p)
@@ -704,52 +812,50 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		insert(p)
 	}
 
-	litCost := func(absPos int, rep0 uint32) int {
-		b := stream[absPos]
-		p := pr.litPrice[(absPos-blockStart)&3][b]
-		if absPos >= blockStart+int(rep0) {
-			exp := stream[absPos-int(rep0)]
-			if b == exp {
-				if pr.expMatchPrice < p {
-					p = pr.expMatchPrice
-				}
-			} else if (b>>4) == (exp>>4) && p > 24 {
-				p -= 8
-			}
-		}
-		if absPos >= blockStart+stride && b == stream[absPos-stride] {
-			if pr.abvMatchPrice < p {
-				p = pr.abvMatchPrice
-			}
-		}
-		return int(p)
-	}
-
-	// Lazy cumulative literal price cache: only filled when a match candidate exists.
 	var litPref [33]int
-	var litPrefLim int
-	var litPrefReady bool
-	ensureLitPref := func(p int, rep0 uint32) {
-		if litPrefReady {
-			return
-		}
-		litPrefReady = true
-		lim := min(32, blockEnd-p)
-		litPrefLim = lim
-		litPref[0] = 0
-		for k := range lim {
-			litPref[k+1] = litPref[k] + litCost(p+k, rep0)
-		}
-	}
+	var litPrefLim, litPrefMax, litP, litR0, litExpStart int
+	litAbvStart := blockStart + stride
 	litSumAt := func(ml int) int {
-		if ml <= litPrefLim {
+		need := ml
+		if need > litPrefMax {
+			need = litPrefMax
+		}
+		if need > litPrefLim {
+			expP := pr.expMatchPrice
+			abvP := pr.abvMatchPrice
+			acc := litPref[litPrefLim]
+			for k := litPrefLim; k < need; k++ {
+				ap := litP + k
+				b := s[ap]
+				lp := pr.litPrice[(ap-blockStart)&3][b]
+				if ap >= litExpStart {
+					exp := s[ap-litR0]
+					if b == exp {
+						if expP < lp {
+							lp = expP
+						}
+					} else if (b>>4) == (exp>>4) && lp > 24 {
+						lp -= 8
+					}
+				}
+				if ap >= litAbvStart && b == s[ap-stride] {
+					if abvP < lp {
+						lp = abvP
+					}
+				}
+				acc += int(lp)
+				litPref[k+1] = acc
+			}
+			litPrefLim = need
+		}
+		if ml <= litPrefMax {
 			return litPref[ml]
 		}
-		if litPrefLim == 0 {
+		if litPrefMax == 0 {
 			return ml * 88
 		}
-		avg := litPref[litPrefLim] / litPrefLim
-		return litPref[litPrefLim] + (ml-litPrefLim)*avg
+		avg := litPref[litPrefMax] / litPrefMax
+		return litPref[litPrefMax] + (ml-litPrefMax)*avg
 	}
 
 	rep := [4]uint32{1, 4, 8, 16}
@@ -763,26 +869,40 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		if p >= limit {
 			return 0, 0, 0, 0
 		}
-		u4 := binary.LittleEndian.Uint32(stream[p:])
-		u8 := binary.LittleEndian.Uint64(stream[p:])
+		u4 := binary.LittleEndian.Uint32(s[p:])
+		u8 := binary.LittleEndian.Uint64(s[p:])
+		rel1 := uint32(p - base + 1)
+		u3 := u4 & 0xFFFFFF
 
-		b3 := (((u4 & 0xFFFFFF) * 0x1E35A7BD) >> h3Shift) << 1
+		h3Hash := u3 * 0x1E35A7BD
+		b3 := (h3Hash >> h3Shift) << 1
+		tag3 := h3Hash << chainRelBits
 		c3a, c3b := h3[b3], h3[b3+1]
-		k4 := (u4 * 0x9E3779B1) >> h4Shift
-		cur := head4[k4]
-		b8 := uint32((u8*0xBF58476D1CE4E5B9)>>h8Shift) << 1
+
+		h4 := u4 * 0x9E3779B1
+		k4 := h4 >> h4Shift
+		tag4 := h4 << chainRelBits
+		cnt := head4[k4]
+		bOff := k4 << 4
+
+		h8Hash := u8 * 0xBF58476D1CE4E5B9
+		b8 := uint32(h8Hash>>h8Shift) << 1
+		tag8 := uint32(h8Hash) << chainRelBits
 		h8a, h8b := h8[b8], h8[b8+1]
+
 		if doInsert {
-			p1 := uint32(p + 1)
 			h3[b3+1] = c3a
-			h3[b3] = p1
-			chain4[p&cMask] = cur
-			head4[k4] = p1
+			h3[b3] = tag3 | rel1
 			h8[b8+1] = h8a
-			h8[b8] = p1
+			h8[b8] = tag8 | rel1
 		}
 
-		litPrefReady = false
+		litPrefLim = 0
+		litPrefMax = min(32, blockEnd-p)
+		litP = p
+		litR0 = int(curRep[0])
+		litExpStart = blockStart + litR0
+
 		lh := min(uint32(curLitRun), 3)
 		matAl := (p - blockStart) & 3
 		tokAl := (p - curLitRun - blockStart) & 3
@@ -791,9 +911,8 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			d := int(curRep[rIdx])
 			if d > 0 && p >= d {
 				cand := p - d
-				if stream[cand] == stream[p] && stream[cand+1] == stream[p+1] && stream[cand+2] == stream[p+2] {
-					ensureLitPref(p, curRep[0])
-					ml := 3 + matchLenStream(stream, cand+3, p+3, blockEnd)
+				if ((binary.LittleEndian.Uint32(s[cand:]) ^ u4) & 0xFFFFFF) == 0 {
+					ml := 3 + matchLenStream(s, cand+3, p+3, blockEnd)
 					kind := uint8(rIdx + 1)
 					gain := litSumAt(ml) - int(pr.matchCost(kind, tokAl, matAl, lh, uint32(ml), uint32(d)))
 					if gain > bestGain {
@@ -806,80 +925,125 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 		if bestLen >= 64 {
+			if doInsert {
+				bucket4[bOff|uint32(cnt&15)] = tag4 | rel1
+				nextCnt := cnt + 1
+				if nextCnt >= 32 {
+					nextCnt = 16
+				}
+				head4[k4] = nextCnt
+			}
 			return
 		}
 
-		for _, c3 := range [2]uint32{c3a, c3b} {
-			if c3 == 0 {
-				break
-			}
-			cand := int(c3 - 1)
-			d := p - cand
-			if d > 0 && d <= 16384 && (binary.LittleEndian.Uint32(stream[cand:])&0xFFFFFF) == (u4&0xFFFFFF) {
-				ensureLitPref(p, curRep[0])
-				ml := 3 + matchLenStream(stream, cand+3, p+3, blockEnd)
-				gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), uint32(d)))
-				if gain > bestGain {
-					bestLen = ml
-					bestDist = uint32(d)
-					bestKind = 0
-					bestGain = gain
+		c3Found := bestKind == 1 && bestLen >= 4
+		rel1m1 := rel1 - 1
+		if !c3Found {
+			if x := (c3a ^ tag3) - 1; x < rel1m1 {
+				if d := int(rel1m1 - x); d <= 16384 && (binary.LittleEndian.Uint32(s[p-d:])&0xFFFFFF) == u3 {
+					ml := 3 + matchLenStream(s, p-d+3, p+3, blockEnd)
+					gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), uint32(d)))
+					if gain > bestGain {
+						bestLen = ml
+						bestDist = uint32(d)
+						bestKind = 0
+						bestGain = gain
+					}
+					c3Found = true
 				}
-				break
+			}
+		}
+		if !c3Found {
+			if x := (c3b ^ tag3) - 1; x < rel1m1 {
+				if d2 := int(rel1m1 - x); d2 <= 16384 && (binary.LittleEndian.Uint32(s[p-d2:])&0xFFFFFF) == u3 {
+					ml := 3 + matchLenStream(s, p-d2+3, p+3, blockEnd)
+					gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), uint32(d2)))
+					if gain > bestGain {
+						bestLen = ml
+						bestDist = uint32(d2)
+						bestKind = 0
+						bestGain = gain
+					}
+				}
 			}
 		}
 
-		maxLenSeen := 3
-		minChainCand := max(0, p-(cSize-64))
-		for steps := 0; cur != 0 && steps < 18; steps++ {
-			cand := int(cur - 1)
-			if cand < minChainCand {
-				break
+		if cnt > 0 {
+			bkt := bucket4[bOff : bOff+16 : bOff+16]
+			_ = bkt[15]
+			maxLenSeen := 3
+			if bestKind == 1 && bestLen >= 4 && p+bestLen < blockEnd {
+				maxLenSeen = bestLen
 			}
-			if cand < p {
-				if maxLenSeen >= 4 && p+maxLenSeen < blockEnd && stream[cand+maxLenSeen] != stream[p+maxLenSeen] {
-					next := chain4[cand&cMask]
-					if next >= cur {
-						break
-					}
-					cur = next
-					continue
-				}
-				if binary.LittleEndian.Uint32(stream[cand:]) == u4 {
-					ensureLitPref(p, curRep[0])
-					ml := 4 + matchLenStream(stream, cand+4, p+4, blockEnd)
-					if ml > maxLenSeen {
-						maxLenSeen = ml
-						d := uint32(p - cand)
-						gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
-						if gain > bestGain {
-							bestLen = ml
-							bestDist = d
-							bestKind = 0
-							bestGain = gain
+			tailByte := s[p+maxLenSeen]
+			start := int((cnt - 1) & 15)
+			n1 := start + 1
+			n2 := 0
+			if cnt >= 16 {
+				n2 = 16 - n1
+			}
+			for i := start; i >= 0; i-- {
+				if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if s[cand+maxLenSeen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
+						ml := 4 + matchLenStream(s, cand+4, p+4, blockEnd)
+						if ml > maxLenSeen {
+							maxLenSeen = ml
+							d := uint32(p - cand)
+							gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
+							if gain > bestGain {
+								bestLen = ml
+								bestDist = d
+								bestKind = 0
+								bestGain = gain
+							}
+							if maxLenSeen >= 64 || p+maxLenSeen >= blockEnd {
+								n2 = 0
+								break
+							}
+							tailByte = s[p+maxLenSeen]
 						}
-						if maxLenSeen >= 64 {
-							break
+					}
+				}
+			}
+			for i := 15; i >= 16-n2; i-- {
+				if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if s[cand+maxLenSeen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
+						ml := 4 + matchLenStream(s, cand+4, p+4, blockEnd)
+						if ml > maxLenSeen {
+							maxLenSeen = ml
+							d := uint32(p - cand)
+							gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
+							if gain > bestGain {
+								bestLen = ml
+								bestDist = d
+								bestKind = 0
+								bestGain = gain
+							}
+							if maxLenSeen >= 64 || p+maxLenSeen >= blockEnd {
+								break
+							}
+							tailByte = s[p+maxLenSeen]
 						}
 					}
 				}
 			}
-			next := chain4[cand&cMask]
-			if next >= cur {
-				break
+		}
+		if doInsert {
+			bucket4[bOff|uint32(cnt&15)] = tag4 | rel1
+			nextCnt := cnt + 1
+			if nextCnt >= 32 {
+				nextCnt = 16
 			}
-			cur = next
+			head4[k4] = nextCnt
 		}
 
 		if bestLen < 64 {
-			for _, c8 := range [2]uint32{h8a, h8b} {
-				if c8 == 0 {
-					break
-				}
-				cand := int(c8 - 1)
-				if cand >= 0 && cand < p && binary.LittleEndian.Uint64(stream[cand:]) == u8 {
-					ensureLitPref(p, curRep[0])
-					ml := 8 + matchLenStream(stream, cand+8, p+8, blockEnd)
+			if x := (h8a ^ tag8) - 1; x < rel1m1 {
+				cand := base + int(x)
+				if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+					ml := 8 + matchLenStream(s, cand+8, p+8, blockEnd)
 					d := uint32(p - cand)
 					gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
 					if gain > bestGain {
@@ -887,8 +1051,21 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 						bestDist = d
 						bestKind = 0
 						bestGain = gain
-						if ml >= 64 {
-							break
+					}
+				}
+			}
+			if bestLen < 64 {
+				if x := (h8b ^ tag8) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+						ml := 8 + matchLenStream(s, cand+8, p+8, blockEnd)
+						d := uint32(p - cand)
+						gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
+						if gain > bestGain {
+							bestLen = ml
+							bestDist = d
+							bestKind = 0
+							bestGain = gain
 						}
 					}
 				}
@@ -901,41 +1078,40 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 				fIdx := uint32(fh >> far.shift)
 				lo := far.offs[fIdx]
 				hi := far.offs[fIdx+1]
-				if hi > lo {
+				if hi > lo && far.positions[lo] < uint32(p) {
 					end := hi
-					if end-lo > 8 {
-						l, r := lo, hi
-						for l < r {
-							mid := (l + r) >> 1
-							if far.positions[mid] < uint32(p) {
-								l = mid + 1
-							} else {
-								r = mid
+					if far.positions[hi-1] >= uint32(p) {
+						if hi-lo > 8 {
+							l, r := lo, hi
+							for l < r {
+								mid := (l + r) >> 1
+								if far.positions[mid] < uint32(p) {
+									l = mid + 1
+								} else {
+									r = mid
+								}
 							}
-						}
-						end = l
-					} else {
-						for end > lo && far.positions[end-1] >= uint32(p) {
+							end = l
+						} else {
 							end--
+							for end > lo && far.positions[end-1] >= uint32(p) {
+								end--
+							}
 						}
 					}
 					checked := 0
 					for idx := end; idx > lo && checked < 6; idx-- {
 						cand := int(far.positions[idx-1])
-						if binary.LittleEndian.Uint64(stream[cand:]) != u8 {
+						if binary.LittleEndian.Uint64(s[cand:]) != u8 {
 							continue
 						}
 						checked++
-						ensureLitPref(p, curRep[0])
-						ml := 8 + matchLenStream(stream, cand+8, p+8, blockEnd)
-						back := 0
+						ml := 8 + matchLenStream(s, cand+8, p+8, blockEnd)
 						maxBack := min(p-litStart, cand)
 						if maxBack > 64 {
 							maxBack = 64
 						}
-						for back < maxBack && stream[cand-back-1] == stream[p-back-1] {
-							back++
-						}
+						back := backMatchLenStream(s, cand, p, maxBack)
 						d := uint32(p - cand)
 						effML := ml + back
 						saved := litSumAt(ml) + back*80
@@ -963,20 +1139,38 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		if mid+4 > blockEnd || mid < d {
 			return 0
 		}
-		for g := 0; g <= 4; g++ {
-			p2 := mid + g
-			if p2+minMatch > blockEnd {
-				break
-			}
-			c2 := p2 - d
-			if stream[c2] == stream[p2] && stream[c2+1] == stream[p2+1] && stream[c2+2] == stream[p2+2] {
-				ml2 := 3 + matchLenStream(stream, c2+3, p2+3, min(blockEnd, p2+32))
-				saved := ml2 * 82
-				cost := int(pr.matchCost(1, (mid-blockStart)&3, (p2-blockStart)&3, min(uint32(g), 3), uint32(ml2), dist))
-				if saved > cost {
-					return saved - cost
+		maxG := min(4, blockEnd-mid-minMatch)
+		if maxG < 0 {
+			return 0
+		}
+		gFound := -1
+		if mid+8 <= blockEnd {
+			x0 := binary.LittleEndian.Uint64(s[mid:]) ^ binary.LittleEndian.Uint64(s[mid-d:])
+			for g := 0; g <= maxG; g++ {
+				if (x0 & 0xFFFFFF) == 0 {
+					gFound = g
+					break
 				}
-				return 0
+				x0 >>= 8
+			}
+		} else {
+			for g := 0; g <= maxG; g++ {
+				p2 := mid + g
+				c2 := p2 - d
+				if s[c2] == s[p2] && s[c2+1] == s[p2+1] && s[c2+2] == s[p2+2] {
+					gFound = g
+					break
+				}
+			}
+		}
+		if gFound >= 0 {
+			p2 := mid + gFound
+			c2 := p2 - d
+			ml2 := 3 + matchLenStream(s, c2+3, p2+3, min(blockEnd, p2+32))
+			saved := ml2 * 82
+			cost := int(pr.matchCost(1, (mid-blockStart)&3, (p2-blockStart)&3, min(uint32(gFound), 3), uint32(ml2), dist))
+			if saved > cost {
+				return saved - cost
 			}
 		}
 		return 0
@@ -995,36 +1189,48 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 
 		ml, dist, kind, gain := bestMatchAt(pos, rep, pos-litStart, true)
 		if ml == 0 || gain <= 8 {
-			pr.recordLiteral(stream, pos, blockStart, stride, rep[0], false)
+			pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
 			pos++
 			continue
 		}
 
+		insertedNext := false
 		if ml < 48 && pos+1 < limit {
 			g1 := gain + repBonus(pos, ml, dist)
-			ml2, dist2, kind2, gain2 := bestMatchAt(pos+1, rep, pos+1-litStart, false)
+			ins1 := ml <= 32
+			ml2, dist2, kind2, gain2 := bestMatchAt(pos+1, rep, pos+1-litStart, ins1)
+			insertedNext = ins1
 			if ml2 > 0 {
 				g2 := gain2 + repBonus(pos+1, ml2, dist2)
 				if g2 > g1+12 {
-					pr.recordLiteral(stream, pos, blockStart, stride, rep[0], false)
+					pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
 					pos++
-					insert(pos)
+					if !ins1 {
+						insert(pos)
+					}
 					ml, dist, kind, gain = ml2, dist2, kind2, gain2
 					g1 = g2
+					insertedNext = false
 					if ml < 48 && pos+1 < limit {
-						ml3, dist3, kind3, gain3 := bestMatchAt(pos+1, rep, pos+1-litStart, false)
+						ins2 := ml <= 32
+						ml3, dist3, kind3, gain3 := bestMatchAt(pos+1, rep, pos+1-litStart, ins2)
+						insertedNext = ins2
 						if ml3 > 0 && gain3+repBonus(pos+1, ml3, dist3) > g1+12 {
-							pr.recordLiteral(stream, pos, blockStart, stride, rep[0], false)
+							pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
 							pos++
-							insert(pos)
+							if !ins2 {
+								insert(pos)
+							}
 							ml, dist, kind = ml3, dist3, kind3
+							insertedNext = false
 						}
 					}
 				}
 			}
 		}
 
-		for pos > litStart && pos > int(dist) && stream[pos-1] == stream[pos-int(dist)-1] {
+		origPos := pos
+		for pos > litStart && pos > int(dist) && s[pos-1] == s[pos-int(dist)-1] {
 			pos--
 			ml++
 		}
@@ -1045,7 +1251,11 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		} else if ml > 32 {
 			step = 2
 		}
-		for k := 1; k < ml; k += step {
+		startK := 1
+		if insertedNext && step == 1 && pos == origPos {
+			startK = 2
+		}
+		for k := startK; k < ml; k += step {
 			insert(pos + k)
 		}
 		pos += ml
@@ -1060,8 +1270,8 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 // prices and 1..8-byte gap rep[0] bridging for LevelBest (-3).
 func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, stride int) []Sequence {
 	n := blockEnd - blockStart
-	if cap(ws.seqs) < n/10 {
-		ws.seqs = make([]Sequence, 0, n/10+64)
+	if cap(ws.seqs) < n/7 {
+		ws.seqs = make([]Sequence, 0, n/7+64)
 	}
 	seqs := ws.seqs[:0]
 	if n < 16 {
@@ -1073,21 +1283,27 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 	winEst := n + min(blockStart, warmTarget)
 	bLen := bits.Len(uint(winEst))
 	h3Bits := uint(min(15, max(10, bLen-2)))
-	h4Bits := uint(min(17, max(10, bLen-1)))
+	h4Bits := uint(min(17, max(10, bLen-4)))
 	h8Bits := uint(min(16, max(10, bLen-2)))
-	cBits := uint(min(21, max(11, bLen)))
+
+	warmStart := max(0, blockStart-warmTarget)
+	if blockEnd-warmStart >= chainRelMask {
+		return findSequencesStream(stream, blockStart, blockEnd, far, ws, 3)
+	}
+
+	s := stream[:blockEnd]
+	base := warmStart
 
 	h3 := ensureClearU32(&ws.h3, 2<<h3Bits)
-	head4 := ensureClearU32(&ws.head4, 1<<h4Bits)
+	head4 := ensureClearU8(&ws.head4b, 1<<h4Bits)
 	h8 := ensureClearU32(&ws.h8, 4<<h8Bits)
-	cSize := 1 << cBits
-	cMask := cSize - 1
-	if cap(ws.chain4) < cSize {
-		ws.chain4 = make([]uint32, cSize)
+	bSize := 1 << (h4Bits + 5)
+	if cap(ws.chain4) < bSize {
+		ws.chain4 = make([]uint32, bSize)
 	} else {
-		ws.chain4 = ws.chain4[:cSize]
+		ws.chain4 = ws.chain4[:bSize]
 	}
-	chain4 := ws.chain4
+	bucket4 := ws.chain4
 
 	if cap(ws.opt) < optCap {
 		ws.opt = make([]optNode, optCap)
@@ -1095,12 +1311,13 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		ws.opt = ws.opt[:optCap]
 	}
 	opt := ws.opt
+	var optPrice [optCap]uint32
 
 	if ws.prices == nil {
 		ws.prices = &optPrices{}
 	}
 	pr := ws.prices
-	pr.initFromBlock(stream[blockStart:blockEnd], true)
+	pr.initFromBlock(s[blockStart:blockEnd], true)
 
 	h3Shift := 32 - h3Bits
 	h4Shift := 32 - h4Bits
@@ -1112,20 +1329,28 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		if absPos >= limit {
 			return
 		}
-		u4 := binary.LittleEndian.Uint32(stream[absPos:])
-		u8 := binary.LittleEndian.Uint64(stream[absPos:])
-		p1 := uint32(absPos + 1)
-		b3 := (((u4 & 0xFFFFFF) * 0x1E35A7BD) >> h3Shift) << 1
+		u4 := binary.LittleEndian.Uint32(s[absPos:])
+		u8 := binary.LittleEndian.Uint64(s[absPos:])
+		rel1 := uint32(absPos - base + 1)
+		h3Hash := (u4 & 0xFFFFFF) * 0x1E35A7BD
+		b3 := (h3Hash >> h3Shift) << 1
 		h3[b3+1] = h3[b3]
-		h3[b3] = p1
-		k4 := (u4 * 0x9E3779B1) >> h4Shift
-		chain4[absPos&cMask] = head4[k4]
-		head4[k4] = p1
-		b8 := uint32((u8*0xBF58476D1CE4E5B9)>>h8Shift) << 2
+		h3[b3] = (h3Hash << chainRelBits) | rel1
+		h4 := u4 * 0x9E3779B1
+		k4 := h4 >> h4Shift
+		cnt := head4[k4]
+		bucket4[(k4<<5)|uint32(cnt&31)] = (h4 << chainRelBits) | rel1
+		nextCnt := cnt + 1
+		if nextCnt >= 64 {
+			nextCnt = 32
+		}
+		head4[k4] = nextCnt
+		h8Hash := u8 * 0xBF58476D1CE4E5B9
+		b8 := uint32(h8Hash>>h8Shift) << 2
 		h8[b8+3] = h8[b8+2]
 		h8[b8+2] = h8[b8+1]
 		h8[b8+1] = h8[b8]
-		h8[b8] = p1
+		h8[b8] = (uint32(h8Hash) << chainRelBits) | rel1
 	}
 
 	insertRange := func(from, to int) {
@@ -1143,7 +1368,6 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		}
 	}
 
-	warmStart := max(0, blockStart-min(warmTarget, cSize/2))
 	for p := warmStart; p < blockStart; p++ {
 		insertOnly(p)
 	}
@@ -1154,42 +1378,55 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		if p >= limit {
 			return 0, 0, 0, 0
 		}
-		u4 := binary.LittleEndian.Uint32(stream[p:])
-		u8 := binary.LittleEndian.Uint64(stream[p:])
-		p1 := uint32(p + 1)
+		u4 := binary.LittleEndian.Uint32(s[p:])
+		u8 := binary.LittleEndian.Uint64(s[p:])
+		rel1 := uint32(p - base + 1)
+		u3 := u4 & 0xFFFFFF
 
-		b3 := (((u4 & 0xFFFFFF) * 0x1E35A7BD) >> h3Shift) << 1
+		h3Hash := u3 * 0x1E35A7BD
+		b3 := (h3Hash >> h3Shift) << 1
+		tag3 := h3Hash << chainRelBits
 		c3a, c3b := h3[b3], h3[b3+1]
 		h3[b3+1] = c3a
-		h3[b3] = p1
+		h3[b3] = tag3 | rel1
 
-		k4 := (u4 * 0x9E3779B1) >> h4Shift
-		cur := head4[k4]
-		chain4[p&cMask] = cur
-		head4[k4] = p1
+		h4 := u4 * 0x9E3779B1
+		k4 := h4 >> h4Shift
+		tag4 := h4 << chainRelBits
+		cnt := head4[k4]
+		bOff := k4 << 5
 
-		b8 := uint32((u8*0xBF58476D1CE4E5B9)>>h8Shift) << 2
+		h8Hash := u8 * 0xBF58476D1CE4E5B9
+		b8 := uint32(h8Hash>>h8Shift) << 2
+		tag8 := uint32(h8Hash) << chainRelBits
 		h8a, h8b, h8c, h8d := h8[b8], h8[b8+1], h8[b8+2], h8[b8+3]
 		h8[b8+3] = h8c
 		h8[b8+2] = h8b
 		h8[b8+1] = h8a
-		h8[b8] = p1
+		h8[b8] = tag8 | rel1
 
 		if !doSearch || maxML < minMatch {
+			bucket4[bOff|uint32(cnt&31)] = tag4 | rel1
+			nextCnt := cnt + 1
+			if nextCnt >= 64 {
+				nextCnt = 32
+			}
+			head4[k4] = nextCnt
 			return 0, 0, 0, 0
 		}
 		mEnd := min(blockEnd, p+maxML)
+		stopLen := min(optNiceLen, maxML)
+		rel1m1 := rel1 - 1
 
-		if c3a != 0 {
-			cand := int(c3a - 1)
-			d := p - cand
-			if d > 0 && d <= 16384 && (binary.LittleEndian.Uint32(stream[cand:])&0xFFFFFF) == (u4&0xFFFFFF) {
+		if x := (c3a ^ tag3) - 1; x < rel1m1 {
+			if d := int(rel1m1 - x); d <= 16384 && (binary.LittleEndian.Uint32(s[p-d:])&0xFFFFFF) == u3 {
 				matchBuf[0] = optMatch{length: 3, dist: uint32(d)}
 				nMatch = 1
-			} else if c3b != 0 {
-				cand2 := int(c3b - 1)
-				d2 := p - cand2
-				if d2 > 0 && d2 <= 16384 && (binary.LittleEndian.Uint32(stream[cand2:])&0xFFFFFF) == (u4&0xFFFFFF) {
+			}
+		}
+		if nMatch == 0 {
+			if x := (c3b ^ tag3) - 1; x < rel1m1 {
+				if d2 := int(rel1m1 - x); d2 <= 16384 && (binary.LittleEndian.Uint32(s[p-d2:])&0xFFFFFF) == u3 {
 					matchBuf[0] = optMatch{length: 3, dist: uint32(d2)}
 					nMatch = 1
 				}
@@ -1197,118 +1434,196 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		}
 
 		bestLen := 3
-		effLimit := chainLimit
-		minChainCand := max(0, p-(cSize-64))
-		for steps := 0; cur != 0 && steps < effLimit; steps++ {
-			cand := int(cur - 1)
-			if cand < minChainCand {
-				break
+		if cnt > 0 && bestLen < stopLen {
+			avail := int(cnt)
+			if avail > 32 {
+				avail = 32
 			}
-			if bestLen >= 4 && p+bestLen < mEnd && stream[cand+bestLen] != stream[p+bestLen] {
-				next := chain4[cand&cMask]
-				if next >= cur {
-					break
+			effLimit := min(avail, chainLimit)
+			bkt := bucket4[bOff : bOff+32 : bOff+32]
+			_ = bkt[31]
+			tailByte := s[p+3]
+			start := int((cnt - 1) & 31)
+			n1 := min(start+1, effLimit)
+			stop1 := start - n1 + 1
+			steps := 0
+			for i := start; i >= stop1; i-- {
+				if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if s[cand+bestLen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
+						ml := 4 + matchLenStream(s, cand+4, p+4, mEnd)
+						if ml > bestLen {
+							d := uint32(p - cand)
+							if nMatch < len(matchBuf) {
+								matchBuf[nMatch] = optMatch{length: uint32(ml), dist: d}
+								nMatch++
+							}
+							bestLen = ml
+							if bestLen >= stopLen {
+								effLimit = 0
+								break
+							}
+							tailByte = s[p+bestLen]
+							if bestLen >= 32 && effLimit > steps+8 {
+								effLimit = steps + 8
+								stop1 = max(stop1, start-effLimit+1)
+							} else if bestLen >= 16 && effLimit > steps+16 {
+								effLimit = steps + 16
+								stop1 = max(stop1, start-effLimit+1)
+							}
+						}
+					}
 				}
-				cur = next
-				continue
+				steps++
 			}
-			if binary.LittleEndian.Uint32(stream[cand:]) == u4 {
-				ml := 4 + matchLenStream(stream, cand+4, p+4, mEnd)
-				if ml > bestLen {
-					d := uint32(p - cand)
-					if nMatch < len(matchBuf) {
-						matchBuf[nMatch] = optMatch{length: uint32(ml), dist: d}
-						nMatch++
+			if steps < effLimit {
+				rem := effLimit - steps
+				stop2 := 32 - rem
+				for i := 31; i >= stop2; i-- {
+					if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
+						cand := base + int(x)
+						if s[cand+bestLen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
+							ml := 4 + matchLenStream(s, cand+4, p+4, mEnd)
+							if ml > bestLen {
+								d := uint32(p - cand)
+								if nMatch < len(matchBuf) {
+									matchBuf[nMatch] = optMatch{length: uint32(ml), dist: d}
+									nMatch++
+								}
+								bestLen = ml
+								if bestLen >= stopLen {
+									break
+								}
+								tailByte = s[p+bestLen]
+								if bestLen >= 32 && effLimit > steps+8 {
+									effLimit = steps + 8
+									stop2 = max(stop2, i-(effLimit-steps-1))
+								} else if bestLen >= 16 && effLimit > steps+16 {
+									effLimit = steps + 16
+									stop2 = max(stop2, i-(effLimit-steps-1))
+								}
+							}
+						}
 					}
-					bestLen = ml
-					if bestLen >= optNiceLen || bestLen >= maxML {
-						break
-					}
-					if bestLen >= 32 && effLimit > steps+10 {
-						effLimit = steps + 10
-					} else if bestLen >= 16 && effLimit > steps+20 {
-						effLimit = steps + 20
-					}
+					steps++
 				}
 			}
-			next := chain4[cand&cMask]
-			if next >= cur {
-				break
-			}
-			cur = next
 		}
+		bucket4[bOff|uint32(cnt&31)] = tag4 | rel1
+		nextCnt := cnt + 1
+		if nextCnt >= 64 {
+			nextCnt = 32
+		}
+		head4[k4] = nextCnt
 
-		if bestLen < optNiceLen && bestLen < maxML {
-			h8arr := [4]uint32{h8a, h8b, h8c, h8d}
-			for k := range 4 {
-				c8 := h8arr[k]
-				if c8 == 0 {
-					break
-				}
-				cand := int(c8 - 1)
-				if cand >= 0 && cand < p && binary.LittleEndian.Uint64(stream[cand:]) == u8 {
-					ml := 8 + matchLenStream(stream, cand+8, p+8, mEnd)
+		if bestLen < stopLen {
+			if x := (h8a ^ tag8) - 1; x < rel1m1 {
+				cand := base + int(x)
+				if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+					ml := 8 + matchLenStream(s, cand+8, p+8, mEnd)
 					if ml > bestLen {
 						if nMatch < len(matchBuf) {
 							matchBuf[nMatch] = optMatch{length: uint32(ml), dist: uint32(p - cand)}
 							nMatch++
 						}
 						bestLen = ml
-						if bestLen >= optNiceLen || bestLen >= maxML {
-							break
+					}
+				}
+			}
+			if bestLen < stopLen {
+				if x := (h8b ^ tag8) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+						ml := 8 + matchLenStream(s, cand+8, p+8, mEnd)
+						if ml > bestLen {
+							if nMatch < len(matchBuf) {
+								matchBuf[nMatch] = optMatch{length: uint32(ml), dist: uint32(p - cand)}
+								nMatch++
+							}
+							bestLen = ml
+						}
+					}
+				}
+			}
+			if bestLen < stopLen {
+				if x := (h8c ^ tag8) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+						ml := 8 + matchLenStream(s, cand+8, p+8, mEnd)
+						if ml > bestLen {
+							if nMatch < len(matchBuf) {
+								matchBuf[nMatch] = optMatch{length: uint32(ml), dist: uint32(p - cand)}
+								nMatch++
+							}
+							bestLen = ml
+						}
+					}
+				}
+			}
+			if bestLen < stopLen {
+				if x := (h8d ^ tag8) - 1; x < rel1m1 {
+					cand := base + int(x)
+					if binary.LittleEndian.Uint64(s[cand:]) == u8 {
+						ml := 8 + matchLenStream(s, cand+8, p+8, mEnd)
+						if ml > bestLen {
+							if nMatch < len(matchBuf) {
+								matchBuf[nMatch] = optMatch{length: uint32(ml), dist: uint32(p - cand)}
+								nMatch++
+							}
+							bestLen = ml
 						}
 					}
 				}
 			}
 		}
 
-		if far != nil && bestLen < optNiceLen && bestLen < maxML {
+		if far != nil && bestLen < stopLen {
 			fh := hashFar8(u8)
 			if (fh & far.sampleMask) == 0 {
 				fIdx := uint32(fh >> far.shift)
 				lo := far.offs[fIdx]
 				hi := far.offs[fIdx+1]
-				if hi > lo {
+				if hi > lo && far.positions[lo] < uint32(p) {
 					end := hi
-					if end-lo > 8 {
-						l, r := lo, hi
-						for l < r {
-							mid := (l + r) >> 1
-							if far.positions[mid] < uint32(p) {
-								l = mid + 1
-							} else {
-								r = mid
+					if far.positions[hi-1] >= uint32(p) {
+						if hi-lo > 8 {
+							l, r := lo, hi
+							for l < r {
+								mid := (l + r) >> 1
+								if far.positions[mid] < uint32(p) {
+									l = mid + 1
+								} else {
+									r = mid
+								}
 							}
-						}
-						end = l
-					} else {
-						for end > lo && far.positions[end-1] >= uint32(p) {
+							end = l
+						} else {
 							end--
+							for end > lo && far.positions[end-1] >= uint32(p) {
+								end--
+							}
 						}
 					}
 					checked := 0
 					bestFarEff := bestLen
 					for idx := end; idx > lo && checked < 12; idx-- {
 						cand := int(far.positions[idx-1])
-						if binary.LittleEndian.Uint64(stream[cand:]) != u8 {
+						if binary.LittleEndian.Uint64(s[cand:]) != u8 {
 							continue
 						}
 						checked++
-						ml := 8 + matchLenStream(stream, cand+8, p+8, mEnd)
-						back := 0
+						ml := 8 + matchLenStream(s, cand+8, p+8, mEnd)
 						maxBack := min(p-blockStart, cand)
 						if maxBack > 64 {
 							maxBack = 64
 						}
-						for back < maxBack && stream[cand-back-1] == stream[p-back-1] {
-							back++
-						}
+						back := backMatchLenStream(s, cand, p, maxBack)
 						if ml+back > bestFarEff {
 							bestFarEff = ml + back
 							farDist = uint32(p - cand)
 							farFwd = ml
 							farBack = back
-							if ml >= optNiceLen || ml >= maxML {
+							if ml >= stopLen {
 								break
 							}
 						}
@@ -1321,34 +1636,6 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 			}
 		}
 		return nMatch, farDist, farFwd, farBack
-	}
-
-	litCost := func(absPos int, rep0 uint32) uint32 {
-		b := stream[absPos]
-		p := pr.litPrice[(absPos-blockStart)&3][b]
-		if absPos > blockStart {
-			bef := stream[absPos-1]
-			p1 := uint16(pr.befHiP[bef][b>>4]) + uint16(pr.befLoP[(b&0xF0)|(bef>>4)][b&15])
-			if p1 < p {
-				p = (p + p1) >> 1
-			}
-		}
-		if absPos >= blockStart+int(rep0) {
-			exp := stream[absPos-int(rep0)]
-			if b == exp {
-				if pr.expMatchPrice < p {
-					p = pr.expMatchPrice
-				}
-			} else if (b>>4) == (exp>>4) && p > 24 {
-				p -= 8
-			}
-		}
-		if absPos >= blockStart+stride && b == stream[absPos-stride] {
-			if pr.abvMatchPrice < p {
-				p = pr.abvMatchPrice
-			}
-		}
-		return uint32(p)
 	}
 
 	var backtrackBuf [optCap]uint16
@@ -1386,7 +1673,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				seqs = append(seqs, seq1)
 				pr.recordSeq(seq1, litStart-blockStart, absMatch1-blockStart)
 				for k := range g {
-					pr.recordLiteral(stream, absMatch1+ml1+k, blockStart, stride, nd.dist, true)
+					pr.recordLiteral(s, absMatch1+ml1+k, blockStart, stride, nd.dist, true)
 				}
 				absMatch2 := absMatch1 + ml1 + g
 				seq2 := Sequence{
@@ -1399,7 +1686,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				pr.recordSeq(seq2, (absMatch1+ml1)-blockStart, absMatch2-blockStart)
 				litStart = absMatch1 + step
 			} else if step == 1 {
-				pr.recordLiteral(stream, chunkStart+curPos, blockStart, stride, opt[curPos].rep[0], true)
+				pr.recordLiteral(s, chunkStart+curPos, blockStart, stride, opt[curPos].rep[0], true)
 			} else {
 				absMatch := chunkStart + curPos
 				seq := Sequence{
@@ -1433,12 +1720,13 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		var fastLen int
 		var fastDist uint32
 		var fastKind uint8
+		u4Chunk := binary.LittleEndian.Uint32(s[chunkStart:])
 		for rIdx := range 4 {
 			d := int(rep[rIdx])
 			if chunkStart >= d {
 				cand := chunkStart - d
-				if stream[cand] == stream[chunkStart] && stream[cand+1] == stream[chunkStart+1] && stream[cand+2] == stream[chunkStart+2] {
-					ml := 3 + matchLenStream(stream, cand+3, chunkStart+3, blockEnd)
+				if ((binary.LittleEndian.Uint32(s[cand:]) ^ u4Chunk) & 0xFFFFFF) == 0 {
+					ml := 3 + matchLenStream(s, cand+3, chunkStart+3, blockEnd)
 					if ml > fastLen {
 						fastLen = ml
 						fastDist = uint32(d)
@@ -1447,7 +1735,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				}
 			}
 		}
-		if fastLen >= optNiceLen {
+		if fastLen >= optFastExit {
 			seq := Sequence{
 				litLen: uint32(chunkStart - litStart),
 				matLen: uint32(fastLen),
@@ -1464,12 +1752,12 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		}
 
 		nM0, farD0, farFwd0, farBack0 := findAndInsert(chunkStart, blockEnd-chunkStart, 48, true)
-		if nM0 > 0 && int(matchBuf[nM0-1].length) >= optNiceLen {
+		if nM0 > 0 && int(matchBuf[nM0-1].length) >= optFastExit {
 			m := matchBuf[nM0-1]
 			ml := int(m.length)
 			dist := m.dist
 			pos := chunkStart
-			for pos > litStart && pos > int(dist) && stream[pos-1] == stream[pos-int(dist)-1] {
+			for pos > litStart && pos > int(dist) && s[pos-1] == s[pos-int(dist)-1] {
 				pos--
 				ml++
 			}
@@ -1490,13 +1778,13 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		}
 
 		initLitRun := uint16(min(chunkStart-litStart, 65535))
+		optPrice[0] = 0
+		optPrice[1] = optInfPrice
 		opt[0] = optNode{
-			price:  0,
 			back:   0,
 			litRun: initLitRun,
 			rep:    rep,
 		}
-		opt[1].price = optInfPrice
 		end := 0
 
 		// tryGapRep0 bridges 1..8 byte mismatches (e.g., ARM64 BL or ADRP+ADD pairs) via rep[0].
@@ -1510,39 +1798,96 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 			if maxG < 1 {
 				return
 			}
-			for g := 1; g <= maxG; g++ {
-				p2 := absMid + g
-				c2 := p2 - d
-				if stream[c2] == stream[p2] && stream[c2+1] == stream[p2+1] && stream[c2+2] == stream[p2+2] {
-					remMax := min(blockEnd-p2, maxStep-ml1-g)
-					ml2 := 3 + matchLenStream(stream, c2+3, p2+3, p2+remMax)
-					totL := ml1 + g + ml2
-					target := cur + totL
-					for end < target {
-						end++
-						opt[end].price = optInfPrice
+			gFound := 0
+			if absMid+11 <= blockEnd {
+				x0 := binary.LittleEndian.Uint64(s[absMid+1:]) ^ binary.LittleEndian.Uint64(s[absMid+1-d:])
+				z := (x0 | (x0 >> 8) | (x0 >> 16)) | 0xFFFF000000000000
+				if m := (z - 0x0101010101010101) &^ z & 0x8080808080808080; m != 0 {
+					g := (bits.TrailingZeros64(m) >> 3) + 1
+					if g <= maxG {
+						gFound = g
 					}
-					var gapLitPrice uint32
-					for k := range g {
-						gapLitPrice += litCost(absMid+k, dist)
+				} else if maxG > 6 {
+					x1 := binary.LittleEndian.Uint32(s[absMid+7:]) ^ binary.LittleEndian.Uint32(s[absMid+7-d:])
+					if (x1 & 0xFFFFFF) == 0 {
+						gFound = 7
+					} else if maxG >= 8 && (x1>>8) == 0 {
+						gFound = 8
 					}
-					lh2 := min(g, 3)
-					tokAl2 := (absMid - blockStart) & 3
-					matAl2 := (p2 - blockStart) & 3
-					cPrice := match1Price + gapLitPrice + pr.litExtraCost(uint16(g)) + uint32(pr.tokPrice[tokAl2][lh2][1]) + pr.matLenCost(1, matAl2, uint32(ml2))
-					if cPrice < opt[target].price {
-						opt[target] = optNode{
-							price:    cPrice,
-							dist:     dist,
-							rep:      nRep,
-							back:     uint16(totL),
-							splitLen: uint16(ml1),
-							litRun:   0,
-							kind:     kind,
-							gap:      uint8(g),
+				}
+			} else {
+				for g := 1; g <= maxG; g++ {
+					p2 := absMid + g
+					c2 := p2 - d
+					if s[c2] == s[p2] && s[c2+1] == s[p2+1] && s[c2+2] == s[p2+2] {
+						gFound = g
+						break
+					}
+				}
+			}
+			if gFound == 0 {
+				return
+			}
+			p2 := absMid + gFound
+			c2 := p2 - d
+			remMax := min(blockEnd-p2, maxStep-ml1-gFound)
+			ml2 := 3 + matchLenStream(s, c2+3, p2+3, p2+remMax)
+			totL := ml1 + gFound + ml2
+			target := cur + totL
+			for end < target {
+				end++
+				optPrice[end] = optInfPrice
+			}
+			var gapLitPrice uint32
+			expStart := blockStart + d
+			abvStart := blockStart + stride
+			expP := pr.expMatchPrice
+			abvP := pr.abvMatchPrice
+			for k := range gFound {
+				ap := absMid + k
+				b := s[ap]
+				lp := pr.litPrice[(ap-blockStart)&3][b]
+				if ap >= expStart {
+					exp := s[ap-d]
+					if b == exp {
+						if expP < lp {
+							lp = expP
 						}
+					} else if (b>>4) == (exp>>4) && lp > 24 {
+						lp -= 8
 					}
-					break
+				}
+				if ap >= abvStart && b == s[ap-stride] {
+					if abvP < lp {
+						lp = abvP
+					}
+				}
+				gapLitPrice += uint32(lp)
+			}
+			var gapExtra uint32
+			if gFound >= 3 {
+				gapExtra = uint32(pr.litExtraP[gFound-3])
+			}
+			lh2 := min(gFound, 3)
+			tokAl2 := (absMid - blockStart) & 3
+			matAl2 := (p2 - blockStart) & 3
+			var ml2Cost uint32
+			if ml2 <= 64 {
+				ml2Cost = uint32(pr.matLenFullP[1][matAl2][ml2])
+			} else {
+				ml2Cost = pr.matLenCost(1, matAl2, uint32(ml2))
+			}
+			cPrice := match1Price + gapLitPrice + gapExtra + uint32(pr.tokPrice[tokAl2][lh2][1]) + ml2Cost
+			if cPrice < optPrice[target] {
+				optPrice[target] = cPrice
+				opt[target] = optNode{
+					dist:     dist,
+					rep:      nRep,
+					back:     uint16(totL),
+					splitLen: uint16(ml1),
+					litRun:   0,
+					kind:     kind,
+					gap:      uint8(gFound),
 				}
 			}
 		}
@@ -1551,8 +1896,8 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 		fastExited := false
 		for {
 			absPos := chunkStart + cur
-			node := opt[cur]
-			if node.price == optInfPrice {
+			nodePrice := optPrice[cur]
+			if nodePrice == optInfPrice {
 				if cur > 0 {
 					insertOnly(absPos)
 				}
@@ -1562,6 +1907,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				}
 				continue
 			}
+			node := opt[cur]
 
 			maxStep := min(blockEnd-absPos, optCap-1-cur)
 			if cur >= optLimit {
@@ -1575,7 +1921,31 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 			if nextLR < 65535 {
 				nextLR++
 			}
-			litStep := litCost(absPos, node.rep[0])
+			bCur := s[absPos]
+			lpCur := pr.litPrice[(absPos-blockStart)&3][bCur]
+			if absPos > blockStart {
+				bef := s[absPos-1]
+				p1 := uint16(pr.befHiP[bef][bCur>>4]) + uint16(pr.befLoP[(bCur&0xF0)|(bef>>4)][bCur&15])
+				if p1 < lpCur {
+					lpCur = (lpCur + p1) >> 1
+				}
+			}
+			if r0 := int(node.rep[0]); absPos >= blockStart+r0 {
+				exp := s[absPos-r0]
+				if bCur == exp {
+					if pr.expMatchPrice < lpCur {
+						lpCur = pr.expMatchPrice
+					}
+				} else if (bCur>>4) == (exp>>4) && lpCur > 24 {
+					lpCur -= 8
+				}
+			}
+			if absPos >= blockStart+stride && bCur == s[absPos-stride] {
+				if pr.abvMatchPrice < lpCur {
+					lpCur = pr.abvMatchPrice
+				}
+			}
+			litStep := uint32(lpCur)
 			if nextLR >= 3 {
 				cNew := pr.litExtraCost(nextLR)
 				cOld := pr.litExtraCost(node.litRun)
@@ -1585,11 +1955,11 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 			}
 			if cur+1 > end {
 				end = cur + 1
-				opt[end].price = optInfPrice
+				optPrice[end] = optInfPrice
 			}
-			if lp := node.price + litStep; lp < opt[cur+1].price {
+			if lp := nodePrice + litStep; lp < optPrice[cur+1] {
+				optPrice[cur+1] = lp
 				opt[cur+1] = optNode{
-					price:  lp,
 					rep:    node.rep,
 					back:   1,
 					litRun: nextLR,
@@ -1601,15 +1971,16 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				matAl := (absPos - blockStart) & 3
 				tokAl := (absPos - int(node.litRun) - blockStart) & 3
 				bestRepML := 0
+				u4Cur := binary.LittleEndian.Uint32(s[absPos:])
 
 				for rIdx := range 4 {
 					d := int(node.rep[rIdx])
 					if d > 0 && absPos >= d {
 						cand := absPos - d
-						if stream[cand] == stream[absPos] && stream[cand+1] == stream[absPos+1] && stream[cand+2] == stream[absPos+2] {
-							fullML := 3 + matchLenStream(stream, cand+3, absPos+3, blockEnd)
+						if ((binary.LittleEndian.Uint32(s[cand:]) ^ u4Cur) & 0xFFFFFF) == 0 {
+							fullML := 3 + matchLenStream(s, cand+3, absPos+3, blockEnd)
 							kind := uint8(rIdx + 1)
-							if cur > 0 && fullML >= optNiceLen && cur+fullML > end+32 {
+							if cur > 0 && fullML >= optFastExit && cur+fullML > end+24 {
 								flushPrefix(cur)
 								seq := Sequence{
 									litLen: uint32(absPos - litStart),
@@ -1631,31 +2002,41 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 								bestRepML = ml
 							}
 							mg := kind
-							var base uint32
+							var baseC uint32
 							if mg >= 3 {
 								mg = 3
-								base = uint32(pr.repOlderP[kind-3])
+								baseC = uint32(pr.repOlderP[kind-3])
 							}
-							base += uint32(pr.tokPrice[tokAl][lh][mg])
+							baseP := nodePrice + baseC + uint32(pr.tokPrice[tokAl][lh][mg])
 							nRep := nextRepState(node.rep, uint32(d), kind)
 							for end < cur+ml {
 								end++
-								opt[end].price = optInfPrice
+								optPrice[end] = optInfPrice
 							}
+							mlTab := &pr.matLenFullP[kind][matAl]
 							lim := min(ml, 24)
 							for l := 3; l <= lim; l++ {
-								cPrice := node.price + base + pr.matLenCost(kind, matAl, uint32(l))
-								if cPrice < opt[cur+l].price {
-									opt[cur+l] = optNode{price: cPrice, dist: uint32(d), rep: nRep, back: uint16(l), kind: kind}
+								cPrice := baseP + uint32(mlTab[l])
+								if cPrice < optPrice[cur+l] {
+									optPrice[cur+l] = cPrice
+									opt[cur+l] = optNode{dist: uint32(d), rep: nRep, back: uint16(l), kind: kind}
 								}
 							}
+							var endPrice uint32
 							if ml > lim {
-								cPrice := node.price + base + pr.matLenCost(kind, matAl, uint32(ml))
-								if cPrice < opt[cur+ml].price {
-									opt[cur+ml] = optNode{price: cPrice, dist: uint32(d), rep: nRep, back: uint16(ml), kind: kind}
+								if ml <= 64 {
+									endPrice = baseP + uint32(mlTab[ml])
+								} else {
+									endPrice = baseP + pr.matLenCost(kind, matAl, uint32(ml))
 								}
+								if endPrice < optPrice[cur+ml] {
+									optPrice[cur+ml] = endPrice
+									opt[cur+ml] = optNode{dist: uint32(d), rep: nRep, back: uint16(ml), kind: kind}
+								}
+							} else {
+								endPrice = baseP + uint32(mlTab[ml])
 							}
-							tryGapRep0(cur, absPos, maxStep, ml, node.price+base+pr.matLenCost(kind, matAl, uint32(ml)), uint32(d), kind, nRep)
+							tryGapRep0(cur, absPos, maxStep, ml, endPrice, uint32(d), kind, nRep)
 						}
 					}
 				}
@@ -1671,7 +2052,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				} else if bestRepML >= 64 {
 					insertOnly(absPos)
 				} else {
-					chLim := 48
+					chLim := 32
 					if bestRepML >= 20 {
 						chLim = 20
 					}
@@ -1679,14 +2060,14 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 				}
 
 				if bestRepML < 64 {
-					if cur > 0 && nM > 0 && int(matchBuf[nM-1].length) >= optNiceLen {
+					if cur > 0 && nM > 0 && int(matchBuf[nM-1].length) >= optFastExit {
 						m := matchBuf[nM-1]
 						d := int(m.dist)
 						fullML := int(m.length)
 						if absPos+fullML < blockEnd {
-							fullML += matchLenStream(stream, absPos-d+fullML, absPos+fullML, blockEnd)
+							fullML += matchLenStream(s, absPos-d+fullML, absPos+fullML, blockEnd)
 						}
-						if cur+fullML > end+32 {
+						if cur+fullML > end+24 {
 							flushPrefix(cur)
 							seq := Sequence{
 								litLen: uint32(absPos - litStart),
@@ -1705,7 +2086,8 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 						}
 					}
 
-					tokNew := uint32(pr.tokPrice[tokAl][lh][0])
+					baseNew := nodePrice + uint32(pr.tokPrice[tokAl][lh][0])
+					mlTab0 := &pr.matLenFullP[0][matAl]
 					prevLen := 2
 					for mi := range nM {
 						m := matchBuf[mi]
@@ -1715,34 +2097,58 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 						}
 						d := m.dist
 						low4, slot, extraBits := distSlotAndExtra(d)
-						extraCost := extraBits << 4
+						baseExtra := baseNew + (extraBits << 4)
 						nRep := nextRepState(node.rep, d, 0)
 						for end < cur+ml {
 							end++
-							opt[end].price = optInfPrice
+							optPrice[end] = optInfPrice
 						}
 						lStart := prevLen + 1
 						lim := min(ml, max(lStart+4, 24))
-						for l := lStart; l <= lim; l++ {
-							lc := min(uint32(l-minMatch), 3)
-							dCost := uint32(pr.distLowP[lc][matAl][low4]) + uint32(pr.distSlotP[lc][slot]) + extraCost
-							cPrice := node.price + tokNew + pr.matLenCost(0, matAl, uint32(l)) + dCost
-							if cPrice < opt[cur+l].price {
-								opt[cur+l] = optNode{price: cPrice, dist: d, rep: nRep, back: uint16(l), kind: 0}
-							}
-						}
 						var endPrice uint32
-						if ml > lim {
-							lc := uint32(3)
-							dCost := uint32(pr.distLowP[lc][matAl][low4]) + uint32(pr.distSlotP[lc][slot]) + extraCost
-							endPrice = node.price + tokNew + pr.matLenCost(0, matAl, uint32(ml)) + dCost
-							if endPrice < opt[cur+ml].price {
-								opt[cur+ml] = optNode{price: endPrice, dist: d, rep: nRep, back: uint16(ml), kind: 0}
+						shortEnd := min(lim, 5)
+						for l := lStart; l <= shortEnd; l++ {
+							lc := uint32(l - minMatch)
+							cPrice := baseExtra + uint32(pr.distLowP[lc][matAl][low4]) + uint32(pr.distSlotP[lc][slot]) + uint32(mlTab0[l])
+							if cPrice < optPrice[cur+l] {
+								optPrice[cur+l] = cPrice
+								opt[cur+l] = optNode{dist: d, rep: nRep, back: uint16(l), kind: 0}
 							}
-						} else {
-							lc := min(uint32(ml-minMatch), 3)
-							dCost := uint32(pr.distLowP[lc][matAl][low4]) + uint32(pr.distSlotP[lc][slot]) + extraCost
-							endPrice = node.price + tokNew + pr.matLenCost(0, matAl, uint32(ml)) + dCost
+							endPrice = cPrice
+						}
+						if lim >= 6 || ml > lim {
+							base3 := baseExtra + uint32(pr.distLowP[3][matAl][low4]) + uint32(pr.distSlotP[3][slot])
+							l6 := max(lStart, 6)
+							fastLim := min(lim, 64)
+							for l := l6; l <= fastLim; l++ {
+								cPrice := base3 + uint32(mlTab0[l])
+								if cPrice < optPrice[cur+l] {
+									optPrice[cur+l] = cPrice
+									opt[cur+l] = optNode{dist: d, rep: nRep, back: uint16(l), kind: 0}
+								}
+								endPrice = cPrice
+							}
+							for l := max(l6, 65); l <= lim; l++ {
+								cPrice := base3 + pr.matLenCost(0, matAl, uint32(l))
+								if cPrice < optPrice[cur+l] {
+									optPrice[cur+l] = cPrice
+									opt[cur+l] = optNode{dist: d, rep: nRep, back: uint16(l), kind: 0}
+								}
+								endPrice = cPrice
+							}
+							if ml > lim {
+								var mlCost uint32
+								if ml <= 64 {
+									mlCost = uint32(mlTab0[ml])
+								} else {
+									mlCost = pr.matLenCost(0, matAl, uint32(ml))
+								}
+								endPrice = base3 + mlCost
+								if endPrice < optPrice[cur+ml] {
+									optPrice[cur+ml] = endPrice
+									opt[cur+ml] = optNode{dist: d, rep: nRep, back: uint16(ml), kind: 0}
+								}
+							}
 						}
 						if ml >= 4 {
 							tryGapRep0(cur, absPos, maxStep, ml, endPrice, d, 0, nRep)
@@ -1755,7 +2161,7 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 						start := cur - bk
 						fwd := min(farFwd, maxStep)
 						fullLen := bk + fwd
-						if fullLen >= 8 && start < cur && opt[start].price < optInfPrice {
+						if fullLen >= 8 && start < cur && optPrice[start] < optInfPrice {
 							sNode := opt[start]
 							sAbs := chunkStart + start
 							sMatAl := (sAbs - blockStart) & 3
@@ -1764,14 +2170,21 @@ func findSequencesOptimal(stream []byte, blockStart, blockEnd int, far *FarIndex
 							low4, slot, extraBits := distSlotAndExtra(farD)
 							lc := min(uint32(fullLen-minMatch), 3)
 							dCost := uint32(pr.distLowP[lc][sMatAl][low4]) + uint32(pr.distSlotP[lc][slot]) + (extraBits << 4)
-							cPrice := sNode.price + uint32(pr.tokPrice[sTokAl][sLH][0]) + pr.matLenCost(0, sMatAl, uint32(fullLen)) + dCost
+							var mlCost uint32
+							if fullLen <= 64 {
+								mlCost = uint32(pr.matLenFullP[0][sMatAl][fullLen])
+							} else {
+								mlCost = pr.matLenCost(0, sMatAl, uint32(fullLen))
+							}
+							cPrice := optPrice[start] + uint32(pr.tokPrice[sTokAl][sLH][0]) + mlCost + dCost
 							nRep := nextRepState(sNode.rep, farD, 0)
 							for end < cur+fwd {
 								end++
-								opt[end].price = optInfPrice
+								optPrice[end] = optInfPrice
 							}
-							if cPrice < opt[cur+fwd].price {
-								opt[cur+fwd] = optNode{price: cPrice, dist: farD, rep: nRep, back: uint16(fullLen), kind: 0}
+							if cPrice < optPrice[cur+fwd] {
+								optPrice[cur+fwd] = cPrice
+								opt[cur+fwd] = optNode{dist: farD, rep: nRep, back: uint16(fullLen), kind: 0}
 							}
 							tryGapRep0(start, sAbs, maxStep+bk, fullLen, cPrice, farD, 0, nRep)
 						}
