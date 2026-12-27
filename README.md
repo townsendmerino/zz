@@ -25,6 +25,7 @@
   - [1. Multi-Dataset Overview (Disk-to-Disk)](#1-multi-dataset-overview-disk-to-disk)
   - [2. Pure-Go Library Peers (In-Memory API)](#2-pure-go-library-peers-in-memory-api-8-cores-goexperimentsimd)
   - [3. Standard CLI Compression Utilities (Disk-to-Disk)](#3-standard-cli-compression-utilities-disk-to-disk-8-cores)
+  - [4. Memory Footprint (Peak RSS)](#4-memory-footprint-peak-rss-8-cores)
 - [Documentation](#documentation)
 - [License](#license)
 
@@ -349,6 +350,26 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 | `tar + brotli -q 6` | 26.91 MB | 20.29% | 7.57s | 18 MB/s | 6.01s | 22 MB/s |
 | `tar + bzip2 -9` | 28.17 MB | 21.25% | 14.22s | 9 MB/s | 7.05s | 19 MB/s |
 | `tar + xz -6 -T0` | 23.43 MB | 17.67% | 9.89s | 13 MB/s | 5.83s | 23 MB/s |
+
+### 4. Memory Footprint (Peak RSS, 8 Cores)
+
+Measured via `/usr/bin/time -l` (`maximum resident set size`) on a **107.55 MiB** mixed corpus (`GOROOT/src/{net,crypto,cmd}` + `go` and `gofmt` ARM64 binaries, 8 worker threads; `zz --max-memory` enforces a configurable hard cap):
+
+| CLI Utility & Mode | Compressed (% of tar) | Compress Time | Compress Peak RSS | Decompress Time | Decompress Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| **`zz c -1`** (multi-file archive) | 21.95 MiB (20.41%) | **0.76s** | **310.0 MiB** | 1.59s | 218.4 MiB |
+| **`zz c -2`** (multi-file archive) | **15.83 MiB (14.71%)** | **1.70s** | **456.1 MiB** | 1.84s | 380.2 MiB |
+| **`zz c -3`** (multi-file archive) | **15.02 MiB (13.96%)** | **6.92s** | **791.5 MiB** | 1.94s | 411.6 MiB |
+| **`zz s -1`** (single stream) | 24.02 MiB (22.33%) | **0.10s** | **146.0 MiB** | 0.25s | **34.5 MiB** |
+| **`zz s -2`** (single stream) | 17.70 MiB (16.46%) | **0.83s** | **323.9 MiB** | 1.49s | **56.8 MiB** |
+| **`zz s -3`** (single stream) | 16.50 MiB (15.34%) | **4.34s** | **610.0 MiB** | 1.57s | **145.7 MiB** |
+| `7zz -mx=1` (archive) | 18.51 MiB (17.21%) | 0.85s | 57.5 MiB | 0.89s | 20.4 MiB |
+| `7zz -mx=5` (archive) | 15.05 MiB (13.99%) | 13.09s | 397.9 MiB | 1.31s | 110.3 MiB |
+| `7zz -mx=9` (archive) | 14.78 MiB (13.74%) | 16.16s | 790.4 MiB | 1.30s | 108.3 MiB |
+| `zstd -3 -T0` (stream) | 22.10 MiB (20.55%) | 0.08s | 119.7 MiB | 0.16s | 7.8 MiB |
+| `zstd -19 -T0` (stream) | 17.29 MiB (16.08%) | 9.74s | 455.0 MiB | 0.12s | 13.8 MiB |
+| `xz -6 -T0` (stream) | 16.21 MiB (15.07%) | 5.78s | 590.6 MiB | 0.27s | 166.1 MiB |
+| `xz -9 -T0` (stream) | 15.44 MiB (14.35%) | 25.03s | 797.9 MiB | 0.80s | 188.8 MiB |
 
 ---
 
