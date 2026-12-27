@@ -356,6 +356,7 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 
 - **Engineering Deep Dive:** [`docs/DEEP_DIVE.md`](docs/DEEP_DIVE.md) (*Go `archsimd` 16-lane rANS, cache-line XOR-tagged LZ buckets, and bit-exact `.zip` cracking*)
 - **Wire Format Specification:** [`docs/FORMAT.md`](docs/FORMAT.md) (`ZFRM\x00\x02` streams & `ZARC\x00\x02` multi-file archives)
+- **Stability Guarantees & Roadmap:** [`docs/ROADMAP.md`](docs/ROADMAP.md) (`v1.0` invariants, candidate `v1.x` lanes, and non-goals)
 - **Security Policy & Threat Model:** [`SECURITY.md`](SECURITY.md)
 - **Release Notes:** [`CHANGELOG.md`](CHANGELOG.md)
 - **API Reference:** [`pkg.go.dev/github.com/townsendmerino/zz`](https://pkg.go.dev/github.com/townsendmerino/zz)

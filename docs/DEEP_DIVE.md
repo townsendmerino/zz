@@ -155,5 +155,6 @@ GOEXPERIMENT=simd go run .
 ### Further Reading
 - **Overview, API & Full Benchmark Tables:** [`README.md`](../README.md)
 - **Wire Format Specification (`ZFRM\x00\x02` & `ZARC\x00\x02`):** [`docs/FORMAT.md`](FORMAT.md)
+- **Stability Guarantees & Roadmap:** [`docs/ROADMAP.md`](ROADMAP.md)
 - **Security Policy & Threat Model:** [`SECURITY.md`](../SECURITY.md)
 - **Go Package Reference:** [`pkg.go.dev/github.com/townsendmerino/zz`](https://pkg.go.dev/github.com/townsendmerino/zz)
