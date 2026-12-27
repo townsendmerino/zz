@@ -4,6 +4,21 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.2.0] - 2026-12-26
+
+100% wire-compatible compression ratio and throughput upgrade (`ZFRM\x00\x02` and `ZARC\x00\x02` unchanged).
+
+### Changed & Improved
+- **Compression Ratio (`archive.go`, `zz.go`, `internal/lz`):**
+  - **Byte-granular bidirectional FastCDC:** 1-byte rolling gear-hash chunking with 8-probe lookup and backward + forward duplicate span extension (`-1.57 MB` on `zz -1` ARM64 toolchain binaries; `3.4% -> 10.1%` dedup on `GOROOT/src`).
+  - **Solid archive ordering & binary MinHash clustering:** Directory-local `_test` stem pairing for source trees and deterministic 64-slot integer MinHash nearest-neighbor clustering for native executables.
+  - **Stratified CSR `FarIndex` & optimal LZ parsing (`internal/lz/optimal.go`):** Alignment-invariant Bresenham-stratified CSR `FarIndex` (up to `192 MiB`), `256–512 KiB` cross-block sliding warmup, pure-integer Q4 symbol pricing, price-guided `rep[0]` lookahead at `-2`, and chunked forward-DP optimal parsing (`optLimit=2048`) with `gap 1..8` `rep[0]` bridging and `8 MiB` blocks at `-3` — beating `7zz -mx=5 -mmt=on` on `GOROOT/src` (`22.10 MB` vs `22.43 MB`) and beating `flanglet/kanzi-go -l 6` in-memory (`11.90%` vs `12.32%`).
+  - **Adaptive `WordDict` gating:** Restricted `WordDict` token substitution to `<256 KiB` text blocks where dictionary pre-coding beats direct BWT+LZP+rANS (`-355 KB` and faster encode on `32 MB` Go source at `-2`).
+- **Throughput, Allocations, & SIMD (`internal/cdf`, `internal/lz`, `internal/quick`, `internal/runs`, `internal/text`, `internal/exe`, `internal/delta`):**
+  - **Branchless `RansReader` & fused `cdf` leaf kernels:** Integer-offset `RansReader.refill` (zero Go GC pointer write barriers), 4-step lazy scalar binary search (**+69% portable `-2` binary decode**), and fused ARM64 NEON & AMD64 AVX2 decode+adapt kernels (**+28–30% SIMD `-2` decode**).
+  - **Hardware `IndexByte` taint scanning & zero-copy segments:** Assembly `bytes.IndexByte` untainted-range detection in `lz.DecodeWindowBudget` (**+42% SIMD / +83% portable cross-block window decode**) and zero-copy segment slicing across `quick`, `lz`, and `runs`.
+  - **Branchless 64-bit 4-way `quick` Huffman & arena `WordDict`:** **+26–36% faster `-1` decode** (`3.19 GB/s` on 8 cores), single-`uint32` packed `BWTDecode` LF table, 8-byte SWAR `delta`/`exe` loops, and open-addressed arena `WordDict` cutting per-block dictionary heap allocations from **242,404 to 37** (and `3,169 to 31` on decode).
+
 ## [v0.1.1] - 2026-12-26
 
 ### Fixed
