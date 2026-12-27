@@ -17,7 +17,7 @@
   </filter>
 </defs>
 <rect x="0" y="0" width="1200" height="560" rx="16" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.5"/>
-<text x="34" y="40" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="20" font-weight="700">zz v0.2.0 — Pareto Frontier: Compression Ratio vs. Throughput</text>
+<text x="34" y="40" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="20" font-weight="700">zz — Pareto Frontier: Compression Ratio vs. Throughput</text>
 <text x="34" y="61" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12.5">Apple M1 Pro (8 cores, GOEXPERIMENT=simd) · Up &amp; Right (↗) = Smaller &amp; Faster</text>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif" font-size="12" font-weight="600">
   <rect x="784" y="43.5" width="32" height="3" rx="1.5" fill="url(#zzLine)"/>
