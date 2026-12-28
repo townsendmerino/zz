@@ -3,6 +3,7 @@ package cdf
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -23,9 +24,16 @@ func TestAMD64SIMDVEXPurity(t *testing.T) {
 	if err != nil {
 		t.Skip("go toolchain not on PATH")
 	}
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+	// Compile a dedicated test binary via `go test -c` because `go test ./...` links ephemeral
+	// test binaries with `-s -w` (stripping runtime.pclntab symbols needed by `go tool objdump`).
+	exePath := filepath.Join(t.TempDir(), "cdf_vex_check.test")
+	if runtime.GOOS == "windows" {
+		exePath += ".exe"
+	}
+	buildCmd := exec.Command(goBin, "test", "-c", "-o", exePath, ".")
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if bOut, bErr := buildCmd.CombinedOutput(); bErr != nil {
+		t.Fatalf("go test -c failed: %v\n%s", bErr, string(bOut))
 	}
 	out, err := exec.Command(goBin, "tool", "objdump", "-s", `internal/cdf\.`, exePath).CombinedOutput()
 	if err != nil {
