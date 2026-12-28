@@ -15,7 +15,9 @@ var log2FracQ16 = func() [256]uint16 {
 		m := uint64(256+k) << 24 // Q32 value in [1.0, 2.0)
 		var frac uint16
 		for b := 15; b >= 0; b-- {
-			m = (m * m) >> 32
+			// m is Q32 in [1, 2), so m*m needs up to 66 bits: take the full 128-bit product.
+			hi, lo := bits.Mul64(m, m)
+			m = hi<<32 | lo>>32
 			if m >= (uint64(2) << 32) {
 				frac |= 1 << uint(b)
 				m >>= 1
@@ -36,7 +38,13 @@ func ulog2Q16(x uint32) uint64 {
 		shift := e - 8
 		idx = (x >> shift) & 0xff
 		if shift > 0 {
-			rem = (x & ((1 << shift) - 1)) << (8 - shift)
+			// Scale the bits below the table index to an 8-bit interpolation weight.
+			rem = x & ((1 << shift) - 1)
+			if shift <= 8 {
+				rem <<= 8 - shift
+			} else {
+				rem >>= shift - 8
+			}
 		}
 	} else {
 		idx = (x << (8 - e)) & 0xff

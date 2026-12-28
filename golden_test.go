@@ -272,7 +272,7 @@ func TestCrossISAWireDeterminism(t *testing.T) {
 		level      int
 		wantSHA256 string
 	}{
-		{zz.LevelFast, "2cadbaf5636418cac78817b4027d03d156ea840f3a4dc95ba39822c3d4a81145"},
+		{zz.LevelFast, "d369e0a146a00a0de1a45938ff25dd8c46e3ec2ff6e5036abb7b6752749c4f1b"},
 		{zz.LevelDefault, "893df5364e689be6833164fc6fca8172121c195d6b8ce38906acfc75453ce473"},
 		{zz.LevelBest, "662ef88e329413bf8ebbb002992c95aa69cfc447746beb739a2a0b61c773d6ae"},
 	}

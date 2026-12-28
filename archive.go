@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1006,6 +1007,63 @@ func foldPathCase(s string) string {
 	return b.String()
 }
 
+// setAsideFiles keeps the files an extraction is about to replace until the extraction has
+// succeeded. Each one is renamed to a hidden sibling instead of being deleted, which frees its
+// path for the O_CREATE|O_EXCL writers just as deletion did (including on case-insensitive and
+// Unicode-normalizing filesystems), but lets a failed, cancelled or corrupt extraction put every
+// original back. Deleting them up front lost the previous copies whenever the archive turned
+// out to be truncated or damaged.
+type setAsideFiles struct {
+	root  *os.Root
+	token string
+	items []setAsideFile
+}
+
+type setAsideFile struct {
+	orig, kept string
+}
+
+func newSetAsideFiles(root *os.Root) *setAsideFiles {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	return &setAsideFiles{root: root, token: hex.EncodeToString(rnd[:])}
+}
+
+// setAside moves the regular file at relLocal out of the way.
+func (sa *setAsideFiles) setAside(relLocal string) error {
+	kept := filepath.Join(filepath.Dir(relLocal), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
+	err := sa.root.Rename(relLocal, kept)
+	if err != nil && runtime.GOOS == "windows" {
+		_ = sa.root.Chmod(relLocal, 0600)
+		err = sa.root.Rename(relLocal, kept)
+	}
+	if err != nil {
+		return err
+	}
+	sa.items = append(sa.items, setAsideFile{orig: relLocal, kept: kept})
+	return nil
+}
+
+// restore puts every original back, replacing whatever the failed extraction wrote in its place.
+func (sa *setAsideFiles) restore() {
+	for i := len(sa.items) - 1; i >= 0; i-- {
+		it := sa.items[i]
+		if err := sa.root.Rename(it.kept, it.orig); err != nil {
+			_ = removeFileInRoot(sa.root, it.orig)
+			_ = sa.root.Rename(it.kept, it.orig)
+		}
+	}
+	sa.items = nil
+}
+
+// discard removes the originals once the extraction that replaces them has succeeded.
+func (sa *setAsideFiles) discard() {
+	for _, it := range sa.items {
+		_ = removeFileInRoot(sa.root, it.kept)
+	}
+	sa.items = nil
+}
+
 func removeFileInRoot(root *os.Root, relLocal string) error {
 	err := root.Remove(relLocal)
 	if err != nil && runtime.GOOS == "windows" {
@@ -1166,9 +1224,14 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
+	// Registered after the directory-permission restore above so that it runs first, while the
+	// directories are still writable.
+	replaced := newSetAsideFiles(root)
+	defer replaced.restore()
 	if !destWasEmpty {
-		// Serial pre-pass removes pre-existing regular files so parallel O_CREATE|O_EXCL workers
+		// Serial pre-pass moves pre-existing regular files aside so parallel O_CREATE|O_EXCL workers
 		// never race or silently lose files on case-insensitive or Unicode-normalizing filesystems.
+		// They are only deleted once every file has been written; see setAsideFiles.
 		for _, i := range regIndices {
 			if err := cfg.ctxErr(); err != nil {
 				return err
@@ -1178,7 +1241,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 				if !fi.Mode().IsRegular() {
 					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
 				}
-				if err := removeFileInRoot(root, relLocal); err != nil {
+				if err := replaced.setAside(relLocal); err != nil {
 					return err
 				}
 			}
@@ -1258,6 +1321,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
+	replaced.discard()
 	restoreDone = true
 	var firstMetaErr error
 	for i := len(touchedDirs) - 1; i >= 0; i-- {

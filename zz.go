@@ -189,8 +189,11 @@ func WithZipOpen(enable bool) Option {
 // WithMaxMemory sets the maximum uncompressed bytes permitted for in-memory operations
 // ([Decompress], [ListArchive], [PackFiles], [PackDir], [UnpackFiles], [UnpackBytes],
 // [UnpackDir], [OpenArchive]) and the maximum single-block size permitted in streaming
-// [Reader] (default 1 GiB). Frame compression entry points ([Compress], [CompressTo],
-// [NewWriter]) size workspaces strictly by block size and worker count.
+// [Reader] (default 1 GiB). In [Decompress], WithMaxMemory bounds the cumulative decoded
+// output buffer and parsed block/frame metadata table, while per-worker codec scratch
+// workspaces are pooled separately according to block size (64 KiB–16 MiB). Frame
+// compression entry points ([Compress], [CompressTo], [NewWriter]) size workspaces
+// strictly by block size and worker count.
 func WithMaxMemory(bytes int64) Option {
 	return func(c *config) { c.maxMemory = bytes }
 }

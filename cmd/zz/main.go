@@ -146,6 +146,108 @@ func resolveCanonicalPath(p string) (string, error) {
 	}
 }
 
+// archiveInsideInput reports whether archPath is inPath or lies beneath it. Comparing path
+// strings alone misses this on case-insensitive and Unicode-normalizing filesystems, where
+// "Dir/out.zz" is inside "dir", so each existing ancestor of the archive is also compared with
+// the input by file identity.
+func archiveInsideInput(archPath, inPath string) bool {
+	canonArch, err := resolveCanonicalPath(archPath)
+	if err != nil {
+		return false
+	}
+	canonIn, err := resolveCanonicalPath(inPath)
+	if err != nil {
+		return false
+	}
+	if canonArch == canonIn || strings.HasPrefix(canonArch, canonIn+string(filepath.Separator)) {
+		return true
+	}
+	stIn, err := os.Stat(canonIn)
+	if err != nil {
+		return false
+	}
+	for cur := canonArch; ; {
+		if st, err := os.Stat(cur); err == nil && os.SameFile(st, stIn) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// interruptibleReader makes reads from r give up when ctx is cancelled. A read blocked on a
+// terminal or an idle pipe cannot be woken by closing the file, so standard input is read on a
+// separate goroutine that is simply left behind when the command is interrupted.
+type interruptibleReader struct {
+	ctx    context.Context
+	r      io.Reader
+	chunks chan []byte
+	ack    chan struct{}
+	err    error
+	rest   []byte
+	once   sync.Once
+}
+
+func newInterruptibleReader(ctx context.Context, r io.Reader) *interruptibleReader {
+	return &interruptibleReader{ctx: ctx, r: r, chunks: make(chan []byte), ack: make(chan struct{})}
+}
+
+func (ir *interruptibleReader) pump() {
+	buf := make([]byte, 1<<20)
+	for {
+		n, err := ir.r.Read(buf)
+		if n > 0 {
+			select {
+			case ir.chunks <- buf[:n]:
+			case <-ir.ctx.Done():
+				return
+			}
+			// The consumer copies out of buf before the next read may overwrite it.
+			select {
+			case <-ir.ack:
+			case <-ir.ctx.Done():
+				return
+			}
+		}
+		if err != nil {
+			ir.err = err
+			close(ir.chunks)
+			return
+		}
+	}
+}
+
+func (ir *interruptibleReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	ir.once.Do(func() { go ir.pump() })
+	if len(ir.rest) == 0 {
+		select {
+		case chunk, ok := <-ir.chunks:
+			if !ok {
+				return 0, ir.err
+			}
+			ir.rest = chunk
+		case <-ir.ctx.Done():
+			return 0, ir.ctx.Err()
+		}
+	}
+	n := copy(p, ir.rest)
+	ir.rest = ir.rest[n:]
+	if len(ir.rest) == 0 {
+		ir.rest = nil
+		select {
+		case ir.ack <- struct{}{}:
+		case <-ir.ctx.Done():
+		}
+	}
+	return n, nil
+}
+
 func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) error) (int64, error) {
 	var keepPerm fs.FileMode
 	hasExistingPerm := false
@@ -417,13 +519,9 @@ func main() {
 			failUsage()
 		}
 		archPath, inPath := posArgs[0], posArgs[1]
-		if canonArch, err1 := resolveCanonicalPath(archPath); err1 == nil {
-			if canonIn, err2 := resolveCanonicalPath(inPath); err2 == nil {
-				if canonArch == canonIn || strings.HasPrefix(canonArch, canonIn+string(filepath.Separator)) {
-					fmt.Fprintf(os.Stderr, "zz c error: output archive %q must not reside inside input path %q\n", archPath, inPath)
-					os.Exit(1)
-				}
-			}
+		if archiveInsideInput(archPath, inPath) {
+			fmt.Fprintf(os.Stderr, "zz c error: output archive %q must not reside inside input path %q\n", archPath, inPath)
+			os.Exit(1)
 		}
 		if stIn, err1 := os.Stat(inPath); err1 == nil {
 			if stArch, err2 := os.Lstat(archPath); err2 == nil && os.SameFile(stIn, stArch) {
@@ -644,7 +742,7 @@ func main() {
 				}
 			}
 		}
-		var in io.Reader = os.Stdin
+		var in io.Reader = newInterruptibleReader(ctx, os.Stdin)
 		var mappedIn []byte
 		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {
@@ -717,7 +815,7 @@ func main() {
 				}
 			}
 		}
-		var in io.Reader = os.Stdin
+		var in io.Reader = newInterruptibleReader(ctx, os.Stdin)
 		var mappedIn []byte
 		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {

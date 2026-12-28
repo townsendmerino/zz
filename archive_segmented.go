@@ -1664,6 +1664,12 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		touchedDirs = append(touchedDirs, d)
 	}
 
+	// Segments are decoded and verified one at a time while files are written, so a damaged
+	// archive is only discovered partway through. Pre-existing files are therefore moved aside
+	// rather than deleted, and put back if anything fails (see setAsideFiles). Registered after
+	// the directory-permission restore above so that it runs first, while directories are writable.
+	replaced := newSetAsideFiles(root)
+	defer replaced.restore()
 	if !destWasEmpty {
 		for _, idx := range allTargetFileIdxs {
 			if err := cfg.ctxErr(); err != nil {
@@ -1674,7 +1680,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 				if !fi.Mode().IsRegular() {
 					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
 				}
-				if err := removeFileInRoot(root, relLocal); err != nil {
+				if err := replaced.setAside(relLocal); err != nil {
 					return err
 				}
 			}
@@ -2021,6 +2027,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		}
 	}
 
+	replaced.discard()
 	restoreDone = true
 	var firstMetaErr error
 	for i := len(touchedDirs) - 1; i >= 0; i-- {
