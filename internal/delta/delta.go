@@ -5,6 +5,7 @@ package delta
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
 
@@ -58,20 +59,70 @@ func ulog2Q16(x uint32) uint64 {
 	return (uint64(e) << 16) + uint64(frac)
 }
 
+func ulog2Q16_64(x uint64) uint64 {
+	if x <= 1 {
+		return 0
+	}
+	e := uint64(63 - bits.LeadingZeros64(x))
+	var idx, rem uint64
+	if e >= 8 {
+		shift := e - 8
+		idx = (x >> shift) & 0xff
+		if shift > 0 {
+			rem = x & ((1 << shift) - 1)
+			if shift <= 8 {
+				rem <<= 8 - shift
+			} else {
+				rem >>= shift - 8
+			}
+		}
+	} else {
+		idx = (x << (8 - e)) & 0xff
+	}
+	f0 := uint64(log2FracQ16[idx])
+	var f1 uint64 = 65536
+	if idx < 255 {
+		f1 = uint64(log2FracQ16[idx+1])
+	}
+	frac := f0 + (((f1 - f0) * rem) >> 8)
+	return (e << 16) + frac
+}
+
 // EntropyQ16 computes the first-order Shannon entropy of hist (with sum == total)
 // in Q16 fixed-point bits/byte (65536 == 1.0 bit/byte; max 524288 == 8.0 bits/byte).
 func EntropyQ16(hist *[256]int, total int) uint32 {
 	if total <= 1 {
 		return 0
 	}
-	var sumCLogC uint64
+	totU := uint64(total)
+	if totU <= math.MaxUint32 {
+		var sumCLogC uint64
+		for _, c := range hist {
+			if c > 1 {
+				sumCLogC += uint64(c) * ulog2Q16(uint32(c))
+			}
+		}
+		totLog := ulog2Q16(uint32(totU))
+		mean := sumCLogC / totU
+		if mean >= totLog {
+			return 0
+		}
+		return uint32(totLog - mean)
+	}
+	var sumHi, sumLo uint64
 	for _, c := range hist {
 		if c > 1 {
-			sumCLogC += uint64(c) * ulog2Q16(uint32(c))
+			hi, lo := bits.Mul64(uint64(c), ulog2Q16_64(uint64(c)))
+			var carry uint64
+			sumLo, carry = bits.Add64(sumLo, lo, 0)
+			sumHi += hi + carry
 		}
 	}
-	totLog := ulog2Q16(uint32(total))
-	mean := sumCLogC / uint64(total)
+	totLog := ulog2Q16_64(totU)
+	if sumHi >= totU {
+		return 0
+	}
+	mean, _ := bits.Div64(sumHi, sumLo, totU)
 	if mean >= totLog {
 		return 0
 	}

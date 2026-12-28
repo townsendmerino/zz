@@ -99,11 +99,11 @@ func matchesArchiveFilter(p string, filters []string) bool {
 		return true
 	}
 	for _, flt := range filters {
-		trimmed := strings.TrimSpace(flt)
-		if trimmed == "" {
+		norm := strings.Trim(strings.ReplaceAll(flt, "\\", "/"), "/")
+		if strings.TrimSpace(norm) == "" {
 			continue
 		}
-		clean := strings.Trim(filepath.ToSlash(trimmed), "/")
+		clean := path.Clean(norm)
 		if clean == "." || p == clean || strings.HasPrefix(p, clean+"/") {
 			return true
 		}
@@ -112,7 +112,11 @@ func matchesArchiveFilter(p string, filters []string) bool {
 }
 
 func singleSolidCutoff(cfg config) int64 {
-	return min(int64(defaultSingleSolidMax), max(int64(minBlockSize*2), cfg.maxMemory/2))
+	div := int64(3)
+	if cfg.openZips {
+		div = 4
+	}
+	return min(int64(defaultSingleSolidMax), cfg.maxMemory/div)
 }
 
 func packDirAuto(w io.Writer, root string, cfg config) error {
@@ -326,7 +330,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	cleanRel = nil
 	isDirFlags = nil
 
-	segTarget := uint64(min(int64(defaultSolidSegmentBytes), max(int64(minBlockSize), cfg.maxMemory/4)))
+	segTarget := uint64(min(int64(defaultSolidSegmentBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
 
 	// Step 1: Stream-hash all regular files in parallel via pooled 128 KiB buffers (0 retained file bytes).
 	if fileCount > 0 {
@@ -520,7 +524,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	}
 
 	// Step 3: Stream each segment in bounded RAM directly to bw.
-	streamChunkBytes := int(min(int64(defaultStreamChunkBytes), max(int64(minBlockSize), cfg.maxMemory/4)))
+	streamChunkBytes := int(min(int64(defaultStreamChunkBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
 	var streamRawBuf []byte
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
@@ -638,7 +642,7 @@ func packSingleLargeFileSegmented(w io.Writer, filePath, archiveRelPath string, 
 		return err
 	}
 	if sz > 0 {
-		streamChunkBytes := int(min(int64(defaultStreamChunkBytes), max(int64(minBlockSize), cfg.maxMemory/4)))
+		streamChunkBytes := int(min(int64(defaultStreamChunkBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
 		rawBuf := make([]byte, streamChunkBytes)
 		var compBuf bytes.Buffer
 		if err := streamLargeFileSegment(bw, &compBuf, f, cp, sz, crc, rawBuf, cfg); err != nil {
@@ -912,7 +916,11 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 	}
 
 	segBuf.Reset()
-	if err := packArchiveToWriter(segBuf, segFiles, cfg, true); err != nil {
+	segCfg := cfg
+	if cfg.openZips {
+		segCfg.maxMemory = max(int64(4096), cfg.maxMemory/2)
+	}
+	if err := packArchiveToWriter(segBuf, segFiles, segCfg, true); err != nil {
 		return err
 	}
 	segFiles = nil
@@ -1602,87 +1610,32 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	}
 	slices.Sort(dirList)
 
-	needsChmod := make(map[string]bool, len(dirList))
-	var touchedDirs []string
-	restoreDone := false
-	defer func() {
-		if restoreDone {
-			return
-		}
-		for i := len(touchedDirs) - 1; i >= 0; i-- {
-			d := touchedDirs[i]
-			if mt, ok := dirTimes[d]; ok {
-				_ = root.Chtimes(d, mt, mt)
-			}
-			if needsChmod[d] {
-				_ = root.Chmod(d, dirs[d]&0777)
-			}
-		}
-	}()
+	replaced := newSetAsideFiles(root)
+	defer replaced.restore()
 
+	preExistingPerm := make(map[string]fs.FileMode)
 	for _, d := range dirList {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
-		if !destWasEmpty {
-			if fi, err := root.Lstat(d); err == nil {
-				if (fi.Mode() & os.ModeSymlink) != 0 {
-					return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
-				}
-				if !fi.IsDir() {
-					return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
-				}
-				curPerm := fi.Mode().Perm()
-				if !explicitDir[d] {
-					dirs[d] = curPerm
-				}
-				finalPerm := dirs[d] & 0777
-				workPerm := curPerm | 0700
-				if explicitDir[d] {
-					workPerm = finalPerm | 0700
-				}
-				if curPerm != workPerm {
-					if err := root.Chmod(d, workPerm); err != nil {
-						return err
-					}
-				}
-				if explicitDir[d] || workPerm != finalPerm {
-					needsChmod[d] = true
-				}
-				touchedDirs = append(touchedDirs, d)
-				continue
+		if !destWasEmpty && !explicitDir[d] {
+			if fi, err := root.Lstat(d); err == nil && fi.IsDir() {
+				preExistingPerm[d] = fi.Mode().Perm()
 			}
 		}
-		finalPerm := dirs[d] & 0777
-		workPerm := finalPerm | 0700
-		if err := root.Mkdir(d, workPerm); err != nil {
+		if err := replaced.prepareDir(d, dirs[d], destWasEmpty); err != nil {
 			return err
 		}
-		if explicitDir[d] || workPerm != finalPerm {
-			needsChmod[d] = true
-		}
-		touchedDirs = append(touchedDirs, d)
 	}
 
-	// Segments are decoded and verified one at a time while files are written, so a damaged
-	// archive is only discovered partway through. Pre-existing files are therefore moved aside
-	// rather than deleted, and put back if anything fails (see setAsideFiles). Registered after
-	// the directory-permission restore above so that it runs first, while directories are writable.
-	replaced := newSetAsideFiles(root)
-	defer replaced.restore()
-	if !destWasEmpty {
+	if !destWasEmpty || len(dirList) > 0 {
 		for _, idx := range allTargetFileIdxs {
 			if err := cfg.ctxErr(); err != nil {
 				return err
 			}
 			relLocal := filepath.FromSlash(parsed.entries[idx].path)
-			if fi, err := root.Lstat(relLocal); err == nil {
-				if !fi.Mode().IsRegular() {
-					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
-				}
-				if err := replaced.setAside(relLocal); err != nil {
-					return err
-				}
+			if err := replaced.setAsideIfExisting(relLocal); err != nil {
+				return err
 			}
 		}
 	}
@@ -1705,6 +1658,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 			}
 			return err
 		}
+		replaced.recordCreatedFile(relLocal)
 		var wErr error
 		if len(data) > 0 {
 			_, wErr = outF.Write(data)
@@ -1897,6 +1851,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 				}
 				return oErr
 			}
+			replaced.recordCreatedFile(relLocal)
 
 			var decoded uint64
 			var crc uint32
@@ -2007,7 +1962,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 					}
 					dstE := &parsed.entries[clonePairs[pos][0]]
 					srcE := &parsed.entries[clonePairs[pos][1]]
-					if cErr := cloneSegmentedFileInRoot(root, srcE.path, dstE, scratch[:]); cErr != nil {
+					if cErr := cloneSegmentedFileInRoot(root, replaced, srcE.path, dstE, scratch[:]); cErr != nil {
 						errOnce.Do(func() { cloneErr = cErr })
 						return
 					}
@@ -2027,18 +1982,21 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		}
 	}
 
-	replaced.discard()
-	restoreDone = true
+	replaced.commit()
 	var firstMetaErr error
-	for i := len(touchedDirs) - 1; i >= 0; i-- {
-		d := touchedDirs[i]
+	for i := len(dirList) - 1; i >= 0; i-- {
+		d := dirList[i]
 		if mt, ok := dirTimes[d]; ok {
 			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
 				firstMetaErr = err
 			}
 		}
-		if needsChmod[d] {
-			if err := root.Chmod(d, dirs[d]&0777); err != nil && firstMetaErr == nil {
+		finalPerm := dirs[d] & 0777
+		if keepPerm, wasImplicitExisting := preExistingPerm[d]; wasImplicitExisting {
+			finalPerm = keepPerm & 0777
+		}
+		if explicitDir[d] || finalPerm != ((finalPerm)|0700) || preExistingPerm[d] != 0 {
+			if err := root.Chmod(d, finalPerm); err != nil && firstMetaErr == nil {
 				firstMetaErr = err
 			}
 		}
@@ -2046,7 +2004,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	return firstMetaErr
 }
 
-func cloneSegmentedFileInRoot(root *os.Root, donorRel string, dstEntry *parsedSegmentedEntry, buf []byte) error {
+func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel string, dstEntry *parsedSegmentedEntry, buf []byte) error {
 	inF, err := root.Open(filepath.FromSlash(donorRel))
 	if err != nil {
 		return err
@@ -2064,6 +2022,9 @@ func cloneSegmentedFileInRoot(root *os.Root, donorRel string, dstEntry *parsedSe
 			return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, dstEntry.path, err)
 		}
 		return err
+	}
+	if replaced != nil {
+		replaced.recordCreatedFile(dstNative)
 	}
 
 	var copied uint64
@@ -2163,6 +2124,7 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 		}
 	}
 
+	var retainedBytes int64
 	for s := range parsed.segments {
 		if err := cfg.ctxErr(); err != nil {
 			return nil, err
@@ -2176,6 +2138,9 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 			if segLenU == 0 || segLenU >= maxMemU || segLenU > safeMax {
 				return nil, ErrLimitExceeded
 			}
+			if int64(segLenU) >= cfg.maxMemory-retainedBytes {
+				return nil, ErrLimitExceeded
+			}
 			segBytes, err := readSliceBounded(r, int(segLenU))
 			if err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -2184,8 +2149,9 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 				return nil, err
 			}
 			segCfg := cfg
-			segCfg.maxMemory = cfg.maxMemory - int64(len(segBytes))
+			segCfg.maxMemory = cfg.maxMemory - retainedBytes - int64(len(segBytes))
 			segFiles, err := unpackArchiveBytes(segBytes, segCfg)
+			segBytes = nil
 			if err != nil {
 				return nil, err
 			}
@@ -2199,10 +2165,14 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 					return nil, ErrChecksum
 				}
 				out[eIdx].Data = fl.Data
+				retainedBytes += int64(len(fl.Data))
 			}
 		} else {
 			eIdx := seg.entryIdxs[0]
 			pe := &parsed.entries[eIdx]
+			if int64(pe.size) > cfg.maxMemory-retainedBytes {
+				return nil, ErrLimitExceeded
+			}
 			full := make([]byte, 0, int(pe.size))
 			var crc uint32
 			for {
@@ -2219,6 +2189,9 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 				if cLenU >= maxMemU || cLenU > safeMax {
 					return nil, ErrLimitExceeded
 				}
+				if int64(cLenU) >= cfg.maxMemory-retainedBytes-int64(cap(full)) {
+					return nil, ErrLimitExceeded
+				}
 				compChunk, err := readSliceBounded(r, int(cLenU))
 				if err != nil {
 					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -2226,7 +2199,10 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 					}
 					return nil, err
 				}
-				remMem := cfg.maxMemory - int64(len(compChunk))
+				remMem := cfg.maxMemory - retainedBytes - int64(cap(full)) - int64(len(compChunk))
+				if remMem <= 0 {
+					return nil, ErrLimitExceeded
+				}
 				plain, err := Decompress(nil, compChunk,
 					WithMaxMemory(remMem),
 					WithWorkers(cfg.workers),
@@ -2245,6 +2221,7 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 				return nil, ErrChecksum
 			}
 			out[eIdx].Data = full
+			retainedBytes += int64(len(full))
 		}
 	}
 

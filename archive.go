@@ -1007,61 +1007,193 @@ func foldPathCase(s string) string {
 	return b.String()
 }
 
-// setAsideFiles keeps the files an extraction is about to replace until the extraction has
-// succeeded. Each one is renamed to a hidden sibling instead of being deleted, which frees its
-// path for the O_CREATE|O_EXCL writers just as deletion did (including on case-insensitive and
-// Unicode-normalizing filesystems), but lets a failed, cancelled or corrupt extraction put every
-// original back. Deleting them up front lost the previous copies whenever the archive turned
-// out to be truncated or damaged.
+// setAsideFiles coordinates transactional disk extraction inside an os.Root: pre-existing files
+// about to be replaced are renamed aside, newly created files and directories are tracked, and
+// pre-existing directories' original modes and timestamps are saved. On failure, newly created
+// files and directories are removed, pre-existing files are put back, and pre-existing directory
+// metadata is restored untouched; on success, set-aside originals are discarded.
 type setAsideFiles struct {
-	root  *os.Root
-	token string
-	items []setAsideFile
+	root           *os.Root
+	token          string
+	items          []setAsideFile
+	createdDirs    []string
+	createdDirInfo []os.FileInfo
+	existingDirs   []savedDirMeta
+	dirsByParent   map[string][]os.FileInfo
+	mu             sync.Mutex
+	createdFiles   []string
 }
 
 type setAsideFile struct {
-	orig, kept string
+	orig      string
+	kept      string
+	origPerm  fs.FileMode
+	chmodUsed bool
+}
+
+type savedDirMeta struct {
+	rel     string
+	perm    fs.FileMode
+	modTime time.Time
 }
 
 func newSetAsideFiles(root *os.Root) *setAsideFiles {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	return &setAsideFiles{root: root, token: hex.EncodeToString(rnd[:])}
+	return &setAsideFiles{
+		root:         root,
+		token:        hex.EncodeToString(rnd[:]),
+		dirsByParent: make(map[string][]os.FileInfo),
+	}
 }
 
-// setAside moves the regular file at relLocal out of the way.
-func (sa *setAsideFiles) setAside(relLocal string) error {
-	kept := filepath.Join(filepath.Dir(relLocal), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
-	err := sa.root.Rename(relLocal, kept)
-	if err != nil && runtime.GOOS == "windows" {
-		_ = sa.root.Chmod(relLocal, 0600)
-		err = sa.root.Rename(relLocal, kept)
+func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmpty bool) error {
+	par := filepath.Dir(d)
+	if !destWasEmpty {
+		if fi, err := sa.root.Lstat(d); err == nil {
+			if (fi.Mode() & os.ModeSymlink) != 0 {
+				return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
+			}
+			for _, prev := range sa.dirsByParent[par] {
+				if os.SameFile(fi, prev) {
+					return fmt.Errorf("%w: colliding destination directory %q", ErrCorrupt, d)
+				}
+			}
+			curPerm := fi.Mode().Perm()
+			sa.dirsByParent[par] = append(sa.dirsByParent[par], fi)
+			sa.existingDirs = append(sa.existingDirs, savedDirMeta{
+				rel:     d,
+				perm:    curPerm,
+				modTime: fi.ModTime(),
+			})
+			workPerm := curPerm | (targetPerm & 0777) | 0700
+			if curPerm != workPerm {
+				if err := sa.root.Chmod(d, workPerm); err != nil {
+					return err
+				}
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
-	if err != nil {
+	workPerm := (targetPerm & 0777) | 0700
+	if err := sa.root.Mkdir(d, workPerm); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("%w: colliding destination directory %q: %v", ErrCorrupt, d, err)
+		}
 		return err
 	}
-	sa.items = append(sa.items, setAsideFile{orig: relLocal, kept: kept})
+	sa.createdDirs = append(sa.createdDirs, d)
+	if fi, err := sa.root.Lstat(d); err == nil {
+		sa.dirsByParent[par] = append(sa.dirsByParent[par], fi)
+		sa.createdDirInfo = append(sa.createdDirInfo, fi)
+	}
 	return nil
 }
 
-// restore puts every original back, replacing whatever the failed extraction wrote in its place.
+// setAsideIfExisting moves a pre-existing regular file at relLocal out of the way, rejecting
+// intra-archive directory/file collisions (ErrCorrupt) and pre-existing non-regular entries (fs.ErrExist).
+func (sa *setAsideFiles) setAsideIfExisting(relLocal string) error {
+	fi, err := sa.root.Lstat(relLocal)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		if fi.IsDir() {
+			for _, cfi := range sa.createdDirInfo {
+				if os.SameFile(fi, cfi) {
+					return fmt.Errorf("%w: colliding destination path %q", ErrCorrupt, relLocal)
+				}
+			}
+		}
+		return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
+	}
+	kept := filepath.Join(filepath.Dir(relLocal), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
+	origPerm := fi.Mode().Perm()
+	chmodUsed := false
+	rErr := sa.root.Rename(relLocal, kept)
+	if rErr != nil && runtime.GOOS == "windows" {
+		_ = sa.root.Chmod(relLocal, 0600)
+		chmodUsed = true
+		rErr = sa.root.Rename(relLocal, kept)
+	}
+	if rErr != nil {
+		if chmodUsed {
+			_ = sa.root.Chmod(relLocal, origPerm)
+		}
+		return rErr
+	}
+	sa.items = append(sa.items, setAsideFile{
+		orig:      relLocal,
+		kept:      kept,
+		origPerm:  origPerm,
+		chmodUsed: chmodUsed,
+	})
+	return nil
+}
+
+func (sa *setAsideFiles) recordCreatedFile(relLocal string) {
+	sa.mu.Lock()
+	sa.createdFiles = append(sa.createdFiles, relLocal)
+	sa.mu.Unlock()
+}
+
+// restore rolls back a failed extraction: removing newly written files, putting set-aside files
+// back, removing newly created directories, and restoring pre-existing directory metadata.
 func (sa *setAsideFiles) restore() {
+	sa.mu.Lock()
+	created := sa.createdFiles
+	sa.createdFiles = nil
+	sa.mu.Unlock()
+
+	for i := len(created) - 1; i >= 0; i-- {
+		_ = removeFileInRoot(sa.root, created[i])
+	}
 	for i := len(sa.items) - 1; i >= 0; i-- {
 		it := sa.items[i]
 		if err := sa.root.Rename(it.kept, it.orig); err != nil {
 			_ = removeFileInRoot(sa.root, it.orig)
 			_ = sa.root.Rename(it.kept, it.orig)
 		}
+		if it.chmodUsed {
+			_ = sa.root.Chmod(it.orig, it.origPerm)
+		}
 	}
 	sa.items = nil
+
+	for i := len(sa.createdDirs) - 1; i >= 0; i-- {
+		_ = sa.root.Remove(sa.createdDirs[i])
+	}
+	sa.createdDirs = nil
+
+	for i := len(sa.existingDirs) - 1; i >= 0; i-- {
+		ed := sa.existingDirs[i]
+		_ = sa.root.Chmod(ed.rel, ed.perm)
+		if !ed.modTime.IsZero() {
+			_ = sa.root.Chtimes(ed.rel, ed.modTime, ed.modTime)
+		}
+	}
+	sa.existingDirs = nil
 }
 
-// discard removes the originals once the extraction that replaces them has succeeded.
-func (sa *setAsideFiles) discard() {
+// commit discards set-aside originals once every target file has been extracted and disarms restore.
+func (sa *setAsideFiles) commit() {
 	for _, it := range sa.items {
 		_ = removeFileInRoot(sa.root, it.kept)
 	}
 	sa.items = nil
+	sa.mu.Lock()
+	sa.createdFiles = nil
+	sa.mu.Unlock()
+	sa.createdDirs = nil
+	sa.existingDirs = nil
 }
 
 func removeFileInRoot(root *os.Root, relLocal string) error {
@@ -1155,66 +1287,22 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	}
 	slices.Sort(dirList)
 
-	needsChmod := make(map[string]bool, len(dirList))
-	var touchedDirs []string
-	restoreDone := false
-	defer func() {
-		if restoreDone {
-			return
-		}
-		for i := len(touchedDirs) - 1; i >= 0; i-- {
-			d := touchedDirs[i]
-			if mt, ok := dirTimes[d]; ok {
-				_ = root.Chtimes(d, mt, mt)
-			}
-			if needsChmod[d] {
-				_ = root.Chmod(d, dirs[d]&0777)
-			}
-		}
-	}()
+	replaced := newSetAsideFiles(root)
+	defer replaced.restore()
 
+	preExistingPerm := make(map[string]fs.FileMode)
 	for _, d := range dirList {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
-		if !destWasEmpty {
-			if fi, err := root.Lstat(d); err == nil {
-				if (fi.Mode() & os.ModeSymlink) != 0 {
-					return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
-				}
-				if !fi.IsDir() {
-					return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
-				}
-				curPerm := fi.Mode().Perm()
-				if !explicitDir[d] {
-					dirs[d] = curPerm
-				}
-				finalPerm := dirs[d] & 0777
-				workPerm := curPerm | 0700
-				if explicitDir[d] {
-					workPerm = finalPerm | 0700
-				}
-				if curPerm != workPerm {
-					if err := root.Chmod(d, workPerm); err != nil {
-						return err
-					}
-				}
-				if explicitDir[d] || workPerm != finalPerm {
-					needsChmod[d] = true
-				}
-				touchedDirs = append(touchedDirs, d)
-				continue
+		if !destWasEmpty && !explicitDir[d] {
+			if fi, err := root.Lstat(d); err == nil && fi.IsDir() {
+				preExistingPerm[d] = fi.Mode().Perm()
 			}
 		}
-		finalPerm := dirs[d] & 0777
-		workPerm := finalPerm | 0700
-		if err := root.Mkdir(d, workPerm); err != nil {
+		if err := replaced.prepareDir(d, dirs[d], destWasEmpty); err != nil {
 			return err
 		}
-		if explicitDir[d] || workPerm != finalPerm {
-			needsChmod[d] = true
-		}
-		touchedDirs = append(touchedDirs, d)
 	}
 
 	var regIndices []int
@@ -1224,26 +1312,16 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
-	// Registered after the directory-permission restore above so that it runs first, while the
-	// directories are still writable.
-	replaced := newSetAsideFiles(root)
-	defer replaced.restore()
-	if !destWasEmpty {
-		// Serial pre-pass moves pre-existing regular files aside so parallel O_CREATE|O_EXCL workers
-		// never race or silently lose files on case-insensitive or Unicode-normalizing filesystems.
-		// They are only deleted once every file has been written; see setAsideFiles.
+	if !destWasEmpty || len(dirList) > 0 {
+		// Serial pre-pass moves pre-existing regular files aside and catches NFC/NFD dir-vs-file
+		// collisions before parallel O_CREATE|O_EXCL workers run; originals stay until commit().
 		for _, i := range regIndices {
 			if err := cfg.ctxErr(); err != nil {
 				return err
 			}
 			relLocal := filepath.FromSlash(cleanPaths[i])
-			if fi, err := root.Lstat(relLocal); err == nil {
-				if !fi.Mode().IsRegular() {
-					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
-				}
-				if err := replaced.setAside(relLocal); err != nil {
-					return err
-				}
+			if err := replaced.setAsideIfExisting(relLocal); err != nil {
+				return err
 			}
 		}
 	}
@@ -1285,6 +1363,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 						})
 						return
 					}
+					replaced.recordCreatedFile(relLocal)
 					_, wErr := outF.Write(files[i].Data)
 					var mErr error
 					if wErr == nil && explicitFilePerm && runtime.GOOS != "windows" {
@@ -1321,18 +1400,21 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
-	replaced.discard()
-	restoreDone = true
+	replaced.commit()
 	var firstMetaErr error
-	for i := len(touchedDirs) - 1; i >= 0; i-- {
-		d := touchedDirs[i]
+	for i := len(dirList) - 1; i >= 0; i-- {
+		d := dirList[i]
 		if mt, ok := dirTimes[d]; ok {
 			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
 				firstMetaErr = err
 			}
 		}
-		if needsChmod[d] {
-			if err := root.Chmod(d, dirs[d]&0777); err != nil && firstMetaErr == nil {
+		finalPerm := dirs[d] & 0777
+		if keepPerm, wasImplicitExisting := preExistingPerm[d]; wasImplicitExisting {
+			finalPerm = keepPerm & 0777
+		}
+		if explicitDir[d] || finalPerm != ((finalPerm)|0700) || preExistingPerm[d] != 0 {
+			if err := root.Chmod(d, finalPerm); err != nil && firstMetaErr == nil {
 				firstMetaErr = err
 			}
 		}

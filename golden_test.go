@@ -273,8 +273,8 @@ func TestCrossISAWireDeterminism(t *testing.T) {
 		wantSHA256 string
 	}{
 		{zz.LevelFast, "d369e0a146a00a0de1a45938ff25dd8c46e3ec2ff6e5036abb7b6752749c4f1b"},
-		{zz.LevelDefault, "893df5364e689be6833164fc6fca8172121c195d6b8ce38906acfc75453ce473"},
-		{zz.LevelBest, "662ef88e329413bf8ebbb002992c95aa69cfc447746beb739a2a0b61c773d6ae"},
+		{zz.LevelDefault, "0532cc2284ef05fddeb5e2cc90eaae4382fa3429de564a706ebbfffb173ba290"},
+		{zz.LevelBest, "64fe4aa54abf050275fc27cfb813e1a12fe48124be46eaa5cf0d1c0793d451b1"},
 	}
 	for _, tc := range streamDigests {
 		for _, wCnt := range []int{1, 4} {
@@ -295,8 +295,8 @@ func TestCrossISAWireDeterminism(t *testing.T) {
 		wantSHA256 string
 	}{
 		{zz.LevelFast, false, "398a330f35f4bebd56d6ea25d1cc1aa5e5ecca92aa0b5b83cd05ae4a25e7804b"},
-		{zz.LevelDefault, false, "1b4a77f42f8cd369195716180d9e970e6ae811cff311f76000bf4f0a9318b435"},
-		{zz.LevelBest, true, "4411cf6b71ce1341905b82b935c037b5e2905b9279c49c6a778689e96458fd6f"},
+		{zz.LevelDefault, false, "d9f28b8e5358c949b89112d7c24357ff507ba672c2690f603f99f8ee97fa4103"},
+		{zz.LevelBest, true, "6d58977c0e6bf3b6432ff18c0f5dd533da6dcc24062028db31205ef53ceea390"},
 	}
 	for _, tc := range archDigests {
 		for _, wCnt := range []int{1, 4} {

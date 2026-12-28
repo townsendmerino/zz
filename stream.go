@@ -846,6 +846,9 @@ func (r *Reader) decodeNextBlock() error {
 			pb.lzpLen = uint32(lLen)
 		}
 
+		if !validateParsedBlockBounds(&pb) {
+			return ErrCorrupt
+		}
 		pb.payload, err = r.readPayloadBounded(int(compLenU))
 		if err != nil {
 			return mapStreamReadErr(err)

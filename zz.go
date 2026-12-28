@@ -905,6 +905,29 @@ func readUvarFromBytes(r *bytes.Reader) (uint64, bool) {
 	return v, err == nil
 }
 
+func validateParsedBlockBounds(pb *parsedFrameBlock) bool {
+	switch pb.codec {
+	case codecQuick:
+		qLen := pb.rawLen
+		if len(pb.dictBytes) > 0 {
+			qLen = pb.midLen
+		}
+		return qLen > 0 && qLen <= quick.MaxBlock
+	case codecTextBWT:
+		midLen := pb.rawLen
+		if len(pb.dictBytes) > 0 {
+			midLen = pb.midLen
+		}
+		bwtLen := midLen
+		if pb.lzpLen > 0 {
+			bwtLen = pb.lzpLen
+		}
+		return midLen > 0 && midLen <= maxBlockSize*2 && bwtLen > 0 && bwtLen < (1<<24)
+	default:
+		return true
+	}
+}
+
 func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEOF bool, streamCRC uint32, err error) {
 	rawLenU, ok := readUvarFromBytes(r)
 	if !ok {
@@ -1014,7 +1037,7 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 		pb.lzpLen = uint32(lLen)
 	}
 
-	if uint64(r.Len()) < compLenU {
+	if !validateParsedBlockBounds(&pb) || uint64(r.Len()) < compLenU {
 		return pb, false, 0, ErrCorrupt
 	}
 	curOff := len(src) - r.Len()

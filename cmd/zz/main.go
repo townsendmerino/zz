@@ -741,6 +741,13 @@ func main() {
 					os.Exit(1)
 				}
 			}
+		} else if len(posArgs) >= 1 && posArgs[0] != "-" && (len(posArgs) == 1 || posArgs[1] == "-") {
+			if stIn, e1 := os.Stat(posArgs[0]); e1 == nil {
+				if stOut, e2 := os.Stdout.Stat(); e2 == nil && stOut.Mode().IsRegular() && os.SameFile(stIn, stOut) {
+					fmt.Fprintf(os.Stderr, "zz s error: input and stdout refer to the same file %q\n", posArgs[0])
+					os.Exit(1)
+				}
+			}
 		}
 		var in io.Reader = newInterruptibleReader(ctx, os.Stdin)
 		var mappedIn []byte
@@ -811,6 +818,13 @@ func main() {
 			if stIn, e1 := os.Stat(posArgs[0]); e1 == nil {
 				if stOut, e2 := os.Lstat(posArgs[1]); e2 == nil && os.SameFile(stIn, stOut) {
 					fmt.Fprintf(os.Stderr, "zz d error: input and output refer to the same file %q\n", posArgs[0])
+					os.Exit(1)
+				}
+			}
+		} else if len(posArgs) >= 1 && posArgs[0] != "-" && (len(posArgs) == 1 || posArgs[1] == "-") {
+			if stIn, e1 := os.Stat(posArgs[0]); e1 == nil {
+				if stOut, e2 := os.Stdout.Stat(); e2 == nil && stOut.Mode().IsRegular() && os.SameFile(stIn, stOut) {
+					fmt.Fprintf(os.Stderr, "zz d error: input and stdout refer to the same file %q\n", posArgs[0])
 					os.Exit(1)
 				}
 			}

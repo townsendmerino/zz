@@ -24,7 +24,8 @@ var log2FracQ4 = func() [64]uint8 {
 		m := uint64(64+k) << 26
 		var frac uint32
 		for b := 7; b >= 0; b-- {
-			m = (m * m) >> 32
+			hi, lo := bits.Mul64(m, m)
+			m = hi<<32 | lo>>32
 			if m >= (uint64(2) << 32) {
 				frac |= 1 << uint(b)
 				m >>= 1
