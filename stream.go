@@ -743,7 +743,7 @@ func (r *Reader) decodeNextBlock() error {
 		if (flags&flagWordDict) != 0 && pb.codec != codecTextBWT && pb.codec != codecQuick {
 			return ErrCorrupt
 		}
-		if (flags&(flagExeSpans|flagDelta)) != 0 && pb.codec == codecTextBWT {
+		if (flags&(flagExeSpans|flagDelta)) != 0 && (pb.codec == codecTextBWT || (flags&flagWordDict) != 0) {
 			return ErrCorrupt
 		}
 		if (flags&flagExeSpans) != 0 && (flags&flagDelta) != 0 {

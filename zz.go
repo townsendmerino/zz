@@ -934,7 +934,7 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 	if (flags&flagWordDict) != 0 && pb.codec != codecTextBWT && pb.codec != codecQuick {
 		return pb, false, 0, ErrCorrupt
 	}
-	if (flags&(flagExeSpans|flagDelta)) != 0 && pb.codec == codecTextBWT {
+	if (flags&(flagExeSpans|flagDelta)) != 0 && (pb.codec == codecTextBWT || (flags&flagWordDict) != 0) {
 		return pb, false, 0, ErrCorrupt
 	}
 	if (flags&flagExeSpans) != 0 && (flags&flagDelta) != 0 {

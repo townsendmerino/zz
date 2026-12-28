@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"io"
 	"io/fs"
@@ -77,6 +78,56 @@ func deterministicGoldenCorpus(t *testing.T, goldenDir string) (streamPayload []
 	return streamPayload, archFiles
 }
 
+func buildSegmentedGoldenFixture(t *testing.T, archFiles []zz.File) []byte {
+	t.Helper()
+	srcDir := t.TempDir()
+	ts := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	// Add a 1.2 MiB large file + its 0-byte clone so WithMaxMemory(2 MiB) emits archFlags == 1
+	// containing segKindStream + segKindSolid + entryFlagClone + cracked .zip + empty dir.
+	bigArm := bytes.Repeat(makeSyntheticARM64Code(32*1024), 38) // 1,216 KiB
+	all := append(append([]zz.File(nil), archFiles...),
+		zz.File{Path: "models/weights.bin", Data: bigArm, Mode: 0644, ModTime: ts},
+		zz.File{Path: "worktree/weights_clone.bin", Data: bigArm, Mode: 0644, ModTime: ts},
+	)
+
+	var dirs []string
+	for _, f := range all {
+		full := filepath.Join(srcDir, filepath.FromSlash(f.Path))
+		if f.Mode.IsDir() {
+			if err := os.MkdirAll(full, f.Mode.Perm()); err != nil {
+				t.Fatal(err)
+			}
+			dirs = append(dirs, full)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, filepath.Dir(full))
+		if err := os.WriteFile(full, f.Data, f.Mode.Perm()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(full, f.ModTime, f.ModTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Chtimes(dirs[i], ts, ts)
+	}
+
+	var buf bytes.Buffer
+	if err := zz.PackDir(&buf, srcDir,
+		zz.WithLevel(zz.LevelDefault),
+		zz.WithZipOpen(true),
+		zz.WithMaxMemory(2<<20),
+		zz.WithWorkers(2),
+	); err != nil {
+		t.Fatalf("PackDir segmented golden: %v", err)
+	}
+	return buf.Bytes()
+}
+
 func TestGoldenWireCompatibility(t *testing.T) {
 	goldenDir := filepath.Join("testdata", "golden")
 	streamPayload, archFiles := deterministicGoldenCorpus(t, goldenDir)
@@ -99,6 +150,8 @@ func TestGoldenWireCompatibility(t *testing.T) {
 		{"archive_l3_zip.zz", zz.LevelBest, true},
 	}
 
+	segGoldenPath := filepath.Join(goldenDir, "archive_segmented_l2.zz")
+
 	if *updateGolden {
 		for _, sc := range streamCases {
 			c, err := zz.Compress(nil, streamPayload, zz.WithLevel(sc.level), zz.WithBlockSize(64*1024), zz.WithWorkers(2))
@@ -117,6 +170,9 @@ func TestGoldenWireCompatibility(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(goldenDir, ac.file), buf.Bytes(), 0644); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if err := os.WriteFile(segGoldenPath, buildSegmentedGoldenFixture(t, archFiles), 0644); err != nil {
+			t.Fatal(err)
 		}
 	}
 
@@ -150,6 +206,9 @@ func TestGoldenWireCompatibility(t *testing.T) {
 		if err != nil || len(entries) != len(archFiles) {
 			t.Fatalf("golden %s ListArchive failed: err=%v len=%d", ac.file, err, len(entries))
 		}
+		if _, _, err := zz.VerifyArchive(bytes.NewReader(raw)); err != nil {
+			t.Fatalf("golden %s VerifyArchive failed: %v", ac.file, err)
+		}
 		gotFiles, err := zz.UnpackBytes(raw)
 		if err != nil || len(gotFiles) != len(archFiles) {
 			t.Fatalf("golden %s UnpackBytes failed: err=%v len=%d", ac.file, err, len(gotFiles))
@@ -161,4 +220,99 @@ func TestGoldenWireCompatibility(t *testing.T) {
 			}
 		}
 	}
+
+	// Verify locked segmented ZARC\x00\x02 (archFlags == 1) golden fixture across all archive readers.
+	segRaw, err := os.ReadFile(segGoldenPath)
+	if err != nil {
+		t.Fatalf("missing segmented golden fixture %s: %v", segGoldenPath, err)
+	}
+	segListed, err := zz.ListArchive(bytes.NewReader(segRaw), zz.WithMaxMemory(16<<20))
+	if err != nil || len(segListed) < len(archFiles)+2 {
+		t.Fatalf("segmented golden ListArchive failed: err=%v len=%d", err, len(segListed))
+	}
+	if fCnt, _, err := zz.VerifyArchive(bytes.NewReader(segRaw), zz.WithMaxMemory(4<<20)); err != nil || fCnt != 8 {
+		t.Fatalf("segmented golden VerifyArchive failed: cnt=%d err=%v", fCnt, err)
+	}
+	segFiles, err := zz.UnpackBytes(segRaw, zz.WithMaxMemory(16<<20))
+	if err != nil {
+		t.Fatalf("segmented golden UnpackBytes failed: %v", err)
+	}
+	byPath := make(map[string]zz.File, len(segFiles))
+	for _, f := range segFiles {
+		byPath[f.Path] = f
+	}
+	bigArm := bytes.Repeat(makeSyntheticARM64Code(32*1024), 38)
+	for _, p := range []string{"models/weights.bin", "worktree/weights_clone.bin"} {
+		if !bytes.Equal(byPath[p].Data, bigArm) {
+			t.Fatalf("segmented golden %s payload mismatch", p)
+		}
+	}
+	for _, want := range archFiles {
+		if !want.Mode.IsDir() && !bytes.Equal(byPath[want.Path].Data, want.Data) {
+			t.Fatalf("segmented golden %s payload mismatch", want.Path)
+		}
+	}
+	fltOut := t.TempDir()
+	if err := zz.UnpackDir(bytes.NewReader(segRaw), fltOut, zz.WithMaxMemory(4<<20), zz.WithPathFilter("worktree", "vendor")); err != nil {
+		t.Fatalf("segmented golden filtered UnpackDir failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(fltOut, "worktree/weights_clone.bin")); err != nil || !bytes.Equal(got, bigArm) {
+		t.Fatalf("segmented golden filtered clone mismatch: err=%v", err)
+	}
+}
+
+// TestCrossISAWireDeterminism locks exact v1.0 SHA-256 wire digests across all OSes
+// (Linux, macOS, Windows), architectures (arm64, amd64, 386), SIMD vs. portable builds,
+// and worker counts (w=1 vs. w=4), guaranteeing zero silent encoder drift across platforms.
+func TestCrossISAWireDeterminism(t *testing.T) {
+	goldenDir := filepath.Join("testdata", "golden")
+	streamPayload, archFiles := deterministicGoldenCorpus(t, goldenDir)
+
+	streamDigests := []struct {
+		level      int
+		wantSHA256 string
+	}{
+		{zz.LevelFast, "2cadbaf5636418cac78817b4027d03d156ea840f3a4dc95ba39822c3d4a81145"},
+		{zz.LevelDefault, "893df5364e689be6833164fc6fca8172121c195d6b8ce38906acfc75453ce473"},
+		{zz.LevelBest, "662ef88e329413bf8ebbb002992c95aa69cfc447746beb739a2a0b61c773d6ae"},
+	}
+	for _, tc := range streamDigests {
+		for _, wCnt := range []int{1, 4} {
+			enc, err := zz.Compress(nil, streamPayload, zz.WithLevel(tc.level), zz.WithBlockSize(64*1024), zz.WithWorkers(wCnt))
+			if err != nil {
+				t.Fatalf("Compress L%d w=%d: %v", tc.level, wCnt, err)
+			}
+			got := hexHash(enc)
+			if got != tc.wantSHA256 {
+				t.Errorf("stream L%d w=%d SHA-256=%s, want %s", tc.level, wCnt, got, tc.wantSHA256)
+			}
+		}
+	}
+
+	archDigests := []struct {
+		level      int
+		openZips   bool
+		wantSHA256 string
+	}{
+		{zz.LevelFast, false, "398a330f35f4bebd56d6ea25d1cc1aa5e5ecca92aa0b5b83cd05ae4a25e7804b"},
+		{zz.LevelDefault, false, "1b4a77f42f8cd369195716180d9e970e6ae811cff311f76000bf4f0a9318b435"},
+		{zz.LevelBest, true, "4411cf6b71ce1341905b82b935c037b5e2905b9279c49c6a778689e96458fd6f"},
+	}
+	for _, tc := range archDigests {
+		for _, wCnt := range []int{1, 4} {
+			var b bytes.Buffer
+			if err := zz.PackFiles(&b, archFiles, zz.WithLevel(tc.level), zz.WithZipOpen(tc.openZips), zz.WithBlockSize(64*1024), zz.WithWorkers(wCnt)); err != nil {
+				t.Fatalf("PackFiles L%d w=%d: %v", tc.level, wCnt, err)
+			}
+			got := hexHash(b.Bytes())
+			if got != tc.wantSHA256 {
+				t.Errorf("PackFiles L%d w=%d SHA-256=%s, want %s", tc.level, wCnt, got, tc.wantSHA256)
+			}
+		}
+	}
+}
+
+func hexHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

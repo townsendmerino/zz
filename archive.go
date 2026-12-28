@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/townsendmerino/zz/internal/deflate"
@@ -973,6 +974,47 @@ func isRootCaseInsensitive(root *os.Root) (bool, error) {
 	return false, nil
 }
 
+func foldPathCase(s string) string {
+	hasNonASCII := false
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return strings.ToLower(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		canon := r
+		for f := unicode.SimpleFold(r); f != r && f != 0; f = unicode.SimpleFold(f) {
+			if f < canon {
+				canon = f
+			}
+		}
+		b.WriteRune(canon)
+	}
+	return b.String()
+}
+
+func removeFileInRoot(root *os.Root, relLocal string) error {
+	err := root.Remove(relLocal)
+	if err != nil && runtime.GOOS == "windows" {
+		_ = root.Chmod(relLocal, 0600)
+		err = root.Remove(relLocal)
+	}
+	return err
+}
+
 func writeDirFiles(destDir string, files []File, cfg *config) error {
 	if err := cfg.ctxErr(); err != nil {
 		return err
@@ -1003,7 +1045,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 			return fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
 		}
 		cleanPaths[i] = cp
-		foldedPaths[i] = strings.ToLower(cp)
+		foldedPaths[i] = foldPathCase(cp)
 		isDirFlags[i] = f.Mode.IsDir()
 		if f.Mode.IsDir() {
 			addAncestors(path.Dir(cp))
@@ -1136,7 +1178,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 				if !fi.Mode().IsRegular() {
 					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
 				}
-				if err := root.Remove(relLocal); err != nil {
+				if err := removeFileInRoot(root, relLocal); err != nil {
 					return err
 				}
 			}
@@ -1187,14 +1229,17 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 					}
 					cErr := outF.Close()
 					if wErr != nil {
+						_ = removeFileInRoot(root, relLocal)
 						errOnce.Do(func() { writeErr = wErr })
 						return
 					}
 					if mErr != nil {
+						_ = removeFileInRoot(root, relLocal)
 						errOnce.Do(func() { writeErr = mErr })
 						return
 					}
 					if cErr != nil {
+						_ = removeFileInRoot(root, relLocal)
 						errOnce.Do(func() { writeErr = cErr })
 						return
 					}

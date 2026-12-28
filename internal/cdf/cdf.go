@@ -152,6 +152,7 @@ func (w *Weights) Learn2(m0, m1 *Cdf16, s uint32, rateShift uint32) {
 	const uniW = (uint64(totalWeight) - mainW) / 2
 	s0 := uint64(w.W[0]) * modelProbU64(m0, s)
 	s1 := uint64(w.W[1]) * modelProbU64(m1, s)
+	rateShift = min(rateShift, 7)
 	sum := s0 + s1 + 1
 	t0 := uint32((s0*mainW)/sum + uniW)
 	t1 := totalWeight - t0
@@ -163,6 +164,7 @@ func (w *Weights) Learn2(m0, m1 *Cdf16, s uint32, rateShift uint32) {
 }
 
 func (w *Weights) Learn3(m0, m1, m2 *Cdf16, s uint32, rateShift uint32) {
+	rateShift = min(rateShift, 7)
 	const mainW = (uint64(totalWeight) * 63) / 64
 	const uniW = (uint64(totalWeight) - mainW) / 3
 	s0 := uint64(w.W[0]) * modelProbU64(m0, s)
@@ -182,6 +184,7 @@ func (w *Weights) Learn3(m0, m1, m2 *Cdf16, s uint32, rateShift uint32) {
 }
 
 func (w *Weights) Learn4(m0, m1, m2, m3 *Cdf16, s uint32, rateShift uint32) {
+	rateShift = min(rateShift, 7)
 	const mainW = (uint64(totalWeight) * 63) / 64
 	const uniW = (uint64(totalWeight) - mainW) / 4
 	s0 := uint64(w.W[0]) * modelProbU64(m0, s)
@@ -620,4 +623,53 @@ func (r *RansReader) FinishedCleanly() bool {
 		}
 	}
 	return true
+}
+
+//go:noinline
+func aloneScalarWords(m *Cdf16) (w0, w1, w2, w3 uint64) {
+	var out [16]uint16
+	for i := 1; i < 16; i++ {
+		out[i] = uint16(((uint32(m.C[i]) * WeightSum) >> 16) + uint32(i*Floor))
+	}
+	p := (*[4]uint64)(unsafe.Pointer(&out[0]))
+	return p[0], p[1], p[2], p[3]
+}
+
+//go:noinline
+func mix2ScalarWords(m0, m1 *Cdf16, w *Weights) (r0, r1, r2, r3 uint64) {
+	var out [16]uint16
+	w0, w1 := uint32(w.W[0]), uint32(w.W[1])
+	for i := 1; i < 16; i++ {
+		out[i] = uint16(((uint32(m0.C[i]) * w0) >> 16) + ((uint32(m1.C[i]) * w1) >> 16) + uint32(i*Floor))
+	}
+	p := (*[4]uint64)(unsafe.Pointer(&out[0]))
+	return p[0], p[1], p[2], p[3]
+}
+
+//go:noinline
+func mix3ScalarWords(m0, m1, m2 *Cdf16, w *Weights) (r0, r1, r2, r3 uint64) {
+	var out [17]uint16
+	Mix3Scalar(m0, m1, m2, w, &out)
+	p := (*[4]uint64)(unsafe.Pointer(&out[0]))
+	return p[0], p[1], p[2], p[3]
+}
+
+//go:noinline
+func mix4ScalarWords(m0, m1, m2, m3 *Cdf16, w *Weights) (r0, r1, r2, r3 uint64) {
+	var out [16]uint16
+	w0, w1, w2, w3 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2]), uint32(w.W[3])
+	for i := 1; i < 16; i++ {
+		out[i] = uint16(((uint32(m0.C[i]) * w0) >> 16) + ((uint32(m1.C[i]) * w1) >> 16) + ((uint32(m2.C[i]) * w2) >> 16) + ((uint32(m3.C[i]) * w3) >> 16) + uint32(i*Floor))
+	}
+	p := (*[4]uint64)(unsafe.Pointer(&out[0]))
+	return p[0], p[1], p[2], p[3]
+}
+
+//go:noinline
+func decodeScalarWords(w0, w1, w2, w3 uint64, v uint32) (s, start, freq uint32) {
+	var out [17]uint16
+	p := (*[4]uint64)(unsafe.Pointer(&out[0]))
+	p[0], p[1], p[2], p[3] = w0, w1, w2, w3
+	out[16] = ProbOne
+	return DecodeScalar(&out, v)
 }

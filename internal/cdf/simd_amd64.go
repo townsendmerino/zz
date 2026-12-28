@@ -14,9 +14,29 @@ func SIMDEnabled() bool {
 	return hasAVX2
 }
 
+// Dist16 holds the 16 uint16 cumulative probabilities in 4 scalar uint64 fields (<= Go SSA's
+// 4-field register decomposition limit), so ABIInternal passes/returns it strictly in 4 GP
+// registers (AX, BX, CX, DI): zero VEX YMM instructions execute when !hasAVX2 on pre-AVX CPUs,
+// and zero non-VEX XMM struct-zeroing MOVUPS instructions are emitted when hasAVX2 is active.
 type Dist16 struct {
-	vec    archsimd.Uint16x16
-	scalar [17]uint16
+	w0, w1, w2, w3 uint64
+}
+
+func packDist16AVX2(v archsimd.Uint16x16) Dist16 {
+	lo := v.GetLo().AsUint64x2()
+	hi := v.GetHi().AsUint64x2()
+	return Dist16{
+		w0: lo.GetElem(0),
+		w1: lo.GetElem(1),
+		w2: hi.GetElem(0),
+		w3: hi.GetElem(1),
+	}
+}
+
+func unpackDist16AVX2(d Dist16) archsimd.Uint16x16 {
+	lo := archsimd.BroadcastUint64x2(d.w0).SetElem(1, d.w1)
+	hi := archsimd.BroadcastUint64x2(d.w2).SetElem(1, d.w3)
+	return archsimd.BroadcastUint64x4(0).SetLo(lo).SetHi(hi).AsUint16x16()
 }
 
 var (
@@ -225,56 +245,41 @@ func decodeVecAVX2(res archsimd.Uint16x16, v uint32) (s, start, freq uint32) {
 
 func Alone(m *Cdf16) Dist16 {
 	if hasAVX2 {
-		return Dist16{vec: floor16(scale16(m, WeightSum))}
+		return packDist16AVX2(floor16(scale16(m, WeightSum)))
 	}
-	var out Dist16
-	for i := 1; i < 16; i++ {
-		out.scalar[i] = uint16(((uint32(m.C[i]) * WeightSum) >> 16) + uint32(i*Floor))
-	}
-	out.scalar[16] = ProbOne
-	return out
+	w0, w1, w2, w3 := aloneScalarWords(m)
+	return Dist16{w0: w0, w1: w1, w2: w2, w3: w3}
 }
 
 func Mix2(m0, m1 *Cdf16, w *Weights) Dist16 {
 	if hasAVX2 {
-		return Dist16{vec: floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1])))}
+		return packDist16AVX2(floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1]))))
 	}
-	var out Dist16
-	w0, w1 := uint32(w.W[0]), uint32(w.W[1])
-	for i := 1; i < 16; i++ {
-		out.scalar[i] = uint16(((uint32(m0.C[i]) * w0) >> 16) + ((uint32(m1.C[i]) * w1) >> 16) + uint32(i*Floor))
-	}
-	out.scalar[16] = ProbOne
-	return out
+	w0, w1, w2, w3 := mix2ScalarWords(m0, m1, w)
+	return Dist16{w0: w0, w1: w1, w2: w2, w3: w3}
 }
 
 func Mix3(m0, m1, m2 *Cdf16, w *Weights) Dist16 {
 	if hasAVX2 {
-		return Dist16{vec: floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1])).Add(scale16(m2, w.W[2])))}
+		return packDist16AVX2(floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1])).Add(scale16(m2, w.W[2]))))
 	}
-	var out Dist16
-	Mix3Scalar(m0, m1, m2, w, &out.scalar)
-	return out
+	w0, w1, w2, w3 := mix3ScalarWords(m0, m1, m2, w)
+	return Dist16{w0: w0, w1: w1, w2: w2, w3: w3}
 }
 
 func Mix4(m0, m1, m2, m3 *Cdf16, w *Weights) Dist16 {
 	if hasAVX2 {
-		return Dist16{vec: floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1])).Add(scale16(m2, w.W[2])).Add(scale16(m3, w.W[3])))}
+		return packDist16AVX2(floor16(scale16(m0, w.W[0]).Add(scale16(m1, w.W[1])).Add(scale16(m2, w.W[2])).Add(scale16(m3, w.W[3]))))
 	}
-	var out Dist16
-	w0, w1, w2, w3 := uint32(w.W[0]), uint32(w.W[1]), uint32(w.W[2]), uint32(w.W[3])
-	for i := 1; i < 16; i++ {
-		out.scalar[i] = uint16(((uint32(m0.C[i]) * w0) >> 16) + ((uint32(m1.C[i]) * w1) >> 16) + ((uint32(m2.C[i]) * w2) >> 16) + ((uint32(m3.C[i]) * w3) >> 16) + uint32(i*Floor))
-	}
-	out.scalar[16] = ProbOne
-	return out
+	w0, w1, w2, w3 := mix4ScalarWords(m0, m1, m2, m3, w)
+	return Dist16{w0: w0, w1: w1, w2: w2, w3: w3}
 }
 
 func DecodeDist(d Dist16, v uint32) (s, start, freq uint32) {
 	if hasAVX2 {
-		return decodeVecAVX2(d.vec, v)
+		return decodeVecAVX2(unpackDist16AVX2(d), v)
 	}
-	return DecodeScalar(&d.scalar, v)
+	return decodeScalarWords(d.w0, d.w1, d.w2, d.w3, v)
 }
 
 func decodeAlone(m *Cdf16, v uint32) (s, start, freq uint32) {

@@ -92,10 +92,13 @@ jobs:
             GOOS="${pair%/*}" GOARCH="${pair#*/}" CGO_ENABLED=0 GOEXPERIMENT=simd go build -o /dev/null ./cmd/zz
           done
 
-      - name: Fuzz smoke (FuzzDecompress & FuzzOpenArchive)
+      - name: Fuzz smoke (FuzzDecompress, FuzzOpenArchive, FuzzCompressRoundTrip)
+        env:
+          GOEXPERIMENT: simd
         run: |
           go test -run='^$' -fuzz='^FuzzDecompress$' -fuzztime=5s .
           go test -run='^$' -fuzz='^FuzzOpenArchive$' -fuzztime=5s .
+          go test -run='^$' -fuzz='^FuzzCompressRoundTrip$' -fuzztime=5s .
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

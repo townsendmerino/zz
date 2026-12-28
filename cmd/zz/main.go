@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -289,7 +290,7 @@ func main() {
 	level := zz.LevelDefault
 	openZips := false
 	workers := runtime.NumCPU()
-	maxMem := int64(2 << 30)
+	maxMem := min(int64(2<<30), int64(uint(math.MaxInt)>>2))
 	quiet := false
 
 	var posArgs []string
@@ -481,7 +482,18 @@ func main() {
 			}
 		}
 		t0 := time.Now()
-		f, mapped, cleanup, err := openArchiveSource(archPath, min(maxMem/2, int64(256<<20)))
+		var f *os.File
+		var mapped []byte
+		var cleanup func()
+		var err error
+		if len(filters) == 0 {
+			f, mapped, cleanup, err = openArchiveSource(archPath, min(maxMem/2, int64(256<<20)))
+		} else {
+			f, err = os.Open(archPath)
+			if err == nil {
+				cleanup = func() { _ = f.Close() }
+			}
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "zz x open error: %v\n", err)
 			os.Exit(1)
@@ -489,23 +501,45 @@ func main() {
 		defer cleanup()
 
 		if mapped != nil && len(filters) == 0 {
-			files, uErr := zz.UnpackBytes(mapped, opts...)
-			if uErr == nil {
-				cleanup()
-				mapped = nil
-				if err := zz.ExtractDir(outDir, files, opts...); err != nil {
-					fmt.Fprintf(os.Stderr, "zz x write error: %v\n", err)
-					os.Exit(1)
+			// Only take the in-memory UnpackBytes shortcut when the front index confirms total
+			// uncompressed output fits comfortably inside single-solid memory headroom.
+			singleCap := uint64(min(maxMem/2, int64(256<<20)))
+			canInMem := false
+			if listed, lErr := zz.ListArchive(bytes.NewReader(mapped), opts...); lErr == nil {
+				var totU uint64
+				canInMem = true
+				for _, e := range listed {
+					if e.Size < 0 || uint64(e.Size) > singleCap-totU {
+						canInMem = false
+						break
+					}
+					totU += uint64(e.Size)
 				}
-				if !quiet {
-					fmt.Fprintf(os.Stderr, "unpacked %s -> %s in %v\n", archPath, outDir, time.Since(t0).Round(time.Millisecond))
-				}
-				return
 			}
-			if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
-				fmt.Fprintf(os.Stderr, "zz x seek error: %v\n", sErr)
+			if canInMem {
+				files, uErr := zz.UnpackBytes(mapped, opts...)
+				if uErr == nil {
+					cleanup()
+					mapped = nil
+					if err := zz.ExtractDir(outDir, files, opts...); err != nil {
+						fmt.Fprintf(os.Stderr, "zz x write error: %v\n", err)
+						os.Exit(1)
+					}
+					if !quiet {
+						fmt.Fprintf(os.Stderr, "unpacked %s -> %s in %v\n", archPath, outDir, time.Since(t0).Round(time.Millisecond))
+					}
+					return
+				}
+			}
+			// Unmap before streaming disk extraction via f!
+			cleanup()
+			mapped = nil
+			f, err = os.Open(archPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "zz x open error: %v\n", err)
 				os.Exit(1)
 			}
+			defer f.Close()
 		}
 
 		xOpts := opts
@@ -544,7 +578,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "zz l error: %v\n", err)
 			os.Exit(1)
 		}
-		var total int64
+		var total uint64
 		fileCount := 0
 		for _, e := range entries {
 			ts := "                   "
@@ -555,7 +589,13 @@ func main() {
 				fmt.Printf("d%04o %10s  %s  %s/\n", e.Mode.Perm(), "-", ts, safeDisplayPath(e.Path))
 			} else {
 				fmt.Printf("-%04o %10d  %s  %s\n", e.Mode.Perm(), e.Size, ts, safeDisplayPath(e.Path))
-				total += e.Size
+				if e.Size > 0 {
+					if uint64(e.Size) > math.MaxUint64-total {
+						total = math.MaxUint64
+					} else {
+						total += uint64(e.Size)
+					}
+				}
 				fileCount++
 			}
 		}
@@ -576,7 +616,7 @@ func main() {
 		var src io.Reader = f
 		var stopIn func() bool
 		if mapped != nil {
-			src = newByteSliceReader(mapped)
+			src = bytes.NewReader(mapped)
 		} else {
 			stopIn = context.AfterFunc(ctx, func() { _ = f.Close() })
 		}
@@ -716,7 +756,7 @@ func main() {
 			defer closeInput()
 			var src io.Reader = in
 			if mappedIn != nil {
-				src = newByteSliceReader(mappedIn)
+				src = bytes.NewReader(mappedIn)
 			}
 			zr, err := zz.NewReader(src, opts...)
 			if err != nil {
@@ -741,31 +781,4 @@ func main() {
 	default:
 		failUsage()
 	}
-}
-
-type byteSliceReader struct {
-	b   []byte
-	pos int
-}
-
-func newByteSliceReader(b []byte) *byteSliceReader {
-	return &byteSliceReader{b: b}
-}
-
-func (r *byteSliceReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.b) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.b[r.pos:])
-	r.pos += n
-	return n, nil
-}
-
-func (r *byteSliceReader) ReadByte() (byte, error) {
-	if r.pos >= len(r.b) {
-		return 0, io.EOF
-	}
-	b := r.b[r.pos]
-	r.pos++
-	return b, nil
 }

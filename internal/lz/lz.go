@@ -897,13 +897,11 @@ func encodeExtraLen(col *cdf.Collector, mod *[4]cdf.Cdf16, logMod *cdf.Cdf16, ex
 }
 
 func decodeExtraLen(rd *cdf.RansReader, mod *[4]cdf.Cdf16, logMod *cdf.Cdf16, state int) (uint32, bool) {
-	sym := rd.Decode(state, cdf.Alone(&mod[0]))
-	cdf.AdaptWarm(&mod[0], sym, 5)
+	sym := rd.DecodeAloneAdaptWarm(state, &mod[0], 5)
 	if sym < 15 {
 		return sym, true
 	}
-	g := rd.Decode(state, cdf.Alone(logMod))
-	cdf.AdaptWarm(logMod, g, 5)
+	g := rd.DecodeAloneAdaptWarm(state, logMod, 5)
 	if g == 15 {
 		g += rd.Bits(state, 4)
 	}

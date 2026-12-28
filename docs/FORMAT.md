@@ -83,7 +83,7 @@ Offset  Size   Field
 11      4      compIdxLen (uint32 LE, <= 64 MiB)
 15      4      idxCRC (uint32 LE): CRC-32C of bytes [19 : 19+compIdxLen]
 19      var    Compressed index bytes (compIdxLen bytes)
-19+C    var    Concatenated block payloads (exact sum of all block payloadLen values; no trailing bytes)
+19+C    var    Archive payloads: concatenated block payloads when archFlags == 0 (§3.2), or nSegments segment payloads when archFlags == 1 (§3.3); no trailing bytes
 ```
 
 ### 3.2 Decompressed Index Layout
@@ -141,12 +141,15 @@ Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
 When `PackDir` archives inputs exceeding the single-solid threshold (`min(256 MiB, maxMemory / 2)`) or containing multi-GiB files, it sets `archFlags = 1` (`archFlagSegmented`). The outer 19-byte `ZARC\x00\x02` header is unchanged so `ListArchive` / `zz l` still inspects all entries from the front index alone without reading payload bytes:
 
 1. **Front Index (`archFlags == 1`):**
-   - `archFlags = 1` (`uvarint`), `nSegments` (`uvarint`, `0..1,048,576`), `nFiles` (`uvarint`, `0..1,048,576`).
-   - `nFiles` entry descriptors: `pathLen uvarint + path`, `mode uvarint` (`0..0777`), `entryFlags uint8` (`0x04 = entryFlagModTime`, `0x08 = entryFlagDir`, `0x10 = entryFlagClone`), `size uvarint` (`0..2^63-1`), `crc32 uint32 LE`, optional `modTime uvarint` (ZigZag UTC Unix seconds), and for non-empty regular files either `canonIdx uvarint` (`< i`, if `entryFlagClone` is set, sharing an earlier canonical file of identical `size` and `crc32` for `0` payload bytes) or `(segIdx uvarint, segOrd uvarint)` (bijectively mapping every non-empty unique file into its segment).
-   - `nSegments` segment descriptors: `{segKind uint8 (1 = segKindSolid, 2 = segKindStream), segFileCount uvarint (>= 1; == 1 for segKindStream), segRawBytes uvarint}`.
-2. **Concatenated Segment Payloads (`nSegments` segments immediately following the Front Index):**
-   - **`segKindSolid (1)` (`segRawBytes <= 64 MiB` by default):** `{segByteLen uvarint, innerZARC[segByteLen]}` — a self-contained single-solid `ZARC\x00\x02` (`archFlags == 0`) sub-archive packing `segFileCount` globally content-sorted files (retaining FastCDC dedup, `WordDict`, `FarIndex`, EXE/Delta filters, and optional `-z` `.zip` recipes), skippable in `O(1)` via `segByteLen` during filtered extraction.
-   - **`segKindStream (2)` (large/multi-GiB single file):** Sequence of length-prefixed compressed `ZFRM\x00\x02` chunks `{chunkCompLen uvarint (> 0), ZFRMFrame[chunkCompLen]}` (`16 MiB` raw windows by default) terminated by `chunkCompLen = 0` (`0x00`), enabling constant-memory multi-core compression, verification, extraction, and fast `O(chunks)` seek-skipping of `> 4 GiB` files.
+   - `archFlags = 1` (`uvarint`), `nSegments` (`uvarint`, `0..1,048,576`), `nFiles` (`uvarint`, `0..1,048,576`; `nSegments <= nFiles`).
+   - `nFiles` entry descriptors: `pathLen uvarint + path`, `mode uvarint` (`0..0777`), `entryFlags uint8` (`0x04 = entryFlagModTime`, `0x08 = entryFlagDir`, `0x10 = entryFlagClone`; reserved bits `&^ 0x1C` MUST be `0`), `size uvarint` (`0..2^63-1`), `crc32 uint32 LE`, optional `modTime uvarint` (ZigZag UTC Unix seconds), and:
+     - For directories (`entryFlagDir`) and `0`-byte regular files (`size == 0`): `entryFlagClone` MUST be `0`, `crc32` MUST equal `CRC32C("")`, and no `canonIdx` or `(segIdx, segOrd)` follows.
+     - For non-empty regular files (`size > 0`) with `entryFlagClone` set: `canonIdx uvarint` (`< i`) MUST reference an earlier non-directory, non-clone entry (`(canon.entryFlags & 0x18) == 0`, forbidding chained clones) with identical `size > 0` and `crc32` (`0` payload bytes).
+     - For non-empty unique regular files (`size > 0`, `entryFlagClone == 0`): `(segIdx uvarint, segOrd uvarint)` bijectively assigns every non-empty unique file to a distinct slot in its target segment.
+   - `nSegments` segment descriptors: `{segKind uint8 (1 = segKindSolid, 2 = segKindStream), segFileCount uvarint (>= 1; == 1 for segKindStream), segRawBytes uvarint (> 0, equal to the exact sum of assigned entry sizes)}`; `sum(segFileCount)` MUST equal the count of non-empty unique regular files, with zero unconsumed bytes remaining in the Front Index.
+2. **Concatenated Segment Payloads (`nSegments` segments immediately following the Front Index, with no trailing bytes after segment `nSegments - 1`):**
+   - **`segKindSolid (1)` (`segRawBytes <= 64 MiB` by default):** `{segByteLen uvarint (> 0), innerZARC[segByteLen]}` — a self-contained single-solid `ZARC\x00\x02` (`archFlags == 0`) sub-archive packing `segFileCount` globally content-sorted files whose unpacked `(Path, Size, CRC32)` match each `(segIdx, segOrd)` entry (retaining FastCDC dedup, `WordDict`, `FarIndex`, EXE/Delta filters, and optional `-z` `.zip` recipes), skippable in `O(1)` via `segByteLen` during filtered extraction.
+   - **`segKindStream (2)` (large/multi-GiB single file):** Sequence of length-prefixed compressed `ZFRM\x00\x02` chunks `{chunkCompLen uvarint (> 0), ZFRMFrame[chunkCompLen]}` (`16 MiB` raw windows by default; every chunk MUST decode to `>= 1` byte and their cumulative length and `CRC-32C` MUST equal `size` and `crc32`) terminated by `chunkCompLen = 0` (`0x00`), enabling constant-memory multi-core compression, verification, extraction, and fast `O(chunks)` seek-skipping of `> 4 GiB` files.
 
 ---
 

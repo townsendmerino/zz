@@ -8,6 +8,8 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -53,6 +55,38 @@ func FuzzDecompress(f *testing.F) {
 	})
 }
 
+func FuzzCompressRoundTrip(f *testing.F) {
+	f.Add([]byte(nil), uint8(1), uint8(1))
+	f.Add([]byte("z"), uint8(2), uint8(2))
+	f.Add(makeSyntheticText(4096), uint8(2), uint8(2))
+	f.Add(makeSyntheticARM64Code(4096), uint8(3), uint8(2))
+	f.Add(makeSyntheticX86Code(4096), uint8(1), uint8(4))
+	f.Add(makeSyntheticPCM16Stereo(512), uint8(2), uint8(1))
+
+	f.Fuzz(func(t *testing.T, src []byte, lvlRaw uint8, workersRaw uint8) {
+		if len(src) > 256*1024 {
+			src = src[:256*1024]
+		}
+		lvl := int(lvlRaw%3) + 1
+		workers := int(workersRaw%4) + 1
+
+		comp, err := zz.Compress(nil, src, zz.WithLevel(lvl), zz.WithBlockSize(64*1024), zz.WithWorkers(workers))
+		if err != nil {
+			t.Fatalf("Compress(len=%d, L%d): %v", len(src), lvl, err)
+		}
+		if len(comp) > zz.MaxCompressedLen(len(src)) {
+			t.Fatalf("len(comp)=%d > MaxCompressedLen(%d)=%d", len(comp), len(src), zz.MaxCompressedLen(len(src)))
+		}
+		got, err := zz.Decompress(nil, comp, zz.WithWorkers(workers))
+		if err != nil {
+			t.Fatalf("Decompress(len=%d, L%d): %v", len(src), lvl, err)
+		}
+		if !bytes.Equal(got, src) {
+			t.Fatalf("round-trip mismatch (len=%d, got=%d, L%d)", len(src), len(got), lvl)
+		}
+	})
+}
+
 func FuzzOpenArchive(f *testing.F) {
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
@@ -81,9 +115,38 @@ func FuzzOpenArchive(f *testing.F) {
 		f.Add(uncompBuf.Bytes())
 	}
 
+	// Seed a segmented ZARC\x00\x02 (archFlags == 1) archive with solid, clone, zip, and empty dir entries.
+	if segDir, err := os.MkdirTemp("", "zz-fuzz-seg-*"); err == nil {
+		_ = os.MkdirAll(filepath.Join(segDir, "pkg"), 0755)
+		_ = os.MkdirAll(filepath.Join(segDir, "dup"), 0755)
+		_ = os.MkdirAll(filepath.Join(segDir, "empty"), 0755)
+		blob := bytes.Repeat(makeSyntheticText(4096), 300) // ~1.2 MiB > singleSolidCutoff when maxMemory=2 MiB
+		_ = os.WriteFile(filepath.Join(segDir, "pkg/a.go"), blob, 0644)
+		_ = os.WriteFile(filepath.Join(segDir, "dup/a_clone.go"), blob, 0644)
+		_ = os.WriteFile(filepath.Join(segDir, "pkg/mod.zip"), zipBuf.Bytes(), 0644)
+		var segBuf bytes.Buffer
+		if err := zz.PackDir(&segBuf, segDir, zz.WithLevel(zz.LevelFast), zz.WithZipOpen(true), zz.WithMaxMemory(2<<20)); err == nil {
+			f.Add(segBuf.Bytes())
+		}
+		_ = os.RemoveAll(segDir)
+	}
+
+	exerciseArchive := func(t *testing.T, raw []byte) {
+		opts := []zz.Option{zz.WithMaxMemory(2 << 20), zz.WithMaxOutput(2 << 20), zz.WithWorkers(2)}
+		_, _ = zz.ListArchive(bytes.NewReader(raw), opts...)
+		_, _, _ = zz.VerifyArchive(bytes.NewReader(raw), opts...)
+		_, _ = zz.OpenArchive(raw, opts...)
+		_, _ = zz.UnpackBytes(raw, opts...)
+		// Exercise non-seekable reader path + path-filter seek/skip path into temp dirs when header is plausible.
+		if len(raw) >= 19 && string(raw[:6]) == "ZARC\x00\x02" {
+			_ = zz.UnpackDir(io.NopCloser(bytes.NewReader(raw)), t.TempDir(), opts...)
+			fOpts := append(append([]zz.Option(nil), opts...), zz.WithPathFilter("pkg"))
+			_ = zz.UnpackDir(bytes.NewReader(raw), t.TempDir(), fOpts...)
+		}
+	}
+
 	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = zz.ListArchive(bytes.NewReader(data), zz.WithMaxMemory(2<<20))
-		_, _ = zz.OpenArchive(data, zz.WithMaxMemory(2<<20))
+		exerciseArchive(t, data)
 
 		if len(data) >= 19 && string(data[:6]) == "ZARC\x00\x02" {
 			compIdxLen := binary.LittleEndian.Uint32(data[11:15])
@@ -91,8 +154,7 @@ func FuzzOpenArchive(f *testing.F) {
 				patched := append([]byte(nil), data...)
 				crc := crc32.Checksum(patched[19:19+int(compIdxLen)], fuzzCRC32C)
 				binary.LittleEndian.PutUint32(patched[15:19], crc)
-				_, _ = zz.ListArchive(bytes.NewReader(patched), zz.WithMaxMemory(2<<20))
-				_, _ = zz.OpenArchive(patched, zz.WithMaxMemory(2<<20))
+				exerciseArchive(t, patched)
 			}
 		}
 	})
