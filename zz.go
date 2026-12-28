@@ -57,6 +57,8 @@ var (
 	ErrChecksum = errors.New("zz: checksum mismatch")
 	// ErrLimitExceeded reports input or decoded output exceeding the configured memory cap.
 	ErrLimitExceeded = errors.New("zz: size or memory limit exceeded")
+	// ErrNoMatch reports that no archive entries matched the requested WithPathFilter prefixes.
+	ErrNoMatch = errors.New("zz: no archive entries matched filter")
 )
 
 const (
@@ -87,12 +89,24 @@ func checksum32(data []byte) uint32 {
 }
 
 type config struct {
-	level     int
-	workers   int
-	blockSize int
-	openZips  bool
-	maxMemory int64
-	ctx       context.Context
+	level       int
+	workers     int
+	blockSize   int
+	openZips    bool
+	maxMemory   int64
+	maxOutput   int64
+	pathFilters []string
+	ctx         context.Context
+}
+
+func (c *config) effectiveMaxOutput() uint64 {
+	if c.maxOutput > 0 {
+		return uint64(c.maxOutput)
+	}
+	if uint64(c.maxMemory) > math.MaxUint64/128 {
+		return math.MaxUint64
+	}
+	return uint64(c.maxMemory) * 128
 }
 
 func defaultConfig() config {
@@ -185,6 +199,24 @@ func WithMaxMemory(bytes int64) Option {
 // decompression, directory scanning, and archive packing or extraction.
 func WithContext(ctx context.Context) Option {
 	return func(c *config) { c.ctx = ctx }
+}
+
+// WithMaxOutput bounds the total cumulative bytes extracted to disk by [UnpackDir]
+// (defaults to 128 * [WithMaxMemory] when unset or <= 0).
+func WithMaxOutput(bytes int64) Option {
+	return func(c *config) { c.maxOutput = bytes }
+}
+
+// WithPathFilter restricts [UnpackDir] to extracting only archive entries matching at least
+// one forward-slash path or directory prefix (returning [ErrNoMatch] if none match).
+func WithPathFilter(paths ...string) Option {
+	return func(c *config) {
+		if len(paths) == 0 {
+			c.pathFilters = nil
+			return
+		}
+		c.pathFilters = slices.Clone(paths)
+	}
 }
 
 // SIMDEnabled reports whether hardware SIMD acceleration (ARM64 NEON or AMD64 AVX2) is active.

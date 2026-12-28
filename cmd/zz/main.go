@@ -247,23 +247,6 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func matchesFilter(p string, filters []string) bool {
-	if len(filters) == 0 {
-		return true
-	}
-	for _, flt := range filters {
-		trimmed := strings.TrimSpace(flt)
-		if trimmed == "" {
-			continue
-		}
-		clean := strings.Trim(filepath.ToSlash(trimmed), "/")
-		if clean == "." || p == clean || strings.HasPrefix(p, clean+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 func openArchiveSource(path string, maxMem int64) (f *os.File, mapped []byte, cleanup func(), err error) {
 	f, err = os.Open(path)
 	if err != nil {
@@ -457,7 +440,8 @@ func main() {
 			if origBase == "." || origBase == string(filepath.Separator) || origBase == "" {
 				origBase = filepath.Base(resolvedIn)
 			}
-			if fi, stErr := os.Lstat(resolvedIn); stErr == nil && !fi.IsDir() && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxMem {
+			singleMmapCap := min(maxMem/2, int64(256<<20))
+			if fi, stErr := os.Lstat(resolvedIn); stErr == nil && !fi.IsDir() && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= singleMmapCap {
 				inF, oErr := os.Open(resolvedIn)
 				if oErr == nil {
 					defer inF.Close()
@@ -497,42 +481,46 @@ func main() {
 			}
 		}
 		t0 := time.Now()
-		f, mapped, cleanup, err := openArchiveSource(archPath, maxMem)
+		f, mapped, cleanup, err := openArchiveSource(archPath, min(maxMem/2, int64(256<<20)))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "zz x open error: %v\n", err)
 			os.Exit(1)
 		}
 		defer cleanup()
 
-		var files []zz.File
-		if mapped != nil {
-			files, err = zz.UnpackBytes(mapped, opts...)
-		} else {
-			stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
-			files, err = zz.UnpackFiles(f, opts...)
-			stopIn()
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "zz x unpack error: %v\n", err)
-			os.Exit(1)
-		}
-		cleanup()
-		mapped = nil
-		if len(filters) > 0 {
-			selected := files[:0]
-			for _, fl := range files {
-				if matchesFilter(fl.Path, filters) {
-					selected = append(selected, fl)
+		if mapped != nil && len(filters) == 0 {
+			files, uErr := zz.UnpackBytes(mapped, opts...)
+			if uErr == nil {
+				cleanup()
+				mapped = nil
+				if err := zz.ExtractDir(outDir, files, opts...); err != nil {
+					fmt.Fprintf(os.Stderr, "zz x write error: %v\n", err)
+					os.Exit(1)
 				}
+				if !quiet {
+					fmt.Fprintf(os.Stderr, "unpacked %s -> %s in %v\n", archPath, outDir, time.Since(t0).Round(time.Millisecond))
+				}
+				return
 			}
-			if len(selected) == 0 {
-				fmt.Fprintf(os.Stderr, "zz x error: no archive entries matched %v\n", filters)
+			if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
+				fmt.Fprintf(os.Stderr, "zz x seek error: %v\n", sErr)
 				os.Exit(1)
 			}
-			files = selected
 		}
-		if err := zz.ExtractDir(outDir, files, opts...); err != nil {
-			fmt.Fprintf(os.Stderr, "zz x write error: %v\n", err)
+
+		xOpts := opts
+		if len(filters) > 0 {
+			xOpts = append(append([]zz.Option(nil), opts...), zz.WithPathFilter(filters...))
+		}
+		stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
+		err = zz.UnpackDir(f, outDir, xOpts...)
+		stopIn()
+		if err != nil {
+			if err == zz.ErrNoMatch {
+				fmt.Fprintf(os.Stderr, "zz x error: no archive entries matched %v\n", filters)
+			} else {
+				fmt.Fprintf(os.Stderr, "zz x unpack error: %v\n", err)
+			}
 			os.Exit(1)
 		}
 		if !quiet {
@@ -578,32 +566,27 @@ func main() {
 			failUsage()
 		}
 		t0 := time.Now()
-		f, mapped, cleanup, err := openArchiveSource(posArgs[0], maxMem)
+		f, mapped, cleanup, err := openArchiveSource(posArgs[0], min(maxMem/2, int64(256<<20)))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "zz t error: %v\n", err)
 			os.Exit(1)
 		}
 		defer cleanup()
 
-		var files []zz.File
+		var src io.Reader = f
+		var stopIn func() bool
 		if mapped != nil {
-			files, err = zz.UnpackBytes(mapped, opts...)
+			src = newByteSliceReader(mapped)
 		} else {
-			stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
-			files, err = zz.UnpackFiles(f, opts...)
+			stopIn = context.AfterFunc(ctx, func() { _ = f.Close() })
+		}
+		fileCount, total, err := zz.VerifyArchive(src, opts...)
+		if stopIn != nil {
 			stopIn()
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "zz t FAILED: %v\n", err)
 			os.Exit(1)
-		}
-		var total int64
-		fileCount := 0
-		for _, fl := range files {
-			if !fl.Mode.IsDir() {
-				total += int64(len(fl.Data))
-				fileCount++
-			}
 		}
 		if !quiet {
 			fmt.Fprintf(os.Stderr, "OK: %d files (%.2f MB) verified in %v\n", fileCount, float64(total)/1e6, time.Since(t0).Round(time.Millisecond))

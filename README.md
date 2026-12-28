@@ -26,6 +26,7 @@
   - [2. Pure-Go Library Peers (In-Memory API)](#2-pure-go-library-peers-in-memory-api-8-cores-goexperimentsimd)
   - [3. Standard CLI Compression Utilities (Disk-to-Disk)](#3-standard-cli-compression-utilities-disk-to-disk-8-cores)
   - [4. Memory Footprint (Peak RSS)](#4-memory-footprint-peak-rss-8-cores)
+  - [5. Real-World Cross-OS Scale Test (24.32 GB ML Workspace)](#5-real-world-cross-os-scale-test-2432-gb-ml-workspace)
 - [Documentation](#documentation)
 - [License](#license)
 
@@ -37,7 +38,7 @@
 - **Three clean Go APIs:**
   1. **Single-buffer:** `zz.Compress`, `zz.CompressTo`, `zz.Decompress`, `zz.MaxCompressedLen`
   2. **Streaming I/O:** `zz.NewWriter` (`io.WriteCloser`) and `zz.NewReader` (`io.ReadCloser`) with `Multistream` concatenation support
-  3. **Multi-file archives & `io/fs.FS`:** `zz.PackDir`, `zz.PackFiles`, `zz.ListArchive` (index-only), `zz.UnpackDir`, `zz.UnpackFiles`, `zz.UnpackBytes`, `zz.ExtractDir`, and `zz.OpenArchive` (implements `io/fs.FS`, `io/fs.ReadFileFS`, `io/fs.StatFS`, and `net/http.FS` with HTTP `Range` and `Last-Modified` support)
+  3. **Multi-file archives & `io/fs.FS`:** `zz.PackDir`, `zz.PackFiles`, `zz.ListArchive` (index-only), `zz.VerifyArchive` (bounded-RAM integrity check), `zz.UnpackDir`, `zz.UnpackFiles`, `zz.UnpackBytes`, `zz.ExtractDir`, and `zz.OpenArchive` (implements `io/fs.FS`, `io/fs.ReadFileFS`, `io/fs.StatFS`, and `net/http.FS` with HTTP `Range` and `Last-Modified` support) — scaling seamlessly to multi-`10 GiB` workspaces and `> 4 GiB` single files in bounded memory
 - **Defense-in-depth security:** End-to-end hardware Castagnoli CRC-32C verification on every block, index, file, and frame; progressive decompression against header bombs; strict `zz.WithMaxMemory` budgets; `SIGBUS`-free library I/O; and kernel-confined `os.Root` directory traversal on both packing and extraction.
 
 ---
@@ -83,7 +84,7 @@ GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
 | `LevelBest` (`-3`) | `8 MiB` | Forward-DP optimal LZ parsing (`optLimit=2048`) with `rep[0]` gap-bridging, stratified CSR `FarIndex`, 512 KiB cross-block sliding warmup, and full BWT/LZP vs. LZ racing | Cold storage, release tarballs, maximum ratio while remaining faster than LZMA2/`7zz` |
 | `WithZipOpen` (`-z`) | *(modifier)* | Losslessly cracks nested `.zip`/`.jar`/`.whl`/`.nupkg` RFC-1951 DEFLATE entries into raw payloads + compact hop-rank replay notes so content deduplicates across `.zip` boundaries, then reconstructs **bit-exact** `.zip` bytes on unpack | Go module caches, Java `.jar`/Maven trees, Python wheelhouse bundles |
 
-In multi-file archives (`ZARC\x00\x02`), files are grouped by content affinity (source code -> markup/config -> native binaries -> cracked `.zip` payloads -> general binary) and passed through parallel 2 MiB-sharded gear-hash **FastCDC** deduplication before block compression. Incompressible high-entropy chunks automatically bypass compression into zero-expansion stored blocks.
+In multi-file archives (`ZARC\x00\x02`), files are grouped by content affinity (source code -> markup/config -> native binaries -> cracked `.zip` payloads -> general binary) and passed through parallel 2 MiB-sharded gear-hash **FastCDC** deduplication before block compression. Workspaces exceeding `256 MiB` (or `maxMemory / 2`) or containing multi-GiB files automatically use 64-bit segmented `ZARC\x00\x02` (`archFlagSegmented`): whole-file duplicates across worktrees or builds collapse to **`0` payload bytes** (`entryFlagClone`), unique files pack into globally content-sorted `64 MiB` solid sub-archives, and `> 64 MiB` / `> 4 GiB` files stream in `16 MiB` multi-core `ZFRM` windows with seek-accelerated selective extraction. Incompressible high-entropy chunks automatically bypass compression into zero-expansion stored blocks.
 
 ---
 
@@ -169,8 +170,17 @@ for _, e := range entries {
 	fmt.Printf("%v %10d %s\n", e.Mode, e.Size, e.Path)
 }
 
-// Extract safely to disk (kernel-confined via os.OpenRoot):
-if err := zz.UnpackDir(archiveReader, "./restored", zz.WithMaxMemory(1<<30)); err != nil {
+// Verify all block, recipe, and per-file CRC-32C checksums in bounded memory:
+files, totalBytes, err := zz.VerifyArchive(archiveReader, zz.WithMaxMemory(1<<30))
+if err != nil {
+	log.Fatal(err)
+}
+
+// Extract safely to disk (kernel-confined via os.OpenRoot; optional WithPathFilter seek-skips unneeded segments):
+if err := zz.UnpackDir(archiveReader, "./restored",
+	zz.WithMaxMemory(1<<30),
+	zz.WithPathFilter("cmd", "docs/README.md"),
+); err != nil {
 	log.Fatal(err)
 }
 
@@ -188,8 +198,10 @@ http.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(arc
 - `zz.WithWorkers(n)` — cap concurrent worker goroutines (`<= 0` uses `runtime.NumCPU()`, clamped to `1024`).
 - `zz.WithBlockSize(bytes)` — override uncompressed frame/archive block size (clamped to `[64 KiB, 16 MiB]`).
 - `zz.WithZipOpen(true)` — enable lossless `.zip`/`.jar`/`.whl` DEFLATE decomposition in `PackFiles`/`PackDir`.
-- `zz.WithMaxMemory(bytes)` — enforce a strict memory ceiling on uncompressed output, metadata tables, and block sizes (default `1 GiB` in `package zz`, `2 GiB` in `cmd/zz`); returns `zz.ErrLimitExceeded` when exceeded.
-- `zz.WithContext(ctx)` — cancel in-flight compression, decompression, directory walking, or extraction cleanly.
+- `zz.WithMaxMemory(bytes)` — enforce a strict memory ceiling on uncompressed in-memory output, metadata tables, and block/segment working sets (default `1 GiB` in `package zz`, `2 GiB` in `cmd/zz`); returns `zz.ErrLimitExceeded` when exceeded.
+- `zz.WithMaxOutput(bytes)` — cap cumulative bytes extracted to disk by `zz.UnpackDir` (defaults to `128 × WithMaxMemory` when unset or `<= 0`).
+- `zz.WithPathFilter(paths...)` — restrict `zz.UnpackDir` to matching forward-slash file or directory prefixes, seek-skipping unrelated segments in segmented archives (returns `zz.ErrNoMatch` if no entries match).
+- `zz.WithContext(ctx)` — cancel in-flight compression, decompression, directory walking, verification, or extraction cleanly.
 
 ---
 
@@ -370,6 +382,25 @@ Measured via `/usr/bin/time -l` (`maximum resident set size`) on a **107.55 MiB*
 | `zstd -19 -T0` (stream) | 17.29 MiB (16.08%) | 9.74s | 455.0 MiB | 0.12s | 13.8 MiB |
 | `xz -6 -T0` (stream) | 16.21 MiB (15.07%) | 5.78s | 590.6 MiB | 0.27s | 166.1 MiB |
 | `xz -9 -T0` (stream) | 15.44 MiB (14.35%) | 25.03s | 797.9 MiB | 0.80s | 188.8 MiB |
+
+### 5. Real-World Cross-OS Scale Test (`24.32 GB` ML Workspace)
+
+End-to-end cross-OS archiving, verification, and round-trip extraction of a full **`24.32 GB`** (`24,315,360,488` B) [`goinfer`](https://github.com/townsendmerino/goinfer) development workspace (**`223,005` regular files, `11,026` directories**, including `.git` packfiles, multiple local worktrees, `.whl`/`.zip` artifacts, and **`3 × 4.25 GB` `model.safetensors` weights**) across **macOS Apple M1 Pro (`darwin/arm64` NEON, 8 cores, APFS)** and **Nobara Linux (`linux/amd64` AVX2, AMD Ryzen 9 5900XT 16C/32T, ext4 SSD)** — verified bit-for-bit via full-tree `SHA-256`:
+
+#### Linux SSD Head-to-Head (`24.32 GB`, `223,005` Files — AMD Ryzen 9 5900XT, 16C/32T)
+
+| Archiver & Mode | Archive Size | Ratio | Pack Time | Pack Speed | Pack Peak RSS | Unpack Time (`223k` files) | Unpack Speed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`zz c -1 -z` (Fast + `.zip` dedup)** | **`8.10 GB`** | **`33.32%`** | **`21.4s`** | **`1,134 MB/s`** | **`541.8 MiB`** | **`51.4s`** (`364.8 MiB` RSS) | **`473 MB/s`** |
+| **`zz c -2 -z` (Default + `.zip` dedup)** | **`7.58 GB`** | **`31.18%`** | *(multi-lane rANS/BWT)* | — | bounded `64 MiB` segs | verified `100%` `CRC-32C` | — |
+| `tar + zstd -3 -T0` | `17.23 GB` (`2.13×` larger) | `70.84%` | `21.5s` | `1,130 MB/s` | `303.5 MiB` | `103.1s` (`2.01×` slower) | `236 MB/s` |
+| `7z a -mx=1 -mmt=on` | `16.67 GB` (`2.06×` larger) | `68.56%` | `162.7s` (`7.59×` slower) | `149 MB/s` | `428.5 MiB` | — | — |
+
+#### Cross-OS Round-Trip Highlights (`macOS ARM64 NEON ↔ Linux AMD64 AVX2`)
+
+- **Bounded-RAM `24.32 GB` Packing on 8-Core Laptop (`macOS M1 Pro`):** `zz c -1` packed all `223,005` files (including `> 4 GiB` `.safetensors` weights) to **`8.11 GB` (`33.34%`)** in **`61.6s` (`395 MB/s`)** at **`509.5 MiB` Peak RSS**; `zz l` listed all `234,031` archive entries from the front index in **`735 ms`** (`0` payload bytes read).
+- **`1.90 GB/s` Integrity Verification & Bit-Exact Cross-OS Extraction:** `zz t` on Linux verified every block and per-file `CRC-32C` of the macOS-built archive in **`12.8s` (`1,904 MB/s`, `343.1 MiB` Peak RSS)**, and `zz x` restored all `223,005` files in **`51.4s`** with a **`100%` full-tree `SHA-256` match** against macOS.
+- **Reverse `Linux (-2 -z, 7.58 GB) → macOS` Verification & Seek-Skipped Subtree Extraction:** `zz t` on macOS verified the Linux-built `-2 -z` archive in **`56.7s` (`429 MB/s`, `463.7 MiB` Peak RSS)**, and `zz x archive.zz ./out decoder cmd internal` seek-skipped `~20 GB` of unselected segments to extract `4.36 GB` (including `4.25 GB` `model.safetensors`) in **`34.8s`** (`478.4 MiB` Peak RSS, `100%` `SHA-256` match).
 
 ---
 

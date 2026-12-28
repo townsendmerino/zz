@@ -4,6 +4,26 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.4] - 2026-12-27
+
+Multi-`10 GiB` / `> 4 GiB`-file 64-bit segmented archive streaming and AMD64 AVX2 VEX-codegen release candidate (**100% backward-compatible** with all `v0.1.0`–`v1.0.0-rc.3` `ZFRM\x00\x02` frames and `ZARC\x00\x02` `archFlags == 0` single-solid archives).
+
+### Added
+- **64-Bit Segmented Multi-File Archiving (`ZARC\x00\x02` `archFlagSegmented`, `archive_segmented.go`, `archive.go`, `cmd/zz`, `docs/FORMAT.md`):**
+  - Lifts the `4 GiB` (`uint32`) and whole-archive-in-RAM limits when `PackDir` / `zz c` archives trees exceeding `min(256 MiB, maxMemory / 2)` or containing multi-GiB files (`> 4 GiB` `.safetensors`, VM images, database snapshots), while keeping smaller archives on the exact single-solid `archFlags == 0` layout.
+  - **`0`-Byte Whole-File Duplicate Sharing (`entryFlagClone`):** Parallel `128 KiB`-buffered directory pre-scan (`maxDiskIOWorkers = 8`) identifies identical files via `SHA-256-128 + CRC-32C + uint64 Size` and records them as `0`-byte metadata clones referencing an earlier canonical entry (collapsing duplicate worktrees and build artifacts without re-reading or re-compressing payload bytes).
+  - **Bounded `64 MiB` Content-Sorted Solid Segments & `16 MiB`-Chunked Large-File Streams:** Groups unique files `<= 64 MiB` globally by content class into self-contained `64 MiB` `segKindSolid` `ZARC` sub-archives (preserving cross-file FastCDC dedup, `WordDict`, `FarIndex`, EXE/Delta pre-filters, and `-z` `.zip` DEFLATE decomposition) while streaming `> 64 MiB` / `> 4 GiB` single files through `16 MiB`-batched `segKindStream` `ZFRM` chunks in constant memory.
+  - **Bounded-RAM `zz.VerifyArchive`, `zz.WithPathFilter`, & `zz.WithMaxOutput` (`zz.go`, `archive_segmented.go`, `cmd/zz`):**
+    - `zz.VerifyArchive` (`zz t`) verifies all front-index, solid-segment, streamed-chunk, and per-file `CRC-32C` checksums of multi-`10 GiB` archives in bounded RAM (`~343–464 MiB` Peak RSS on a `24.32 GB` archive).
+    - `zz.WithPathFilter` (`zz x <archive> <out> <paths...>`) seek-skips unneeded solid and streamed segments in `O(segments)` (returning `zz.ErrNoMatch` if no entries match), automatically redirecting excluded canonical donors when a matching clone is requested.
+    - `zz.WithMaxOutput` bounds total cumulative bytes written to disk by `UnpackDir` independently of the in-memory `WithMaxMemory` working-set cap.
+
+### Fixed & Improved
+- **14.2× Faster AMD64 AVX2 `Cdf16` Decode + Adapt (`internal/cdf/simd_amd64.go`):**
+  - Eliminated Go 1.27 `archsimd`'s legacy non-VEX SSE2 `MOVQ` emission inside variable `Int16x16.ShiftAllRight(rate)` (which triggered ~70-cycle hardware AVX-SSE transition stalls while `YMM` upper bits were live), replacing variable shifts with branchless pure-VEX `VPMULHW` + immediate `VPSRAW $1` tables, register-only `VPSHUFB` (`PermuteOrZero`) symbol-pair extraction, and full inlining (`BenchmarkMix3DecodeAdaptWarm3` on `AMD Ryzen 9 5900XT` jumps **14.2×** from `5.74 MB/s` to **`81.49 MB/s`** per core while remaining 100% bit-identical to scalar and ARM64 NEON).
+- **Empty-Destination Fast Path & Disk Reader Pacing (`archive.go`, `archive_segmented.go`):**
+  - Added an `O(1)` empty-destination precheck in `writeDirFiles` that skips `O(N)` per-entry `Lstat` syscalls on fresh extraction directories (`234,031` fewer syscalls on `223k`-file unpacks) and capped concurrent filesystem reader/cloner goroutines at `maxDiskIOWorkers = 8` to prevent seek thrashing on high-core-count machines.
+
 ## [v1.0.0-rc.3] - 2026-12-27
 
 Final pre-`1.0.0` audit, memory, and edge-case hardening release candidate (**100% wire-compatible** with `v1.0.0-rc.1` / `rc.2` `ZFRM\x00\x02` and `ZARC\x00\x02`).

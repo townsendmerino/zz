@@ -580,6 +580,9 @@ func UnpackBytes(archive []byte, opts ...Option) ([]File, error) {
 	if err := cfg.ctxErr(); err != nil {
 		return nil, err
 	}
+	if okSeg, files, err := tryUnpackSegmentedBytes(archive, cfg); okSeg {
+		return files, err
+	}
 	return unpackArchiveBytes(archive, cfg)
 }
 
@@ -589,6 +592,17 @@ func UnpackFiles(r io.Reader, opts ...Option) ([]File, error) {
 	if err := cfg.ctxErr(); err != nil {
 		return nil, err
 	}
+	rawIndex, err := readArchiveFrontIndex(r, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if peekArchFlags(rawIndex) == archFlagSegmented {
+		return unpackSegmentedFilesFromReader(rawIndex, r, cfg)
+	}
+	return unpackClassicFilesAfterIndex(rawIndex, r, cfg)
+}
+
+func readArchiveFrontIndex(r io.Reader, cfg config) ([]byte, error) {
 	var hdr [19]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -620,11 +634,10 @@ func UnpackFiles(r io.Reader, opts ...Option) ([]File, error) {
 	if checksum32(compIdx) != wantIdxCRC {
 		return nil, ErrChecksum
 	}
-	rawIndex, err := decodeIndexPayload(idxFlag, compIdx, int(rawIdxLenU))
-	if err != nil {
-		return nil, err
-	}
-	compIdx = nil
+	return decodeIndexPayload(idxFlag, compIdx, int(rawIdxLenU))
+}
+
+func unpackClassicFilesAfterIndex(rawIndex []byte, r io.Reader, cfg config) ([]File, error) {
 	parsed, err := parseArchiveIndex(rawIndex, cfg, nil)
 	rawIndex = nil
 	if err != nil {
@@ -672,40 +685,12 @@ func ListArchive(r io.Reader, opts ...Option) ([]ArchiveEntry, error) {
 	if err := cfg.ctxErr(); err != nil {
 		return nil, err
 	}
-	var hdr [19]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrCorrupt
-		}
-		return nil, err
-	}
-	if string(hdr[:6]) != archiveMagic {
-		return nil, ErrCorrupt
-	}
-	idxFlag := hdr[6]
-	rawIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[7:11]))
-	compIdxLenU := uint64(binary.LittleEndian.Uint32(hdr[11:15]))
-	wantIdxCRC := binary.LittleEndian.Uint32(hdr[15:19])
-	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes {
-		return nil, ErrCorrupt
-	}
-	idxCap := effectiveIndexCap(cfg.maxMemory)
-	if rawIdxLenU > idxCap || compIdxLenU > idxCap {
-		return nil, ErrLimitExceeded
-	}
-	compIdx, err := readSliceBounded(r, int(compIdxLenU))
-	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrCorrupt
-		}
-		return nil, err
-	}
-	if checksum32(compIdx) != wantIdxCRC {
-		return nil, ErrChecksum
-	}
-	rawIndex, err := decodeIndexPayload(idxFlag, compIdx, int(rawIdxLenU))
+	rawIndex, err := readArchiveFrontIndex(r, cfg)
 	if err != nil {
 		return nil, err
+	}
+	if peekArchFlags(rawIndex) == archFlagSegmented {
+		return listSegmentedArchive(rawIndex, cfg)
 	}
 	parsed, err := parseArchiveIndex(rawIndex, cfg, nil)
 	if err != nil {
@@ -726,18 +711,16 @@ func ListArchive(r io.Reader, opts ...Option) ([]ArchiveEntry, error) {
 
 // PackDir scans root (a single regular file or directory tree), preserves file and directory
 // permissions, modification timestamps, and empty subdirectories, groups files by content
-// similarity, and writes a compressed archive to w. Symlinks and special files inside
+// similarity, and writes a compressed archive to w. Inputs exceeding the single-solid memory
+// threshold or containing multi-GiB files automatically stream in bounded-memory 64 MiB solid
+// segments with 0-byte whole-file duplicate deduplication. Symlinks and special files inside
 // directories are skipped; all directory reads are confined to root via [os.Root].
 func PackDir(w io.Writer, root string, opts ...Option) error {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	files, err := loadDirFiles(root, &cfg)
-	if err != nil {
-		return err
-	}
-	return packArchiveToWriter(w, files, cfg, true)
+	return packDirAuto(w, root, cfg)
 }
 
 // ExtractDir writes verified [File] entries safely under destDir using kernel-confined [os.Root]
@@ -748,12 +731,43 @@ func ExtractDir(destDir string, files []File, opts ...Option) error {
 }
 
 // UnpackDir reads and verifies a multi-file archive from r and extracts all directories and files
-// safely under destDir using kernel-confined [os.Root] handles.
+// (or those matching [WithPathFilter]) safely under destDir using kernel-confined [os.Root] handles.
 func UnpackDir(r io.Reader, destDir string, opts ...Option) error {
 	cfg := applyOptions(opts)
-	files, err := UnpackFiles(r, opts...)
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+	rawIndex, err := readArchiveFrontIndex(r, cfg)
 	if err != nil {
 		return err
+	}
+	if peekArchFlags(rawIndex) == archFlagSegmented {
+		return unpackSegmentedToDir(rawIndex, r, destDir, cfg)
+	}
+	files, err := unpackClassicFilesAfterIndex(rawIndex, r, cfg)
+	if err != nil {
+		return err
+	}
+	if len(cfg.pathFilters) > 0 {
+		selected := files[:0]
+		for _, fl := range files {
+			if matchesArchiveFilter(fl.Path, cfg.pathFilters) {
+				selected = append(selected, fl)
+			}
+		}
+		if len(selected) == 0 {
+			return ErrNoMatch
+		}
+		files = selected
+	}
+	if maxOut := cfg.effectiveMaxOutput(); maxOut < math.MaxUint64 {
+		var tot uint64
+		for _, fl := range files {
+			if uint64(len(fl.Data)) > maxOut-tot {
+				return ErrLimitExceeded
+			}
+			tot += uint64(len(fl.Data))
+		}
 	}
 	return writeDirFiles(destDir, files, &cfg)
 }
@@ -888,7 +902,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 		var budget atomic.Int64
 		budget.Store(cfg.maxMemory)
 
-		nW := min(cfg.workers*2, len(fileItems))
+		nW := min(min(cfg.workers, maxDiskIOWorkers), len(fileItems))
 		idxCh := make(chan int, len(fileItems))
 		for i := range fileItems {
 			idxCh <- i
@@ -1015,6 +1029,10 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return err
 	}
+	destWasEmpty := false
+	if topEnts, rErr := os.ReadDir(destDir); rErr == nil && len(topEnts) == 0 {
+		destWasEmpty = true
+	}
 	root, err := os.OpenRoot(destDir)
 	if err != nil {
 		return err
@@ -1059,32 +1077,34 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
-		if fi, err := root.Lstat(d); err == nil {
-			if (fi.Mode() & os.ModeSymlink) != 0 {
-				return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
-			}
-			if !fi.IsDir() {
-				return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
-			}
-			curPerm := fi.Mode().Perm()
-			if !explicitDir[d] {
-				dirs[d] = curPerm
-			}
-			finalPerm := dirs[d] & 0777
-			workPerm := curPerm | 0700
-			if explicitDir[d] {
-				workPerm = finalPerm | 0700
-			}
-			if curPerm != workPerm {
-				if err := root.Chmod(d, workPerm); err != nil {
-					return err
+		if !destWasEmpty {
+			if fi, err := root.Lstat(d); err == nil {
+				if (fi.Mode() & os.ModeSymlink) != 0 {
+					return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
 				}
+				if !fi.IsDir() {
+					return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
+				}
+				curPerm := fi.Mode().Perm()
+				if !explicitDir[d] {
+					dirs[d] = curPerm
+				}
+				finalPerm := dirs[d] & 0777
+				workPerm := curPerm | 0700
+				if explicitDir[d] {
+					workPerm = finalPerm | 0700
+				}
+				if curPerm != workPerm {
+					if err := root.Chmod(d, workPerm); err != nil {
+						return err
+					}
+				}
+				if explicitDir[d] || workPerm != finalPerm {
+					needsChmod[d] = true
+				}
+				touchedDirs = append(touchedDirs, d)
+				continue
 			}
-			if explicitDir[d] || workPerm != finalPerm {
-				needsChmod[d] = true
-			}
-			touchedDirs = append(touchedDirs, d)
-			continue
 		}
 		finalPerm := dirs[d] & 0777
 		workPerm := finalPerm | 0700
@@ -1104,19 +1124,21 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
-	// Serial pre-pass removes pre-existing regular files so parallel O_CREATE|O_EXCL workers
-	// never race or silently lose files on case-insensitive or Unicode-normalizing filesystems.
-	for _, i := range regIndices {
-		if err := cfg.ctxErr(); err != nil {
-			return err
-		}
-		relLocal := filepath.FromSlash(cleanPaths[i])
-		if fi, err := root.Lstat(relLocal); err == nil {
-			if !fi.Mode().IsRegular() {
-				return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
-			}
-			if err := root.Remove(relLocal); err != nil {
+	if !destWasEmpty {
+		// Serial pre-pass removes pre-existing regular files so parallel O_CREATE|O_EXCL workers
+		// never race or silently lose files on case-insensitive or Unicode-normalizing filesystems.
+		for _, i := range regIndices {
+			if err := cfg.ctxErr(); err != nil {
 				return err
+			}
+			relLocal := filepath.FromSlash(cleanPaths[i])
+			if fi, err := root.Lstat(relLocal); err == nil {
+				if !fi.Mode().IsRegular() {
+					return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
+				}
+				if err := root.Remove(relLocal); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1131,7 +1153,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		var writeErr error
 		var errOnce sync.Once
 		var wg sync.WaitGroup
-		nW := min(cfg.workers*2, len(regIndices))
+		nW := min(min(cfg.workers, maxDiskIOWorkers), len(regIndices))
 		wg.Add(nW)
 		for range nW {
 			go func() {
@@ -3160,7 +3182,13 @@ func OpenArchive(data []byte, opts ...Option) (*Archive, error) {
 	if err := cfg.ctxErr(); err != nil {
 		return nil, err
 	}
-	files, err := unpackArchiveBytes(data, cfg)
+	var files []File
+	var err error
+	if okSeg, segFiles, segErr := tryUnpackSegmentedBytes(data, cfg); okSeg {
+		files, err = segFiles, segErr
+	} else {
+		files, err = unpackArchiveBytes(data, cfg)
+	}
 	if err != nil {
 		return nil, err
 	}

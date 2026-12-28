@@ -706,3 +706,147 @@ func TestPre10CarbonReviewRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestSegmentedArchiveStreamingClonesAndFilterSeek(t *testing.T) {
+	srcDir := t.TempDir()
+
+	// Force segmented mode under a tight 8 MiB WithMaxMemory cap (cutoff = 4 MiB, segTarget = 2 MiB):
+	// - 2 identical 3.5 MiB high-entropy binary blobs (> 2 MiB segTarget -> segKindStream + 0-byte entryFlagClone!)
+	// - 20 source/JSON files + duplicate source files + an embedded .zip + empty dir.
+	bigWeights := make([]byte, 3500*1024)
+	for i := 0; i+8 <= len(bigWeights); i += 8 {
+		binary.LittleEndian.PutUint64(bigWeights[i:], uint64(i)*0x9E3779B97F4A7C15^0xBF58476D1CE4E5B9)
+	}
+	for _, rel := range []string{"models/a/weights.safetensors", "worktrees/dup/weights.safetensors"} {
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, bigWeights, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	zf, err := zw.Create("nested/hello.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = zf.Write(bytes.Repeat([]byte("package nested\nfunc Run() int { return 42 }\n"), 300))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "cache"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "cache/mod.zip"), zipBuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 20 {
+		body := bytes.Repeat([]byte("package engine\n// Segmented solid block test file\n"), 600)
+		body = append(body, byte('A'+(i%5))) // 4x duplicate groups across 20 files!
+		full := filepath.Join(srcDir, "pkg", "sub", "f_"+string(rune('a'+i))+".go")
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, body, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "empty_dir"), 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	archPath := filepath.Join(t.TempDir(), "segmented.zz")
+	af, err := os.Create(archPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zz.PackDir(af, srcDir, zz.WithLevel(zz.LevelDefault), zz.WithZipOpen(true), zz.WithMaxMemory(8<<20), zz.WithWorkers(4)); err != nil {
+		_ = af.Close()
+		t.Fatalf("segmented PackDir failed: %v", err)
+	}
+	if err := af.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	archBytes, err := os.ReadFile(archPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate 3.5 MiB high-entropy file must be deduplicated via entryFlagClone (< 4.2 MiB total archive!).
+	if len(archBytes) >= 4300*1024 {
+		t.Fatalf("expected 0-byte clone dedup on 2x3.5 MiB incompressible blobs (<4.3 MiB), got %d B", len(archBytes))
+	}
+
+	// 1. Header-only ListArchive must succeed even when payload bytes are stripped completely!
+	compIdxLen := int(binary.LittleEndian.Uint32(archBytes[11:15]))
+	headerAndIndexOnly := archBytes[:19+compIdxLen]
+	listed, err := zz.ListArchive(bytes.NewReader(headerAndIndexOnly), zz.WithMaxMemory(8<<20))
+	if err != nil {
+		t.Fatalf("header-only ListArchive on segmented archive failed: %v", err)
+	}
+	if len(listed) < 23 {
+		t.Fatalf("unexpected entry count from ListArchive: %d", len(listed))
+	}
+
+	// 2. Bounded-memory VerifyArchive must pass on intact archive and fail on payload bit flip.
+	fCnt, totB, err := zz.VerifyArchive(bytes.NewReader(archBytes), zz.WithMaxMemory(8<<20), zz.WithWorkers(4))
+	if err != nil || fCnt != 23 || totB <= int64(len(bigWeights)*2) {
+		t.Fatalf("VerifyArchive failed: cnt=%d tot=%d err=%v", fCnt, totB, err)
+	}
+	corruptCopy := bytes.Clone(archBytes)
+	corruptCopy[len(corruptCopy)-17] ^= 0xFF
+	if _, _, err := zz.VerifyArchive(bytes.NewReader(corruptCopy), zz.WithMaxMemory(8<<20)); err == nil {
+		t.Fatal("expected VerifyArchive error on corrupted segmented payload")
+	}
+
+	// 3. Full UnpackDir under tight 8 MiB WithMaxMemory cap must restore all files & clones bit-for-bit.
+	fullOut := t.TempDir()
+	rf, err := os.Open(archPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = zz.UnpackDir(rf, fullOut, zz.WithMaxMemory(8<<20), zz.WithWorkers(4))
+	_ = rf.Close()
+	if err != nil {
+		t.Fatalf("segmented UnpackDir failed: %v", err)
+	}
+	for _, rel := range []string{"models/a/weights.safetensors", "worktrees/dup/weights.safetensors"} {
+		got, rErr := os.ReadFile(filepath.Join(fullOut, filepath.FromSlash(rel)))
+		if rErr != nil || !bytes.Equal(got, bigWeights) {
+			t.Fatalf("mismatch on extracted %s: err=%v", rel, rErr)
+		}
+	}
+	gotZip, err := os.ReadFile(filepath.Join(fullOut, "cache/mod.zip"))
+	if err != nil || !bytes.Equal(gotZip, zipBuf.Bytes()) {
+		t.Fatalf("mismatch on cracked .zip inside segmented archive: err=%v", err)
+	}
+
+	// 4. Filtered UnpackDir requesting ONLY the clone ("worktrees/dup") while excluding canonical ("models/a")
+	// must extract ONLY worktrees/dup/weights.safetensors and write zero excluded paths.
+	fltOut := t.TempDir()
+	rf2, err := os.Open(archPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = zz.UnpackDir(rf2, fltOut, zz.WithMaxMemory(8<<20), zz.WithPathFilter("worktrees/dup"))
+	_ = rf2.Close()
+	if err != nil {
+		t.Fatalf("filtered clone UnpackDir failed: %v", err)
+	}
+	gotCloneOnly, err := os.ReadFile(filepath.Join(fltOut, "worktrees/dup/weights.safetensors"))
+	if err != nil || !bytes.Equal(gotCloneOnly, bigWeights) {
+		t.Fatalf("filtered clone content mismatch: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fltOut, "models")); !os.IsNotExist(err) {
+		t.Fatalf("excluded canonical path was unexpectedly extracted: err=%v", err)
+	}
+
+	// 5. WithMaxOutput disk-bomb guard rejects extraction before writing exceeding total bytes.
+	if err := zz.UnpackDir(bytes.NewReader(archBytes), t.TempDir(), zz.WithMaxMemory(8<<20), zz.WithMaxOutput(2<<20)); !errors.Is(err, zz.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded from WithMaxOutput(2 MiB), got %v", err)
+	}
+}

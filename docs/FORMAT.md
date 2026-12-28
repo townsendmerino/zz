@@ -90,7 +90,7 @@ Offset  Size   Field
 
 Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
 
-1. **`archFlags` (`uvarint`):** Reserved archive feature flags (`0` in `v1.0`; unknown bits rejected with `ErrCorrupt`).
+1. **`archFlags` (`uvarint`):** Archive layout flags (`0` = single-solid archive index below; `1` = `archFlagSegmented` 64-bit multi-segment archive index §3.3; unknown bits rejected with `ErrCorrupt`).
 2. **`streamLen` (`uvarint`):** Total byte length of the post-dedup reconstructed virtual stream (`<= 4 GiB - 1`).
 3. **`liveLen` (`uvarint`):** Total byte length of the deduplicated `live` stream (`liveLen <= streamLen`), equal to the sum of all block `rawLen` values.
 4. **Shared `WordDict`:** `dictLen` (`uvarint`, `0..4 MiB`, `<= streamLen`) followed by `dictLen` raw dictionary bytes shared across archive text blocks.
@@ -135,6 +135,18 @@ Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
      - When `lane == laneTextBWT` and `usedLZP` is false: `lzpLen == (midLen if usedDict else rawLen) < 16 MiB`, and `midLen == 0` if `usedDict` is false.
      - On all other lanes: `lzpLen == 0`, and `midLen == 0` unless `usedDict` is set.
    - Optional `exeSpans` (if `hasSpans`, validated per §2.2.5) and `deltaStride` (`uint8` in `{1, 2, 3, 4, 8}`, if `hasDelta`).
+
+### 3.3 Segmented 64-Bit Multi-Segment Layout (`archFlags == 1`)
+
+When `PackDir` archives inputs exceeding the single-solid threshold (`min(256 MiB, maxMemory / 2)`) or containing multi-GiB files, it sets `archFlags = 1` (`archFlagSegmented`). The outer 19-byte `ZARC\x00\x02` header is unchanged so `ListArchive` / `zz l` still inspects all entries from the front index alone without reading payload bytes:
+
+1. **Front Index (`archFlags == 1`):**
+   - `archFlags = 1` (`uvarint`), `nSegments` (`uvarint`, `0..1,048,576`), `nFiles` (`uvarint`, `0..1,048,576`).
+   - `nFiles` entry descriptors: `pathLen uvarint + path`, `mode uvarint` (`0..0777`), `entryFlags uint8` (`0x04 = entryFlagModTime`, `0x08 = entryFlagDir`, `0x10 = entryFlagClone`), `size uvarint` (`0..2^63-1`), `crc32 uint32 LE`, optional `modTime uvarint` (ZigZag UTC Unix seconds), and for non-empty regular files either `canonIdx uvarint` (`< i`, if `entryFlagClone` is set, sharing an earlier canonical file of identical `size` and `crc32` for `0` payload bytes) or `(segIdx uvarint, segOrd uvarint)` (bijectively mapping every non-empty unique file into its segment).
+   - `nSegments` segment descriptors: `{segKind uint8 (1 = segKindSolid, 2 = segKindStream), segFileCount uvarint (>= 1; == 1 for segKindStream), segRawBytes uvarint}`.
+2. **Concatenated Segment Payloads (`nSegments` segments immediately following the Front Index):**
+   - **`segKindSolid (1)` (`segRawBytes <= 64 MiB` by default):** `{segByteLen uvarint, innerZARC[segByteLen]}` — a self-contained single-solid `ZARC\x00\x02` (`archFlags == 0`) sub-archive packing `segFileCount` globally content-sorted files (retaining FastCDC dedup, `WordDict`, `FarIndex`, EXE/Delta filters, and optional `-z` `.zip` recipes), skippable in `O(1)` via `segByteLen` during filtered extraction.
+   - **`segKindStream (2)` (large/multi-GiB single file):** Sequence of length-prefixed compressed `ZFRM\x00\x02` chunks `{chunkCompLen uvarint (> 0), ZFRMFrame[chunkCompLen]}` (`16 MiB` raw windows by default) terminated by `chunkCompLen = 0` (`0x00`), enabling constant-memory multi-core compression, verification, extraction, and fast `O(chunks)` seek-skipping of `> 4 GiB` files.
 
 ---
 
