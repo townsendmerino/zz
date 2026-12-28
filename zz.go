@@ -67,7 +67,7 @@ const (
 	maxBlockSize           = 16 << 20
 	defaultLimit           = 1 << 30
 	maxPoolRetain          = 8 << 20
-	maxU32ArenaRetainBytes = 10 << 20
+	maxU32ArenaRetainBytes = 20 << 20
 
 	codecStored  uint8 = 0
 	codecQuick   uint8 = 1

@@ -10,6 +10,7 @@ import (
 	"debug/macho"
 	"debug/pe"
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -118,8 +119,8 @@ func DetectSpans(data []byte) []CodeSpan {
 				for _, sec := range f.Sections {
 					if (sec.Flags&(0x80000000|0x00000400)) != 0 && sec.Size >= 64 {
 						off := uint64(sec.Offset)
-						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(sec.Size, uint64(len(data))-off)
+						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
+							sz := min(sec.Size, min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
 							}
@@ -147,8 +148,8 @@ func DetectSpans(data []byte) []CodeSpan {
 				for _, sec := range f.Sections {
 					if sec.Type == elf.SHT_PROGBITS && (sec.Flags&elf.SHF_EXECINSTR) != 0 && sec.Size >= 64 {
 						off := sec.Offset
-						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(sec.Size, uint64(len(data))-off)
+						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
+							sz := min(sec.Size, min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
 							}
@@ -176,8 +177,8 @@ func DetectSpans(data []byte) []CodeSpan {
 				for _, sec := range f.Sections {
 					if (sec.Characteristics&(0x00000020|0x20000000)) != 0 && sec.Size >= 64 {
 						off := uint64(sec.Offset)
-						if off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(uint64(sec.Size), uint64(len(data))-off)
+						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
+							sz := min(uint64(sec.Size), min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
 							if sz >= 64 {
 								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
 							}
@@ -193,13 +194,17 @@ func DetectSpans(data []byte) []CodeSpan {
 
 	var spans []CodeSpan
 	const win = 4096
+	minRawSpan := uint32(win)
+	if len(data) >= 16384 {
+		minRawSpan = 2 * win
+	}
 	var curArch uint8
 	var spanStart int
-	limit := len(data) &^ 3
+	limit := int(min(uint64(len(data)), uint64(math.MaxUint32))) &^ 3
 	for off := 0; off+win <= limit; off += win {
 		wArch := detectWindowArch(data[off : off+win])
 		if wArch != curArch {
-			if curArch != 0 {
+			if curArch != 0 && uint32(off-spanStart) >= minRawSpan {
 				spans = append(spans, CodeSpan{Offset: uint32(spanStart), Size: uint32(off - spanStart), Arch: curArch})
 			}
 			curArch = wArch
@@ -208,7 +213,7 @@ func DetectSpans(data []byte) []CodeSpan {
 	}
 	if curArch != 0 {
 		end := (limit / win) * win
-		if end > spanStart {
+		if end > spanStart && uint32(end-spanStart) >= minRawSpan {
 			spans = append(spans, CodeSpan{Offset: uint32(spanStart), Size: uint32(end - spanStart), Arch: curArch})
 		}
 	}
@@ -216,14 +221,21 @@ func DetectSpans(data []byte) []CodeSpan {
 }
 
 func detectWindowArch(chunk []byte) uint8 {
-	var armHits int
+	var armHits, armAnchors int
 	for i := 0; i+4 <= len(chunk); i += 4 {
 		w := binary.LittleEndian.Uint32(chunk[i:])
 		switch {
+		case (w & 0xFFFFFC1F) == 0xD65F0000: // RET Rn (including 0xD65F03C0)
+			armHits += 4
+			armAnchors++
+		case w == 0x910003FD || w == 0xD503233F || w == 0xD50323BF: // MOV x29,sp / PACIASP / AUTIASP
+			armHits += 3
+			armAnchors++
+		case (w & 0xFE007FFF) == 0xA8007BFD: // 64-bit STP/LDP x29, x30, [sp, #imm] (signed/pre/post-index)
+			armHits += 3
+			armAnchors++
 		case (w & 0xFC000000) == 0x94000000:
 			armHits += 3
-		case w == 0xD65F03C0:
-			armHits += 4
 		case (w & 0x9F000000) == 0x90000000:
 			armHits += 2
 		case (w&0xFFC003FF) == 0xA98003FD || (w&0x7F800000) == 0x29000000:
@@ -232,7 +244,7 @@ func detectWindowArch(chunk []byte) uint8 {
 			armHits++
 		}
 	}
-	if armHits >= 96 {
+	if armHits >= 96 && armAnchors >= 2 {
 		return ArchARM64
 	}
 
