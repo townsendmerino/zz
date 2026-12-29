@@ -4,6 +4,20 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.7] - 2026-12-29
+
+December 2026 correctness review remediation release candidate hardening crash-safe atomic extraction, `WithZipOpen` (`-z`) memory-cap backoff, layout-independent `PackFiles` ordering, directory `umask` / mode `0000` / special-bit fidelity, and non-portable path handling (**100% wire-compatible** with all `v0.1.0`–`v1.0.0-rc.6` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Fixed & Hardened
+- **Crash-Safe Atomic Extraction Staging & `SIGHUP` Handling (`archive.go`, `archive_segmented.go`, `cmd/zz`):**
+  - Replaced upfront `.zz-old-*` destination file moves during `UnpackDir` / `ExtractDir` / `zz x` with `.zz-new-*` staging and atomic publish on `commit()` so every replaced file stays reachable under its own name with either old or new contents even under `SIGKILL`, and added `SIGHUP` rollback handling in `cmd/zz`.
+- **`WithZipOpen` (`-z`) Memory-Cap Backoff & In-Place Streamed Segment Decode (`archive.go`, `archive_segmented.go`):**
+  - Enforced full unpack-memory validation across single-solid and segmented layouts when `-z` / `WithZipOpen(true)` is enabled—automatically routing to segmented mode or progressively backing off `.zip`/`.jar` inflation instead of failing packs under tight `--max-memory` caps—and decoded streamed segments directly into preallocated buffers in `UnpackBytes`, `UnpackFiles`, and `OpenArchive`.
+- **Layout-Independent `PackFiles` Entry Order & Directory Mode Fidelity (`archive.go`, `archive_segmented.go`):**
+  - Preserved caller entry order in `PackFiles` segmented archives so `UnpackFiles` and `UnpackBytes` return entries in identical order regardless of archive layout, and explicitly applied `Chmod` to newly created directories on Unix so `umask` never strips group/world bits (`0775`, `0777`).
+- **Mode `0000` Preservation, Root Special Bits (`07000`), & Non-Portable Path Policy (`archive.go`, `zz.go`, `cmd/zz`, `docs/FORMAT.md`):**
+  - Preserved explicit `0000` file and directory permissions without replacing them with `0644`/`0755` defaults, carried `setuid`/`setgid`/`sticky` bits (`07000`) and restored them when running as root, and skipped non-portable paths during directory walks with warnings by default while adding `WithWarningHandler`, `WithStrictPaths` / `--strict-paths`, and `ErrInvalidPath`.
+
 ## [v1.0.0-rc.6] - 2026-12-28
 
 Final Anthropic Claude Sonnet pre-`1.0` hardening release candidate (**100% wire-compatible** with all `v0.1.0`–`v1.0.0-rc.5` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
