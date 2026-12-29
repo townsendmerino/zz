@@ -34,8 +34,8 @@ func assertOldCopiesIntact(t *testing.T, dst string, old map[string][]byte) {
 		}
 	}
 	err := filepath.WalkDir(dst, func(p string, d os.DirEntry, err error) error {
-		if err == nil && strings.HasPrefix(d.Name(), ".zz-old-") {
-			t.Errorf("set-aside file left behind: %s", p)
+		if err == nil && (strings.HasPrefix(d.Name(), ".zz-old-") || strings.HasPrefix(d.Name(), ".zz-new-")) {
+			t.Errorf("staging or set-aside file left behind: %s", p)
 		}
 		return err
 	})

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
 	"math"
 	"runtime"
 	"slices"
@@ -59,6 +60,8 @@ var (
 	ErrLimitExceeded = errors.New("zz: size or memory limit exceeded")
 	// ErrNoMatch reports that no archive entries matched the requested WithPathFilter prefixes.
 	ErrNoMatch = errors.New("zz: no archive entries matched filter")
+	// ErrInvalidPath reports a caller-supplied or strict-walk path that violates zz's archive path rules.
+	ErrInvalidPath = fmt.Errorf("%w: zz: invalid or non-portable archive path", fs.ErrInvalid)
 )
 
 const (
@@ -89,14 +92,17 @@ func checksum32(data []byte) uint32 {
 }
 
 type config struct {
-	level       int
-	workers     int
-	blockSize   int
-	openZips    bool
-	maxMemory   int64
-	maxOutput   int64
-	pathFilters []string
-	ctx         context.Context
+	level        int
+	workers      int
+	blockSize    int
+	openZips     bool
+	strictPaths  bool
+	warnFn       func(string)
+	zipBudgetCap int64 // optional internal cap (>0) on retained cracked-zip bytes inside a solid pack
+	maxMemory    int64
+	maxOutput    int64
+	pathFilters  []string
+	ctx          context.Context
 }
 
 func (c *config) effectiveMaxOutput() uint64 {
@@ -122,6 +128,12 @@ func (c *config) ctxErr() error {
 		return nil
 	}
 	return c.ctx.Err()
+}
+
+func (c *config) warnf(format string, args ...any) {
+	if c.warnFn != nil {
+		c.warnFn(fmt.Sprintf(format, args...))
+	}
 }
 
 func (c *config) effectiveBlockSize() int {
@@ -220,6 +232,18 @@ func WithPathFilter(paths ...string) Option {
 		}
 		c.pathFilters = slices.Clone(paths)
 	}
+}
+
+// WithStrictPaths makes [PackDir] fail with [ErrInvalidPath] when encountering a filename
+// outside zz's portable archive path rules instead of skipping it with a warning.
+func WithStrictPaths(enable bool) Option {
+	return func(c *config) { c.strictPaths = enable }
+}
+
+// WithWarningHandler registers an optional callback for non-fatal warnings emitted during
+// directory scanning (such as skipped non-portable filenames).
+func WithWarningHandler(fn func(string)) Option {
+	return func(c *config) { c.warnFn = fn }
 }
 
 // SIMDEnabled reports whether hardware SIMD acceleration (ARM64 NEON or AMD64 AVX2) is active.

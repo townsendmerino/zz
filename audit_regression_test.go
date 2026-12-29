@@ -198,8 +198,8 @@ func TestAuditPathPortabilityAndSlashFirstConflict(t *testing.T) {
 	}
 	for _, bp := range badPaths {
 		var buf bytes.Buffer
-		if err := zz.PackFiles(&buf, []zz.File{{Path: bp, Data: []byte("x")}}); !errors.Is(err, zz.ErrCorrupt) {
-			t.Fatalf("expected ErrCorrupt for non-portable path %q, got %v", bp, err)
+		if err := zz.PackFiles(&buf, []zz.File{{Path: bp, Data: []byte("x")}}); !errors.Is(err, zz.ErrInvalidPath) {
+			t.Fatalf("expected ErrInvalidPath for non-portable path %q, got %v", bp, err)
 		}
 	}
 

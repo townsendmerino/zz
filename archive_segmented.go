@@ -127,6 +127,78 @@ func segmentedBudgets(cfg config) (segTarget uint64, streamChunkBytes int, err e
 	return uint64(sc), int(sc), nil
 }
 
+func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes uint64, availBeforeSeg int64, cfg config) error {
+	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
+	fitsBudget := func(avail int64) bool {
+		sLen := segBuf.Len()
+		if sLen <= 0 || uint64(sLen) >= maxChunkCap || int64(sLen) >= avail {
+			return false
+		}
+		return archiveFitsUnpackMemory(segBuf.Bytes(), avail-int64(sLen))
+	}
+
+	if !cfg.openZips {
+		segBuf.Reset()
+		if err := packArchiveToWriter(segBuf, segFiles, cfg, false); err != nil {
+			if errors.Is(err, errNeedsSegmented) {
+				return ErrLimitExceeded
+			}
+			return err
+		}
+		if fitsBudget(cfg.maxMemory) {
+			return nil
+		}
+		return ErrLimitExceeded
+	}
+
+	targetAvail := cfg.maxMemory
+	if availBeforeSeg > 0 && availBeforeSeg < targetAvail {
+		targetAvail = availBeforeSeg
+	}
+
+	if targetAvail >= int64(segRawBytes)+4096 {
+		segBuf.Reset()
+		segCfg := cfg
+		if targetAvail < cfg.maxMemory {
+			capGuess := targetAvail - int64(segRawBytes)
+			if segCfg.zipBudgetCap <= 0 || capGuess < segCfg.zipBudgetCap {
+				segCfg.zipBudgetCap = capGuess
+			}
+		}
+		if err := packArchiveToWriter(segBuf, segFiles, segCfg, false); err == nil && fitsBudget(targetAvail) {
+			return nil
+		}
+
+		room := targetAvail - 2*int64(segRawBytes) - (64 << 10)
+		for _, tryCap := range []int64{room, room / 2} {
+			if tryCap <= 0 {
+				continue
+			}
+			segBuf.Reset()
+			tryCfg := cfg
+			tryCfg.zipBudgetCap = tryCap
+			if pErr := packArchiveToWriter(segBuf, segFiles, tryCfg, false); pErr == nil && fitsBudget(targetAvail) {
+				return nil
+			}
+		}
+	}
+
+	segBuf.Reset()
+	closedCfg := cfg
+	closedCfg.openZips = false
+	closedCfg.zipBudgetCap = 0
+	if pErr := packArchiveToWriter(segBuf, segFiles, closedCfg, false); pErr != nil {
+		if errors.Is(pErr, errNeedsSegmented) {
+			return ErrLimitExceeded
+		}
+		return pErr
+	}
+	if fitsBudget(targetAvail) || fitsBudget(cfg.maxMemory) {
+		return nil
+	}
+	return ErrLimitExceeded
+}
+
 func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 	if len(files) > maxFilesCount {
 		return fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
@@ -135,11 +207,10 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 	if err != nil {
 		return err
 	}
-	entries := make([]segPlanEntry, 0, len(files))
-	fileOrigIdx := make([]int, 0, len(files))
-	var dirOrigIdxs []int
+	entries := make([]segPlanEntry, len(files))
+	var totalAllBytes uint64
 	for i := range files {
-		cp, sErr := sanitizeRelPath(files[i].Path)
+		cp, sErr := sanitizeCallerRelPath(files[i].Path)
 		if sErr != nil {
 			return sErr
 		}
@@ -147,61 +218,27 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 			if len(files[i].Data) != 0 {
 				return fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
 			}
-			dirOrigIdxs = append(dirOrigIdxs, i)
-		} else {
-			perm := files[i].Mode.Perm()
-			if perm == 0 {
-				perm = 0644
-			}
-			data := files[i].Data
-			entries = append(entries, segPlanEntry{
+			entries[i] = segPlanEntry{
 				path:    cp,
-				mode:    perm,
+				mode:    files[i].Mode,
 				modTime: files[i].ModTime.UTC().Truncate(time.Second),
-				size:    uint64(len(data)),
+				isDir:   true,
+				crc:     checksum32(nil),
+			}
+		} else {
+			data := files[i].Data
+			sz := uint64(len(data))
+			totalAllBytes = satAddU64(totalAllBytes, sz)
+			entries[i] = segPlanEntry{
+				path:    cp,
+				mode:    files[i].Mode,
+				modTime: files[i].ModTime.UTC().Truncate(time.Second),
+				size:    sz,
 				crc:     checksum32(data),
 				sha256:  sha256.Sum256(data),
-				class:   classifyFileHead(data[:min(len(data), 4096)], uint64(len(data)), segTarget, cfg.openZips),
-			})
-			fileOrigIdx = append(fileOrigIdx, i)
+				class:   classifyFileHead(data[:min(len(data), 4096)], sz, segTarget, cfg.openZips),
+			}
 		}
-	}
-	slices.SortFunc(dirOrigIdxs, func(a, b int) int {
-		ca, _ := sanitizeRelPath(files[a].Path)
-		cb, _ := sanitizeRelPath(files[b].Path)
-		return cmp.Compare(ca, cb)
-	})
-	// Sort regular file entries canonically by path while tracking original File indices.
-	order := make([]int, len(entries))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		return cmp.Compare(entries[a].path, entries[b].path)
-	})
-	sortedEntries := make([]segPlanEntry, 0, len(files))
-	sortedOrigIdx := make([]int, len(order))
-	for pos, old := range order {
-		sortedEntries = append(sortedEntries, entries[old])
-		sortedOrigIdx[pos] = fileOrigIdx[old]
-	}
-	entries = sortedEntries
-	fileOrigIdx = sortedOrigIdx
-	fileCount := len(entries)
-
-	for _, di := range dirOrigIdxs {
-		cp, _ := sanitizeRelPath(files[di].Path)
-		perm := files[di].Mode.Perm()
-		if perm == 0 {
-			perm = 0755
-		}
-		entries = append(entries, segPlanEntry{
-			path:    cp,
-			mode:    fs.ModeDir | perm,
-			modTime: files[di].ModTime.UTC().Truncate(time.Second),
-			isDir:   true,
-			crc:     checksum32(nil),
-		})
 	}
 
 	cleanRel := make([]string, len(entries))
@@ -216,11 +253,11 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 	cleanRel = nil
 	isDirFlags = nil
 
-	seenByDigest := make(map[segDupKey]int, fileCount/2+8)
+	seenByDigest := make(map[segDupKey]int, len(entries)/2+8)
 	var textUnique, exeUnique, binUnique, zipUnique, largeUnique []int
-	for i := range fileCount {
+	for i := range entries {
 		e := &entries[i]
-		if e.size == 0 {
+		if e.isDir || e.size == 0 {
 			continue
 		}
 		dk := segDupKey{size: e.size, crc: e.crc, sha256: e.sha256}
@@ -294,35 +331,32 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
+	trackRetained := totalAllBytes <= uint64(cfg.maxMemory)
+	var retainedBeforeSeg uint64
 
 	for sIdx := range segments {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
 		seg := &segments[sIdx]
+		availBeforeSeg := cfg.maxMemory
+		if trackRetained {
+			availBeforeSeg = cfg.maxMemory - int64(retainedBeforeSeg)
+		}
 		if seg.kind == segKindSolid {
 			segFiles := make([]File, len(seg.entryIdxs))
 			for ord, eIdx := range seg.entryIdxs {
 				e := &entries[eIdx]
-				orig := &files[fileOrigIdx[eIdx]]
+				orig := &files[eIdx]
 				segFiles[ord] = File{
 					Path:    e.path,
 					Data:    orig.Data,
-					Mode:    e.mode.Perm(),
+					Mode:    e.mode,
 					ModTime: e.modTime,
 				}
 			}
-			segBuf.Reset()
-			segCfg := cfg
-			segCfg.maxMemory = max(int64(4096), cfg.maxMemory-int64(seg.rawBytes)-1024)
-			if cfg.openZips {
-				segCfg.maxMemory = min(segCfg.maxMemory, max(int64(4096), cfg.maxMemory/2))
-			}
-			if err := packArchiveToWriter(&segBuf, segFiles, segCfg, false); err != nil {
+			if err := packSolidSegmentBounded(&segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg); err != nil {
 				return err
-			}
-			if uint64(segBuf.Len()) >= maxChunkCap {
-				return ErrLimitExceeded
 			}
 			if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
 				return err
@@ -333,7 +367,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 		} else {
 			eIdx := seg.entryIdxs[0]
 			e := &entries[eIdx]
-			data := files[fileOrigIdx[eIdx]].Data
+			data := files[eIdx].Data
 			bSize := min(cfg.effectiveBlockSize(), max(minBlockSize, streamChunkBytes))
 			for off := 0; off < len(data); off += streamChunkBytes {
 				if err := cfg.ctxErr(); err != nil {
@@ -367,6 +401,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 			}
 			_ = e
 		}
+		retainedBeforeSeg = satAddU64(retainedBeforeSeg, seg.rawBytes)
 	}
 	return bw.Flush()
 }
@@ -410,7 +445,10 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			if len(files) == 1 {
 				files[0].Path = origBase
 			}
-			return packArchiveToWriter(w, files, cfg, true)
+			pErr := packArchiveToWriter(w, files, cfg, false)
+			if !errors.Is(pErr, errNeedsSegmented) {
+				return pErr
+			}
 		}
 		return packSingleLargeFileSegmented(w, root, origBase, info, cfg)
 	}
@@ -442,6 +480,16 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 		if p == "." {
 			return nil
 		}
+		if _, sErr := sanitizeCallerRelPath(p); sErr != nil {
+			if cfg.strictPaths {
+				return sErr
+			}
+			cfg.warnf("zz: skipping non-portable path %q", p)
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if len(fileItems)+len(dirEntries) >= maxFilesCount {
 			return ErrLimitExceeded
 		}
@@ -452,7 +500,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			}
 			dirEntries = append(dirEntries, File{
 				Path:    p,
-				Mode:    fs.ModeDir | fi.Mode().Perm(),
+				Mode:    scannedDiskMode(fi.Mode(), true),
 				ModTime: fi.ModTime().UTC().Truncate(time.Second),
 			})
 			return nil
@@ -471,7 +519,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			}
 			fileItems = append(fileItems, walkItem{
 				rel:     p,
-				mode:    fi.Mode().Perm(),
+				mode:    scannedDiskMode(fi.Mode(), false),
 				modTime: fi.ModTime().UTC().Truncate(time.Second),
 				size:    fi.Size(),
 			})
@@ -527,7 +575,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 						files[idx] = File{
 							Path:    it.rel,
 							Data:    b,
-							Mode:    fi.Mode().Perm(),
+							Mode:    scannedDiskMode(fi.Mode(), false),
 							ModTime: fi.ModTime().UTC().Truncate(time.Second),
 						}
 					}
@@ -539,39 +587,35 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			}
 		}
 		files = append(files, dirEntries...)
-		return packArchiveToWriter(w, files, cfg, true)
+		pErr := packArchiveToWriter(w, files, cfg, false)
+		if !errors.Is(pErr, errNeedsSegmented) {
+			return pErr
+		}
+		files = nil
 	}
 
 	entries := make([]segPlanEntry, 0, len(fileItems)+len(dirEntries))
 	for _, it := range fileItems {
-		cp, err := sanitizeRelPath(it.rel)
+		cp, err := sanitizeCallerRelPath(it.rel)
 		if err != nil {
 			return err
 		}
-		perm := it.mode.Perm()
-		if perm == 0 {
-			perm = 0644
-		}
 		entries = append(entries, segPlanEntry{
 			path:    cp,
-			mode:    perm,
+			mode:    it.mode,
 			modTime: it.modTime,
 			size:    uint64(it.size),
 		})
 	}
 	fileCount := len(entries)
 	for _, de := range dirEntries {
-		cp, err := sanitizeRelPath(de.Path)
+		cp, err := sanitizeCallerRelPath(de.Path)
 		if err != nil {
 			return err
 		}
-		perm := de.Mode.Perm()
-		if perm == 0 {
-			perm = 0755
-		}
 		entries = append(entries, segPlanEntry{
 			path:    cp,
-			mode:    fs.ModeDir | perm,
+			mode:    de.Mode,
 			modTime: de.ModTime,
 			isDir:   true,
 			crc:     checksum32(nil),
@@ -790,14 +834,20 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	var streamRawBuf []byte
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
+	trackRetained := walkTotal <= uint64(cfg.maxMemory)
+	var retainedBeforeSeg uint64
 
 	for sIdx := range segments {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
 		seg := &segments[sIdx]
+		availBeforeSeg := cfg.maxMemory
+		if trackRetained {
+			availBeforeSeg = cfg.maxMemory - int64(retainedBeforeSeg)
+		}
 		if seg.kind == segKindSolid {
-			if err := writeSolidSegmentFromRoot(bw, &segBuf, osRoot, entries, seg, cfg); err != nil {
+			if err := writeSolidSegmentFromRoot(bw, &segBuf, osRoot, entries, seg, availBeforeSeg, cfg); err != nil {
 				return err
 			}
 		} else {
@@ -822,12 +872,13 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 				return err
 			}
 		}
+		retainedBeforeSeg = satAddU64(retainedBeforeSeg, seg.rawBytes)
 	}
 	return bw.Flush()
 }
 
 func packSingleLargeFileSegmented(w io.Writer, filePath, archiveRelPath string, info fs.FileInfo, cfg config) error {
-	cp, err := sanitizeRelPath(archiveRelPath)
+	cp, err := sanitizeCallerRelPath(archiveRelPath)
 	if err != nil {
 		return err
 	}
@@ -877,13 +928,9 @@ func packSingleLargeFileSegmented(w io.Writer, filePath, archiveRelPath string, 
 		return err
 	}
 
-	perm := info.Mode().Perm()
-	if perm == 0 {
-		perm = 0644
-	}
 	entries := []segPlanEntry{{
 		path:    cp,
-		mode:    perm,
+		mode:    scannedDiskMode(info.Mode(), false),
 		modTime: info.ModTime().UTC().Truncate(time.Second),
 		size:    sz,
 		crc:     crc,
@@ -1028,7 +1075,7 @@ func writeSegmentedFrontIndex(bw *bufio.Writer, entries []segPlanEntry, segments
 		e := &entries[i]
 		putUvar(&idxBuf, uint64(len(e.path)))
 		idxBuf.WriteString(e.path)
-		putUvar(&idxBuf, uint64(e.mode.Perm()))
+		putUvar(&idxBuf, uint64(encodePosixWireMode(e.mode, e.isDir)))
 		var ef byte
 		if !e.modTime.IsZero() {
 			ef |= entryFlagModTime
@@ -1115,7 +1162,7 @@ func writeUvarToWriter(w io.Writer, v uint64) error {
 	return err
 }
 
-func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *os.Root, entries []segPlanEntry, seg *segPlanSegment, cfg config) error {
+func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *os.Root, entries []segPlanEntry, seg *segPlanSegment, availBeforeSeg int64, cfg config) error {
 	segFiles := make([]File, len(seg.entryIdxs))
 	var next atomic.Int64
 	var readErr error
@@ -1176,7 +1223,7 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 				segFiles[ord] = File{
 					Path:    e.path,
 					Data:    buf,
-					Mode:    e.mode.Perm(),
+					Mode:    e.mode,
 					ModTime: e.modTime,
 				}
 			}
@@ -1187,19 +1234,10 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 		return readErr
 	}
 
-	segBuf.Reset()
-	segCfg := cfg
-	segCfg.maxMemory = max(int64(4096), cfg.maxMemory-int64(seg.rawBytes)-1024)
-	if cfg.openZips {
-		segCfg.maxMemory = min(segCfg.maxMemory, max(int64(4096), cfg.maxMemory/2))
-	}
-	if err := packArchiveToWriter(segBuf, segFiles, segCfg, true); err != nil {
+	if err := packSolidSegmentBounded(segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg); err != nil {
 		return err
 	}
 	segFiles = nil
-	if uint64(segBuf.Len()) >= min(uint64(cfg.maxMemory), maxSafeAllocUint64()) {
-		return ErrLimitExceeded
-	}
 
 	if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
 		return err
@@ -1362,23 +1400,14 @@ func parseSegmentedIndex(rawIndex []byte, cfg config) (*parsedSegmentedIndex, er
 		crc := binary.LittleEndian.Uint32(crcBytes[:])
 		entryIsDir[i] = isDir
 
-		mode := fs.FileMode(modeU) & 0777
+		mode := decodePosixWireMode(modeU, isDir)
 		if isDir {
 			if isClone || szU != 0 || crc != checksum32(nil) {
 				return nil, ErrCorrupt
 			}
-			if mode == 0 {
-				mode = 0755
-			}
-			mode |= fs.ModeDir
-		} else {
-			if mode == 0 {
-				mode = 0644
-			}
-			if szU == 0 {
-				if isClone || crc != checksum32(nil) {
-					return nil, ErrCorrupt
-				}
+		} else if szU == 0 {
+			if isClone || crc != checksum32(nil) {
+				return nil, ErrCorrupt
 			}
 		}
 
@@ -1810,17 +1839,17 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	foldedPaths = nil
 	isDirFlags = nil
 
-	// Track any donor file lacking owner-read permission (e.g. 0111/0200) so cloneSegmentedFileInRoot
-	// can read it cleanly before we restore its exact final permission mode.
+	// Track any donor file lacking owner-read permission (e.g. 0000/0111/0200) so cloneSegmentedFileInRoot
+	// can read its staged copy cleanly before we restore its exact final permission mode prior to commit().
 	var donorNeedsReadFix map[int]fs.FileMode
 	for _, pair := range clonePairs {
 		donorIdx := pair[1]
-		perm := parsed.entries[donorIdx].mode.Perm()
-		if perm != 0 && (perm&0400) == 0 {
+		finalMode := applyExtractFileMode(parsed.entries[donorIdx].mode, true)
+		if (finalMode & 0400) == 0 {
 			if donorNeedsReadFix == nil {
 				donorNeedsReadFix = make(map[int]fs.FileMode)
 			}
-			donorNeedsReadFix[donorIdx] = perm
+			donorNeedsReadFix[donorIdx] = finalMode
 		}
 	}
 
@@ -1869,7 +1898,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		if pe.isDir {
 			addAncestors(path.Dir(pe.path))
 			loc := filepath.FromSlash(pe.path)
-			dirs[loc] = pe.mode.Perm()
+			dirs[loc] = applyExtractDirMode(pe.mode, true)
 			explicitDir[loc] = true
 			if !pe.modTime.IsZero() {
 				dirTimes[loc] = pe.modTime
@@ -1923,48 +1952,49 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	}
 	allTargetFileIdxs = nil
 
+	stagedRelByEntry := make([]string, len(parsed.entries))
+	var stagedRelMu sync.Mutex
+	setStagedEntryRel := func(targetIdx int, tmpRel string) {
+		stagedRelMu.Lock()
+		stagedRelByEntry[targetIdx] = tmpRel
+		stagedRelMu.Unlock()
+	}
+
 	writeOneBuffer := func(targetIdx int, data []byte) error {
 		targetEntry := &parsed.entries[targetIdx]
 		relLocal := filepath.FromSlash(targetEntry.path)
-		perm := targetEntry.mode.Perm()
-		if perm == 0 {
-			perm = 0644
-		}
+		tmpLocal := replaced.nextStagedPath(relLocal)
+		applyMode := applyExtractFileMode(targetEntry.mode, true)
 		if _, holdRead := donorNeedsReadFix[targetIdx]; holdRead {
-			perm |= 0400
+			applyMode |= 0400
 		}
-		outF, err := root.OpenFile(relLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		outF, err := root.OpenFile(tmpLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
-			if os.IsExist(err) {
-				return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, targetEntry.path, err)
-			}
 			return err
 		}
-		replaced.recordCreatedFile(relLocal)
+		replaced.recordStagedFile(tmpLocal, relLocal)
+		setStagedEntryRel(targetIdx, tmpLocal)
 		var wErr error
 		if len(data) > 0 {
 			_, wErr = outF.Write(data)
 		}
-		var mErr error
-		if wErr == nil && runtime.GOOS != "windows" {
-			mErr = outF.Chmod(perm)
-		}
 		cErr := outF.Close()
 		if wErr != nil {
-			_ = removeFileInRoot(root, relLocal)
+			_ = removeFileInRoot(root, tmpLocal)
 			return wErr
 		}
-		if mErr != nil {
-			_ = removeFileInRoot(root, relLocal)
-			return mErr
-		}
 		if cErr != nil {
-			_ = removeFileInRoot(root, relLocal)
+			_ = removeFileInRoot(root, tmpLocal)
 			return cErr
 		}
 		if !targetEntry.modTime.IsZero() {
-			if tErr := root.Chtimes(relLocal, targetEntry.modTime, targetEntry.modTime); tErr != nil {
+			if tErr := root.Chtimes(tmpLocal, targetEntry.modTime, targetEntry.modTime); tErr != nil {
 				return tErr
+			}
+		}
+		if runtime.GOOS != "windows" {
+			if mErr := root.Chmod(tmpLocal, applyMode); mErr != nil {
+				return mErr
 			}
 		}
 		return nil
@@ -2119,21 +2149,17 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 
 			tgtEntry := &parsed.entries[targetIdx]
 			relLocal := filepath.FromSlash(tgtEntry.path)
-			perm := tgtEntry.mode.Perm()
-			if perm == 0 {
-				perm = 0644
-			}
+			tmpLocal := replaced.nextStagedPath(relLocal)
+			applyMode := applyExtractFileMode(tgtEntry.mode, true)
 			if _, holdRead := donorNeedsReadFix[targetIdx]; holdRead {
-				perm |= 0400
+				applyMode |= 0400
 			}
-			outF, oErr := root.OpenFile(relLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+			outF, oErr := root.OpenFile(tmpLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if oErr != nil {
-				if os.IsExist(oErr) {
-					return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, tgtEntry.path, oErr)
-				}
 				return oErr
 			}
-			replaced.recordCreatedFile(relLocal)
+			replaced.recordStagedFile(tmpLocal, relLocal)
+			setStagedEntryRel(targetIdx, tmpLocal)
 
 			var decoded uint64
 			var crc uint32
@@ -2190,20 +2216,22 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 			if streamErr == nil && (decoded != pe.size || crc != pe.crc) {
 				streamErr = ErrChecksum
 			}
-			if streamErr == nil && runtime.GOOS != "windows" {
-				streamErr = outF.Chmod(perm)
-			}
 			cErr := outF.Close()
 			if streamErr != nil || cErr != nil {
-				_ = removeFileInRoot(root, relLocal)
+				_ = removeFileInRoot(root, tmpLocal)
 				if streamErr != nil {
 					return streamErr
 				}
 				return cErr
 			}
 			if !tgtEntry.modTime.IsZero() {
-				if tErr := root.Chtimes(relLocal, tgtEntry.modTime, tgtEntry.modTime); tErr != nil {
+				if tErr := root.Chtimes(tmpLocal, tgtEntry.modTime, tgtEntry.modTime); tErr != nil {
 					return tErr
+				}
+			}
+			if runtime.GOOS != "windows" {
+				if mErr := root.Chmod(tmpLocal, applyMode); mErr != nil {
+					return mErr
 				}
 			}
 		}
@@ -2243,8 +2271,8 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 						return
 					}
 					dstE := &parsed.entries[clonePairs[pos][0]]
-					srcE := &parsed.entries[clonePairs[pos][1]]
-					if cErr := cloneSegmentedFileInRoot(root, replaced, srcE.path, dstE, scratch[:], cfg); cErr != nil {
+					donorStagedRel := stagedRelByEntry[clonePairs[pos][1]]
+					if cErr := cloneSegmentedFileInRoot(root, replaced, donorStagedRel, dstE, scratch[:], cfg); cErr != nil {
 						errOnce.Do(func() { cloneErr = cErr })
 						return
 					}
@@ -2257,39 +2285,34 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		}
 		if runtime.GOOS != "windows" {
 			for donorIdx, finalPerm := range donorNeedsReadFix {
-				if err := root.Chmod(filepath.FromSlash(parsed.entries[donorIdx].path), finalPerm); err != nil {
+				if err := root.Chmod(stagedRelByEntry[donorIdx], finalPerm); err != nil {
 					return err
 				}
 			}
 		}
 	}
 
-	replaced.commit()
+	if err := replaced.commit(); err != nil {
+		return err
+	}
 	return finalizeDirMetadata(root, dirList, dirs, explicitDir, dirTimes, preExistingMode)
 }
 
-func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel string, dstEntry *parsedSegmentedEntry, buf []byte, cfg config) error {
-	inF, err := root.Open(filepath.FromSlash(donorRel))
+func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorStagedNative string, dstEntry *parsedSegmentedEntry, buf []byte, cfg config) error {
+	inF, err := root.Open(donorStagedNative)
 	if err != nil {
 		return err
 	}
 	defer inF.Close()
 
 	dstNative := filepath.FromSlash(dstEntry.path)
-	perm := dstEntry.mode.Perm()
-	if perm == 0 {
-		perm = 0644
-	}
-	outF, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	tmpNative := replaced.nextStagedPath(dstNative)
+	applyMode := applyExtractFileMode(dstEntry.mode, true)
+	outF, err := root.OpenFile(tmpNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, dstEntry.path, err)
-		}
 		return err
 	}
-	if replaced != nil {
-		replaced.recordCreatedFile(dstNative)
-	}
+	replaced.recordStagedFile(tmpNative, dstNative)
 
 	var copied uint64
 	var crc uint32
@@ -2320,19 +2343,21 @@ func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel s
 	if copyErr == nil && (copied != dstEntry.size || crc != dstEntry.crc) {
 		copyErr = ErrChecksum
 	}
-	if copyErr == nil && runtime.GOOS != "windows" {
-		copyErr = outF.Chmod(perm)
-	}
 	cErr := outF.Close()
 	if copyErr != nil || cErr != nil {
-		_ = removeFileInRoot(root, dstNative)
+		_ = removeFileInRoot(root, tmpNative)
 		if copyErr != nil {
 			return copyErr
 		}
 		return cErr
 	}
 	if !dstEntry.modTime.IsZero() {
-		return root.Chtimes(dstNative, dstEntry.modTime, dstEntry.modTime)
+		if tErr := root.Chtimes(tmpNative, dstEntry.modTime, dstEntry.modTime); tErr != nil {
+			return tErr
+		}
+	}
+	if runtime.GOOS != "windows" {
+		return root.Chmod(tmpNative, applyMode)
 	}
 	return nil
 }
@@ -2467,23 +2492,27 @@ func unpackSegmentedFilesFromReader(rawIndex []byte, r io.Reader, cfg config) ([
 					}
 					return nil, err
 				}
+				prevLen := len(full)
 				remMem := cfg.maxMemory - retainedBytes - int64(cap(full)) - int64(len(compChunk))
 				if remMem <= 0 {
 					return nil, ErrLimitExceeded
 				}
-				plain, err := Decompress(nil, compChunk,
-					WithMaxMemory(remMem),
+				spareInFull := int64(cap(full) - prevLen)
+				chunkBudget := spareInFull + min(remMem, int64(64<<10))
+				nextFull, err := Decompress(full, compChunk,
+					WithMaxMemory(chunkBudget),
 					WithWorkers(cfg.workers),
 					WithContext(cfg.ctx),
 				)
 				if err != nil {
 					return nil, err
 				}
-				if len(plain) == 0 || uint64(len(plain)) > pe.size-uint64(len(full)) {
+				plain := nextFull[prevLen:]
+				if len(plain) == 0 || uint64(len(plain)) > pe.size-uint64(prevLen) {
 					return nil, ErrCorrupt
 				}
 				crc = crc32.Update(crc, crcTable, plain)
-				full = append(full, plain...)
+				full = nextFull
 			}
 			if uint64(len(full)) != pe.size || crc != pe.crc {
 				return nil, ErrChecksum

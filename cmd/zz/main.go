@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -57,6 +56,7 @@ Other commands:
 Flags:
   -1, -2, -3              Compression level: Fast (-1), Default (-2), Best (-3)
   -z, --open-zips         Losslessly decompose .zip/.jar/.whl DEFLATE entries for dedup
+  --strict-paths          Fail instead of skipping non-portable relative paths during directory walks
   -j <N>                  Maximum worker goroutines (default: NumCPU)
   --max-memory <size>     Memory safety cap, e.g. 512M, 2G, 4G (default: 2G)
   -q, --quiet             Suppress timing and summary messages on stderr
@@ -424,6 +424,7 @@ func main() {
 	cmd := os.Args[1]
 	level := zz.LevelDefault
 	openZips := false
+	strictPaths := false
 	workers := runtime.NumCPU()
 	maxMem := min(int64(2<<30), int64(uint(math.MaxInt)>>2))
 	quiet := false
@@ -454,6 +455,8 @@ func main() {
 			level = zz.LevelBest
 		case a == "-z" || a == "--open-zips":
 			openZips = true
+		case a == "--strict-paths":
+			strictPaths = true
 		case a == "-q" || a == "--quiet":
 			quiet = true
 		case a == "-j":
@@ -535,7 +538,7 @@ func main() {
 		debug.SetMemoryLimit(maxMem + maxMem/4)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), notifySignals()...)
 	defer stop()
 	stopReset := context.AfterFunc(ctx, stop)
 	defer stopReset()
@@ -544,8 +547,14 @@ func main() {
 		zz.WithLevel(level),
 		zz.WithWorkers(workers),
 		zz.WithZipOpen(openZips),
+		zz.WithStrictPaths(strictPaths),
 		zz.WithMaxMemory(maxMem),
 		zz.WithContext(ctx),
+	}
+	if !quiet {
+		opts = append(opts, zz.WithWarningHandler(func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
+		}))
 	}
 
 	switch cmd {

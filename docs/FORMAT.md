@@ -101,7 +101,7 @@ Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
    - When `nCopies > 0`, the remaining literal tail `liveLen - sum(liveBefore)` MUST equal `streamLen - currentStreamPos`.
 6. **Entry Table:** `nFiles` (`uvarint`, `<= 1,048,576`), followed by `nFiles` entry descriptors:
    - `pathLen` (`uvarint`, `1..4096`) + UTF-8 canonical forward-slash relative `path` (maximum depth `128`, maximum component `255` bytes; no `..`, leading/trailing `/`, NUL/control bytes, `:`, `\`, trailing space/dot, Windows device names, or file/directory prefix conflicts).
-   - `mode` (`uvarint`): POSIX permission bits (`mode & 0777`).
+   - `mode` (`uvarint`): POSIX permission and special bits (`0..07777`: permission bits `00777` plus optional `04000` setuid, `02000` setgid, and `01000` sticky; `0` represents an explicit `0000` mode).
    - `entryFlags` (`uint8`):
      - `0x01` (`entryFlagCracked`): Reconstructed from a `.zip` recipe rather than a contiguous `stream` slice.
      - `0x02` (`entryFlagExe`): File was pre-filtered with file-wide `exeSpans` prior to stream assembly (incompatible with `entryFlagCracked` and `entryFlagDir`).
@@ -142,7 +142,7 @@ When `PackDir` archives inputs exceeding the single-solid threshold (`min(256 Mi
 
 1. **Front Index (`archFlags == 1`):**
    - `archFlags = 1` (`uvarint`), `nSegments` (`uvarint`, `0..1,048,576`), `nFiles` (`uvarint`, `0..1,048,576`; `nSegments <= nFiles`).
-   - `nFiles` entry descriptors: `pathLen uvarint + path`, `mode uvarint` (`0..0777`), `entryFlags uint8` (`0x04 = entryFlagModTime`, `0x08 = entryFlagDir`, `0x10 = entryFlagClone`; reserved bits `&^ 0x1C` MUST be `0`), `size uvarint` (`0..2^63-1`), `crc32 uint32 LE`, optional `modTime uvarint` (ZigZag UTC Unix seconds), and:
+   - `nFiles` entry descriptors: `pathLen uvarint + path`, `mode uvarint` (`0..07777`), `entryFlags uint8` (`0x04 = entryFlagModTime`, `0x08 = entryFlagDir`, `0x10 = entryFlagClone`; reserved bits `&^ 0x1C` MUST be `0`), `size uvarint` (`0..2^63-1`), `crc32 uint32 LE`, optional `modTime uvarint` (ZigZag UTC Unix seconds), and:
      - For directories (`entryFlagDir`) and `0`-byte regular files (`size == 0`): `entryFlagClone` MUST be `0`, `crc32` MUST equal `CRC32C("")`, and no `canonIdx` or `(segIdx, segOrd)` follows.
      - For non-empty regular files (`size > 0`) with `entryFlagClone` set: `canonIdx uvarint` (`< i`) MUST reference an earlier non-directory, non-clone entry (`(canon.entryFlags & 0x18) == 0`, forbidding chained clones) with identical `size > 0` and `crc32` (`0` payload bytes).
      - For non-empty unique regular files (`size > 0`, `entryFlagClone == 0`): `(segIdx uvarint, segOrd uvarint)` bijectively assigns every non-empty unique file to a distinct slot in its target segment.

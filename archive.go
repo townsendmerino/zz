@@ -56,6 +56,10 @@ const (
 	dirSpecialMask  fs.FileMode = fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 	dirModeKeepMask fs.FileMode = fs.ModePerm | dirSpecialMask
 
+	// modeExplicitZero marks an internal scanned File.Mode whose permission bits were explicitly 0000,
+	// distinguishing it from an omitted File.Mode == 0 in a caller-constructed File literal.
+	modeExplicitZero fs.FileMode = 1 << 15
+
 	laneStored    uint8 = 0
 	laneTextBWT   uint8 = 1
 	laneTextLZ    uint8 = 2
@@ -416,22 +420,99 @@ func isWindowsReservedName(comp string) bool {
 	return false
 }
 
-func sanitizeRelPath(p string) (string, error) {
+var isEffectiveRoot = func() bool {
+	return runtime.GOOS != "windows" && os.Geteuid() == 0
+}
+
+func scannedDiskMode(m fs.FileMode, isDir bool) fs.FileMode {
+	keep := m & dirModeKeepMask
+	if keep == 0 {
+		keep = modeExplicitZero
+	}
+	if isDir {
+		keep |= fs.ModeDir
+	}
+	return keep
+}
+
+func encodePosixWireMode(m fs.FileMode, isDir bool) uint32 {
+	keep := m & dirModeKeepMask
+	if keep == 0 && (m&modeExplicitZero) == 0 {
+		if isDir {
+			return 0o755
+		}
+		return 0o644
+	}
+	out := uint32(m.Perm())
+	if (m & fs.ModeSetuid) != 0 {
+		out |= 0o4000
+	}
+	if (m & fs.ModeSetgid) != 0 {
+		out |= 0o2000
+	}
+	if (m & fs.ModeSticky) != 0 {
+		out |= 0o1000
+	}
+	return out
+}
+
+func decodePosixWireMode(raw uint64, isDir bool) fs.FileMode {
+	m := fs.FileMode(raw) & 0o777
+	if (raw & 0o4000) != 0 {
+		m |= fs.ModeSetuid
+	}
+	if (raw & 0o2000) != 0 {
+		m |= fs.ModeSetgid
+	}
+	if (raw & 0o1000) != 0 {
+		m |= fs.ModeSticky
+	}
+	if isDir {
+		m |= fs.ModeDir
+	}
+	return m
+}
+
+func applyExtractFileMode(m fs.FileMode, fromArchive bool) fs.FileMode {
+	keep := m & dirModeKeepMask
+	if keep == 0 && !fromArchive && (m&modeExplicitZero) == 0 {
+		return 0o644
+	}
+	out := m.Perm()
+	if isEffectiveRoot() {
+		out |= m & dirSpecialMask
+	}
+	return out
+}
+
+func applyExtractDirMode(m fs.FileMode, fromArchive bool) fs.FileMode {
+	keep := m & dirModeKeepMask
+	if keep == 0 && !fromArchive && (m&modeExplicitZero) == 0 {
+		return 0o755
+	}
+	out := m.Perm()
+	if isEffectiveRoot() {
+		out |= m & dirSpecialMask
+	}
+	return out
+}
+
+func sanitizeRelPathWithBaseErr(p string, baseErr error) (string, error) {
 	if p == "" || len(p) > maxPathLen || !utf8.ValidString(p) {
-		return "", fmt.Errorf("%w: invalid path %q", ErrCorrupt, p)
+		return "", fmt.Errorf("%w: invalid path %q", baseErr, p)
 	}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if c < 0x20 || c == 0x7f || c == '\\' || c == ':' {
-			return "", fmt.Errorf("%w: unsafe character in path %q", ErrCorrupt, p)
+			return "", fmt.Errorf("%w: unsafe character in path %q", baseErr, p)
 		}
 	}
 	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
-		return "", fmt.Errorf("%w: invalid path %q", ErrCorrupt, p)
+		return "", fmt.Errorf("%w: invalid path %q", baseErr, p)
 	}
 	clean := path.Clean(p)
 	if clean != p || clean == "." || !fs.ValidPath(clean) {
-		return "", fmt.Errorf("%w: path traversal or non-canonical path rejected: %q", ErrCorrupt, p)
+		return "", fmt.Errorf("%w: path traversal or non-canonical path rejected: %q", baseErr, p)
 	}
 	depth := 0
 	start := 0
@@ -440,19 +521,27 @@ func sanitizeRelPath(p string) (string, error) {
 			comp := clean[start:i]
 			depth++
 			if len(comp) == 0 || len(comp) > maxComponentLen || depth > maxPathDepth {
-				return "", fmt.Errorf("%w: path depth or component length exceeded: %q", ErrCorrupt, p)
+				return "", fmt.Errorf("%w: path depth or component length exceeded: %q", baseErr, p)
 			}
 			last := comp[len(comp)-1]
 			if last == ' ' || last == '.' || isWindowsReservedName(comp) {
-				return "", fmt.Errorf("%w: non-portable path component %q in %q", ErrCorrupt, comp, p)
+				return "", fmt.Errorf("%w: non-portable path component %q in %q", baseErr, comp, p)
 			}
 			start = i + 1
 		}
 	}
 	if _, err := filepath.Localize(clean); err != nil {
-		return "", fmt.Errorf("%w: non-localizable path %q: %v", ErrCorrupt, p, err)
+		return "", fmt.Errorf("%w: non-localizable path %q: %v", baseErr, p, err)
 	}
 	return clean, nil
+}
+
+func sanitizeRelPath(p string) (string, error) {
+	return sanitizeRelPathWithBaseErr(p, ErrCorrupt)
+}
+
+func sanitizeCallerRelPath(p string) (string, error) {
+	return sanitizeRelPathWithBaseErr(p, ErrInvalidPath)
 }
 
 type pathKind struct {
@@ -754,7 +843,7 @@ func PackDir(w io.Writer, root string, opts ...Option) error {
 // handles so no path or symlink can escape destDir.
 func ExtractDir(destDir string, files []File, opts ...Option) error {
 	cfg := applyOptions(opts)
-	return writeDirFiles(destDir, files, &cfg)
+	return writeDirFilesInternal(destDir, files, &cfg, false)
 }
 
 // UnpackDir reads and verifies a multi-file archive from r and extracts all directories and files
@@ -796,7 +885,7 @@ func UnpackDir(r io.Reader, destDir string, opts ...Option) error {
 			tot += uint64(len(fl.Data))
 		}
 	}
-	return writeDirFiles(destDir, files, &cfg)
+	return writeDirFilesInternal(destDir, files, &cfg, true)
 }
 
 func readRegularCapped(f *os.File, budget *atomic.Int64, safeMax uint64) ([]byte, fs.FileInfo, error) {
@@ -852,7 +941,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 		return []File{{
 			Path:    origBase,
 			Data:    b,
-			Mode:    fi.Mode().Perm(),
+			Mode:    scannedDiskMode(fi.Mode(), false),
 			ModTime: fi.ModTime().UTC().Truncate(time.Second),
 		}}, nil
 	}
@@ -883,6 +972,16 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 		if p == "." {
 			return nil
 		}
+		if _, sErr := sanitizeCallerRelPath(p); sErr != nil {
+			if cfg.strictPaths {
+				return sErr
+			}
+			cfg.warnf("zz: skipping non-portable path %q", p)
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if len(fileItems)+len(dirEntries) >= maxFilesCount {
 			return ErrLimitExceeded
 		}
@@ -893,7 +992,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 			}
 			dirEntries = append(dirEntries, File{
 				Path:    p,
-				Mode:    fs.ModeDir | fi.Mode().Perm(),
+				Mode:    scannedDiskMode(fi.Mode(), true),
 				ModTime: fi.ModTime().UTC().Truncate(time.Second),
 			})
 			return nil
@@ -909,7 +1008,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 			walkTotal += fi.Size()
 			fileItems = append(fileItems, pathItem{
 				rel:     p,
-				mode:    fi.Mode().Perm(),
+				mode:    scannedDiskMode(fi.Mode(), false),
 				modTime: fi.ModTime().UTC().Truncate(time.Second),
 				size:    fi.Size(),
 			})
@@ -963,7 +1062,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 					files[idx] = File{
 						Path:    it.rel,
 						Data:    b,
-						Mode:    fi.Mode().Perm(),
+						Mode:    scannedDiskMode(fi.Mode(), false),
 						ModTime: fi.ModTime().UTC().Truncate(time.Second),
 					}
 				}
@@ -1032,22 +1131,37 @@ func foldPathCase(s string) string {
 	return b.String()
 }
 
-// setAsideFiles coordinates transactional disk extraction inside an os.Root: pre-existing files
-// about to be replaced are renamed aside, newly created files and directories are tracked, and
-// pre-existing directories' original modes and timestamps are saved. On failure, newly created
-// files and directories are removed, pre-existing files are put back, and pre-existing directory
-// metadata is restored untouched; on success, set-aside originals are discarded.
+// setAsideFiles coordinates transactional disk extraction inside an os.Root: all extracted regular
+// files are written to sibling .zz-new-<token>-<n> temporary files first without moving or deleting
+// any pre-existing files at their target paths. Only after every block, segment, and clone has passed
+// CRC verification does commit() atomically publish the staged files into place, ensuring that even
+// an uncatchable SIGKILL mid-extraction leaves every destination path holding either its complete
+// old content or its complete new content.
 type setAsideFiles struct {
 	root           *os.Root
 	token          string
 	items          []setAsideFile
+	existingTarget map[string]existingFileMeta
+	claimedByPar   map[string][]os.FileInfo
 	createdDirs    []string
 	createdDirInfo []os.FileInfo
 	existingDirs   []savedDirMeta
 	dirsByParent   map[string][]os.FileInfo
 	parentEntries  map[string][]fs.DirEntry
 	mu             sync.Mutex
+	stagedSeq      atomic.Int64
+	stagedFiles    []stagedNewFile
 	createdFiles   []string
+}
+
+type existingFileMeta struct {
+	origOnDisk string
+	origPerm   fs.FileMode
+}
+
+type stagedNewFile struct {
+	tmpRel   string
+	finalRel string
 }
 
 type setAsideFile struct {
@@ -1068,10 +1182,12 @@ func newSetAsideFiles(root *os.Root) *setAsideFiles {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	return &setAsideFiles{
-		root:          root,
-		token:         hex.EncodeToString(rnd[:]),
-		dirsByParent:  make(map[string][]os.FileInfo),
-		parentEntries: make(map[string][]fs.DirEntry),
+		root:           root,
+		token:          hex.EncodeToString(rnd[:]),
+		existingTarget: make(map[string]existingFileMeta),
+		claimedByPar:   make(map[string][]os.FileInfo),
+		dirsByParent:   make(map[string][]os.FileInfo),
+		parentEntries:  make(map[string][]fs.DirEntry),
 	}
 }
 
@@ -1150,7 +1266,7 @@ func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmp
 			return 0, false, err
 		}
 	}
-	workMode := (targetPerm & dirModeKeepMask) | 0700
+	workMode := (targetPerm & fs.ModePerm) | 0700
 	if err := sa.root.Mkdir(d, workMode); err != nil {
 		if os.IsExist(err) {
 			return 0, false, fmt.Errorf("%w: colliding destination directory %q: %v", ErrCorrupt, d, err)
@@ -1165,8 +1281,9 @@ func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmp
 	return 0, false, nil
 }
 
-// setAsideIfExisting moves a pre-existing regular file at relLocal out of the way, rejecting
-// intra-archive directory/file collisions (ErrCorrupt) and pre-existing non-regular entries (fs.ErrExist).
+// setAsideIfExisting inspects a target file path before extraction without moving any existing file
+// away from its path, rejecting intra-archive directory/file or case/Unicode collisions (ErrCorrupt)
+// and pre-existing non-regular entries (fs.ErrExist).
 func (sa *setAsideFiles) setAsideIfExisting(relLocal string) error {
 	fi, err := sa.root.Lstat(relLocal)
 	if err != nil {
@@ -1185,29 +1302,35 @@ func (sa *setAsideFiles) setAsideIfExisting(relLocal string) error {
 		}
 		return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
 	}
-	origOnDisk := sa.resolveOnDiskRelPath(relLocal, fi)
-	kept := filepath.Join(filepath.Dir(origOnDisk), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
-	origPerm := fi.Mode().Perm()
-	chmodUsed := false
-	rErr := sa.root.Rename(origOnDisk, kept)
-	if rErr != nil && runtime.GOOS == "windows" {
-		_ = sa.root.Chmod(origOnDisk, 0600)
-		chmodUsed = true
-		rErr = sa.root.Rename(origOnDisk, kept)
-	}
-	if rErr != nil {
-		if chmodUsed {
-			_ = sa.root.Chmod(origOnDisk, origPerm)
+	par := filepath.Dir(relLocal)
+	for _, prev := range sa.claimedByPar[par] {
+		if os.SameFile(fi, prev) {
+			return fmt.Errorf("%w: colliding destination path %q", ErrCorrupt, relLocal)
 		}
-		return rErr
 	}
-	sa.items = append(sa.items, setAsideFile{
-		orig:      origOnDisk,
-		kept:      kept,
-		origPerm:  origPerm,
-		chmodUsed: chmodUsed,
-	})
+	sa.claimedByPar[par] = append(sa.claimedByPar[par], fi)
+	origOnDisk := sa.resolveOnDiskRelPath(relLocal, fi)
+	sa.existingTarget[relLocal] = existingFileMeta{
+		origOnDisk: origOnDisk,
+		origPerm:   fi.Mode().Perm(),
+	}
 	return nil
+}
+
+func (sa *setAsideFiles) nextStagedPath(relLocal string) string {
+	seq := sa.stagedSeq.Add(1) - 1
+	name := ".zz-new-" + sa.token + "-" + strconv.FormatInt(seq, 10)
+	dir := filepath.Dir(relLocal)
+	if dir == "." || dir == "" {
+		return name
+	}
+	return filepath.Join(dir, name)
+}
+
+func (sa *setAsideFiles) recordStagedFile(tmpRel, finalRel string) {
+	sa.mu.Lock()
+	sa.stagedFiles = append(sa.stagedFiles, stagedNewFile{tmpRel: tmpRel, finalRel: finalRel})
+	sa.mu.Unlock()
 }
 
 func (sa *setAsideFiles) recordCreatedFile(relLocal string) {
@@ -1216,14 +1339,20 @@ func (sa *setAsideFiles) recordCreatedFile(relLocal string) {
 	sa.mu.Unlock()
 }
 
-// restore rolls back a failed extraction: removing newly written files, putting set-aside files
-// back, removing newly created directories, and restoring pre-existing directory metadata.
+// restore rolls back a failed extraction: removing staged temporary files and any newly published
+// files, restoring any backed-up originals, removing newly created directories, and restoring
+// pre-existing directory metadata.
 func (sa *setAsideFiles) restore() {
 	sa.mu.Lock()
+	staged := sa.stagedFiles
+	sa.stagedFiles = nil
 	created := sa.createdFiles
 	sa.createdFiles = nil
 	sa.mu.Unlock()
 
+	for i := len(staged) - 1; i >= 0; i-- {
+		_ = removeFileInRoot(sa.root, staged[i].tmpRel)
+	}
 	for i := len(created) - 1; i >= 0; i-- {
 		_ = removeFileInRoot(sa.root, created[i])
 	}
@@ -1288,8 +1417,7 @@ func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.Fil
 			}
 		} else {
 			targetMode := dirs[d] & dirModeKeepMask
-			workMode := targetMode | 0700
-			if targetMode != workMode {
+			if runtime.GOOS != "windows" {
 				if err := root.Chmod(d, targetMode); err != nil && firstMetaErr == nil {
 					firstMetaErr = err
 				}
@@ -1299,17 +1427,88 @@ func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.Fil
 	return firstMetaErr
 }
 
-// commit discards set-aside originals once every target file has been extracted and disarms restore.
-func (sa *setAsideFiles) commit() {
+// commit atomically publishes all staged .zz-new-* files to their final destination paths once
+// every target file has been extracted and verified, then disarms restore.
+func (sa *setAsideFiles) commit() error {
+	sa.mu.Lock()
+	staged := sa.stagedFiles
+	sa.mu.Unlock()
+
+	// Pass 1: publish brand-new files first so any intra-archive Unicode normalization collision
+	// fails cleanly with ErrCorrupt before touching a single pre-existing file.
+	for idx := range staged {
+		sf := &staged[idx]
+		if _, existed := sa.existingTarget[sf.finalRel]; existed {
+			continue
+		}
+		if lErr := sa.root.Link(sf.tmpRel, sf.finalRel); lErr == nil {
+			sa.recordCreatedFile(sf.finalRel)
+			_ = removeFileInRoot(sa.root, sf.tmpRel)
+			continue
+		} else if os.IsExist(lErr) {
+			return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, filepath.ToSlash(sf.finalRel), lErr)
+		}
+		if _, stErr := sa.root.Lstat(sf.finalRel); stErr == nil {
+			return fmt.Errorf("%w: colliding destination path %q", ErrCorrupt, filepath.ToSlash(sf.finalRel))
+		}
+		if rErr := sa.root.Rename(sf.tmpRel, sf.finalRel); rErr != nil {
+			return rErr
+		}
+		sa.recordCreatedFile(sf.finalRel)
+	}
+
+	// Pass 2: atomically replace pre-existing regular files via Rename (keeping a hardlink backup
+	// during the swap pass so originals never leave their paths and remain restorable on mid-swap error).
+	for idx := range staged {
+		sf := &staged[idx]
+		ex, existed := sa.existingTarget[sf.finalRel]
+		if !existed {
+			continue
+		}
+		kept := filepath.Join(filepath.Dir(ex.origOnDisk), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
+		linkedBackup := false
+		if sa.root.Link(ex.origOnDisk, kept) == nil {
+			linkedBackup = true
+			sa.items = append(sa.items, setAsideFile{
+				orig:     ex.origOnDisk,
+				kept:     kept,
+				origPerm: ex.origPerm,
+			})
+		}
+		rErr := sa.root.Rename(sf.tmpRel, sf.finalRel)
+		if rErr != nil && runtime.GOOS == "windows" {
+			_ = sa.root.Chmod(ex.origOnDisk, 0600)
+			if linkedBackup {
+				sa.items[len(sa.items)-1].chmodUsed = true
+			}
+			rErr = sa.root.Rename(sf.tmpRel, sf.finalRel)
+		}
+		if rErr != nil {
+			return rErr
+		}
+		if ex.origOnDisk != sf.finalRel {
+			// On case-sensitive filesystems origOnDisk == finalRel; on case-insensitive ones Rename
+			// updates or replaces the entry, and if an extra link remained under old spelling remove it.
+			if fiNew, err1 := sa.root.Lstat(sf.finalRel); err1 == nil {
+				if fiOld, err2 := sa.root.Lstat(ex.origOnDisk); err2 == nil && !os.SameFile(fiNew, fiOld) {
+					_ = removeFileInRoot(sa.root, ex.origOnDisk)
+				}
+			}
+		}
+		_ = linkedBackup
+	}
+
 	for _, it := range sa.items {
 		_ = removeFileInRoot(sa.root, it.kept)
 	}
 	sa.items = nil
 	sa.mu.Lock()
+	sa.stagedFiles = nil
 	sa.createdFiles = nil
 	sa.mu.Unlock()
 	sa.createdDirs = nil
 	sa.existingDirs = nil
+	return nil
 }
 
 func removeFileInRoot(root *os.Root, relLocal string) error {
@@ -1321,7 +1520,7 @@ func removeFileInRoot(root *os.Root, relLocal string) error {
 	return err
 }
 
-func writeDirFiles(destDir string, files []File, cfg *config) error {
+func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchive bool) error {
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
@@ -1343,7 +1542,13 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	}
 
 	for i, f := range files {
-		cp, err := sanitizeRelPath(f.Path)
+		var cp string
+		var err error
+		if fromArchive {
+			cp, err = sanitizeRelPath(f.Path)
+		} else {
+			cp, err = sanitizeCallerRelPath(f.Path)
+		}
 		if err != nil {
 			return err
 		}
@@ -1356,11 +1561,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		if f.Mode.IsDir() {
 			addAncestors(path.Dir(cp))
 			loc := filepath.FromSlash(cp)
-			perm := f.Mode.Perm()
-			if perm == 0 {
-				perm = 0755
-			}
-			dirs[loc] = perm
+			dirs[loc] = applyExtractDirMode(f.Mode, fromArchive)
 			explicitDir[loc] = true
 			if !f.ModTime.IsZero() {
 				dirTimes[loc] = f.ModTime
@@ -1466,47 +1667,35 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 						return
 					}
 					relLocal := filepath.FromSlash(cleanPaths[i])
-					explicitFilePerm := files[i].Mode.Perm() != 0
-					perm := files[i].Mode.Perm()
-					if perm == 0 {
-						perm = 0644
-					}
-					outF, err := root.OpenFile(relLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+					tmpLocal := replaced.nextStagedPath(relLocal)
+					applyMode := applyExtractFileMode(files[i].Mode, fromArchive)
+					outF, err := root.OpenFile(tmpLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 					if err != nil {
-						errOnce.Do(func() {
-							if os.IsExist(err) {
-								writeErr = fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, cleanPaths[i], err)
-							} else {
-								writeErr = err
-							}
-						})
+						errOnce.Do(func() { writeErr = err })
 						return
 					}
-					replaced.recordCreatedFile(relLocal)
+					replaced.recordStagedFile(tmpLocal, relLocal)
 					_, wErr := outF.Write(files[i].Data)
-					var mErr error
-					if wErr == nil && explicitFilePerm && runtime.GOOS != "windows" {
-						mErr = outF.Chmod(perm)
-					}
 					cErr := outF.Close()
 					if wErr != nil {
-						_ = removeFileInRoot(root, relLocal)
+						_ = removeFileInRoot(root, tmpLocal)
 						errOnce.Do(func() { writeErr = wErr })
 						return
 					}
-					if mErr != nil {
-						_ = removeFileInRoot(root, relLocal)
-						errOnce.Do(func() { writeErr = mErr })
-						return
-					}
 					if cErr != nil {
-						_ = removeFileInRoot(root, relLocal)
+						_ = removeFileInRoot(root, tmpLocal)
 						errOnce.Do(func() { writeErr = cErr })
 						return
 					}
 					if !files[i].ModTime.IsZero() {
-						if tErr := root.Chtimes(relLocal, files[i].ModTime, files[i].ModTime); tErr != nil {
+						if tErr := root.Chtimes(tmpLocal, files[i].ModTime, files[i].ModTime); tErr != nil {
 							errOnce.Do(func() { writeErr = tErr })
+							return
+						}
+					}
+					if runtime.GOOS != "windows" {
+						if mErr := root.Chmod(tmpLocal, applyMode); mErr != nil {
+							errOnce.Do(func() { writeErr = mErr })
 							return
 						}
 					}
@@ -1519,7 +1708,9 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
-	replaced.commit()
+	if err := replaced.commit(); err != nil {
+		return err
+	}
 	return finalizeDirMetadata(root, dirList, dirs, explicitDir, dirTimes, preExistingMode)
 }
 
@@ -1532,7 +1723,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	isDirFlags := make([]bool, len(files))
 	var rawInputSum int64
 	for i, f := range files {
-		cp, err := sanitizeRelPath(f.Path)
+		cp, err := sanitizeCallerRelPath(f.Path)
 		if err != nil {
 			return err
 		}
@@ -1557,6 +1748,9 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	cracked := make([]crackedItem, len(files))
 	if cfg.openZips && len(files) > 0 {
 		remBudget := min(cfg.maxMemory, int64(safeMax)) - rawInputSum
+		if cfg.zipBudgetCap > 0 && remBudget > cfg.zipBudgetCap {
+			remBudget = cfg.zipBudgetCap
+		}
 		type zipPlan struct {
 			idx    int
 			rawCap int64
@@ -1667,15 +1861,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 					if !files[i].ModTime.IsZero() {
 						entries[i].modTime = files[i].ModTime.UTC().Truncate(time.Second)
 					}
-					perm := uint32(files[i].Mode.Perm())
-					if perm == 0 {
-						if isDir {
-							perm = 0755
-						} else {
-							perm = 0644
-						}
-					}
-					entries[i].mode = perm
+					entries[i].mode = encodePosixWireMode(files[i].Mode, isDir)
 					if isDir {
 						entries[i].crc = checksum32(nil)
 						continue
@@ -1721,6 +1907,9 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		}
 	}
 	if totalVirtual > cfg.maxMemory || uint64(totalVirtual) > safeMax {
+		if !ownFiles && cfg.maxMemory >= 8192 {
+			return errNeedsSegmented
+		}
 		return fmt.Errorf("%w: expanded stream (%d bytes) exceeds maxMemory", ErrLimitExceeded, totalVirtual)
 	}
 
@@ -2467,6 +2656,9 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	}
 	idxCap := effectiveIndexCap(cfg.maxMemory)
 	if uint64(len(rawIndex)) > idxCap {
+		if !ownFiles && len(recipes) > 0 && cfg.maxMemory >= 8192 {
+			return errNeedsSegmented
+		}
 		return ErrLimitExceeded
 	}
 	idxStored := rawIndex
@@ -2489,13 +2681,24 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		}
 	}
 	if uint64(len(idxStored)) > idxCap {
+		if !ownFiles && len(recipes) > 0 && cfg.maxMemory >= 8192 {
+			return errNeedsSegmented
+		}
 		return ErrLimitExceeded
 	}
 	var totalPayloadsU uint64
 	for i := range metas {
 		totalPayloadsU = satAddU64(totalPayloadsU, uint64(len(metas[i].payload)))
 	}
-	if totalPayloadsU > safeMax || satAddU64(totalPayloadsU, uint64(liveLen)) > satAddU64(uint64(cfg.maxMemory), 64<<10) {
+	var crackedOrigU uint64
+	for i := range recipes {
+		crackedOrigU = satAddU64(crackedOrigU, uint64(recipes[i].origSize))
+	}
+	exceedsUnpackBudget := totalPayloadsU > safeMax ||
+		satAddU64(totalPayloadsU, uint64(liveLen)) > satAddU64(uint64(cfg.maxMemory), 64<<10) ||
+		(len(copies) > 0 && satAddU64(uint64(liveLen), uint64(streamLen)) > uint64(cfg.maxMemory)) ||
+		(len(recipes) > 0 && satAddU64(uint64(streamLen), crackedOrigU) > uint64(cfg.maxMemory))
+	if exceedsUnpackBudget {
 		if !ownFiles && cfg.maxMemory >= 8192 {
 			return errNeedsSegmented
 		}
@@ -2772,15 +2975,7 @@ func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsed
 			}
 		}
 
-		mode := fs.FileMode(modeU) & 0777
-		if isDir {
-			if mode == 0 {
-				mode = 0755
-			}
-			mode |= fs.ModeDir
-		} else if mode == 0 {
-			mode = 0644
-		}
+		mode := decodePosixWireMode(modeU, isDir)
 
 		entries[i] = parsedArchiveEntry{
 			path:      cleanPath,
@@ -3048,6 +3243,54 @@ func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsed
 		recipes:    recipes,
 		jobs:       jobs,
 	}, nil
+}
+
+func archiveFitsUnpackMemory(archive []byte, maxMem int64) bool {
+	if maxMem < 4096 || len(archive) < 19 || string(archive[:6]) != archiveMagic {
+		return false
+	}
+	idxFlag := archive[6]
+	rawIdxLenU := uint64(binary.LittleEndian.Uint32(archive[7:11]))
+	compIdxLenU := uint64(binary.LittleEndian.Uint32(archive[11:15]))
+	if rawIdxLenU > maxIndexBytes || compIdxLenU > maxIndexBytes || compIdxLenU > uint64(len(archive)-19) {
+		return false
+	}
+	idxCap := effectiveIndexCap(maxMem)
+	if rawIdxLenU > idxCap || compIdxLenU > idxCap {
+		return false
+	}
+	idxSlice := archive[19 : 19+int(compIdxLenU)]
+	rawIndex, err := decodeIndexPayload(idxFlag, idxSlice, int(rawIdxLenU))
+	if err != nil {
+		return false
+	}
+	testCfg := config{maxMemory: maxMem}
+	parsed, err := parseArchiveIndex(rawIndex, testCfg, archive)
+	if err != nil {
+		return false
+	}
+	safeMax := maxSafeAllocUint64()
+	var totalPayloadsU uint64
+	for i := range parsed.jobs {
+		totalPayloadsU = satAddU64(totalPayloadsU, uint64(parsed.jobs[i].meta.payloadLen))
+	}
+	if totalPayloadsU > safeMax || satAddU64(totalPayloadsU, uint64(parsed.liveLen)) > satAddU64(uint64(maxMem), 64<<10) {
+		return false
+	}
+	maxMemU := uint64(maxMem)
+	if len(parsed.copies) > 0 && satAddU64(uint64(parsed.liveLen), uint64(parsed.streamLen)) > maxMemU {
+		return false
+	}
+	if len(parsed.recipes) > 0 {
+		var crackedOrigU uint64
+		for _, rc := range parsed.recipes {
+			crackedOrigU = satAddU64(crackedOrigU, uint64(rc.origSize))
+		}
+		if satAddU64(uint64(parsed.streamLen), crackedOrigU) > maxMemU {
+			return false
+		}
+	}
+	return true
 }
 
 func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
@@ -3545,13 +3788,9 @@ func OpenArchive(data []byte, opts ...Option) (*Archive, error) {
 
 	for _, f := range files {
 		if f.Mode.IsDir() {
-			perm := f.Mode.Perm()
-			if perm == 0 {
-				perm = 0755
-			}
 			a.dirInfos[f.Path] = &memFileInfo{
 				name:    path.Base(f.Path),
-				mode:    fs.ModeDir | perm,
+				mode:    fs.ModeDir | (f.Mode & dirModeKeepMask),
 				modTime: f.ModTime,
 			}
 			if _, exists := a.dirItems[f.Path]; !exists {
@@ -3592,7 +3831,7 @@ func OpenArchive(data []byte, opts ...Option) (*Archive, error) {
 		fi := &memFileInfo{
 			name:    path.Base(f.Path),
 			size:    int64(len(f.Data)),
-			mode:    f.Mode.Perm(),
+			mode:    f.Mode & dirModeKeepMask,
 			modTime: f.ModTime,
 		}
 		ensureAncestors(f.Path, fs.FileInfoToDirEntry(fi))
@@ -3626,7 +3865,7 @@ func (a *Archive) Stat(name string) (fs.FileInfo, error) {
 	}
 	if idx, ok := a.byPath[name]; ok {
 		f := a.files[idx]
-		return &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm(), modTime: f.ModTime}, nil
+		return &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode & dirModeKeepMask, modTime: f.ModTime}, nil
 	}
 	if di, ok := a.dirInfos[name]; ok {
 		return di, nil
@@ -3658,7 +3897,7 @@ func (a *Archive) Open(name string) (fs.File, error) {
 	}
 	if idx, ok := a.byPath[name]; ok {
 		f := a.files[idx]
-		info := &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode.Perm(), modTime: f.ModTime}
+		info := &memFileInfo{name: path.Base(name), size: int64(len(f.Data)), mode: f.Mode & dirModeKeepMask, modTime: f.ModTime}
 		return &memFile{Reader: bytes.NewReader(f.Data), info: info}, nil
 	}
 	if entries, ok := a.dirItems[name]; ok {

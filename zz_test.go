@@ -402,8 +402,8 @@ func TestSecurityContextAndReaderConventions(t *testing.T) {
 	for _, bad := range []string{"../evil", "/etc/passwd", "a/../../evil", "a\x00b", "a\\b", "c:foo", ""} {
 		var buf bytes.Buffer
 		err := zz.PackFiles(&buf, []zz.File{{Path: bad, Data: []byte("hi")}})
-		if !errors.Is(err, zz.ErrCorrupt) {
-			t.Fatalf("expected ErrCorrupt for path %q, got %v", bad, err)
+		if !errors.Is(err, zz.ErrInvalidPath) {
+			t.Fatalf("expected ErrInvalidPath for path %q, got %v", bad, err)
 		}
 	}
 	for _, pair := range [][2]string{{"a.txt", "a.txt"}, {"sub", "sub/file.txt"}} {

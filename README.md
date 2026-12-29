@@ -201,7 +201,11 @@ http.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(arc
 - `zz.WithMaxMemory(bytes)` — enforce a strict memory ceiling on uncompressed in-memory output, metadata tables, and block/segment working sets (default `1 GiB` in `package zz`, `2 GiB` in `cmd/zz`); returns `zz.ErrLimitExceeded` when exceeded.
 - `zz.WithMaxOutput(bytes)` — cap cumulative bytes extracted to disk by `zz.UnpackDir` (defaults to `128 × WithMaxMemory` when unset or `<= 0`).
 - `zz.WithPathFilter(paths...)` — restrict `zz.UnpackDir` to matching forward-slash file or directory prefixes, seek-skipping unrelated segments in segmented archives (returns `zz.ErrNoMatch` if no entries match).
+- `zz.WithStrictPaths(true)` — return `zz.ErrInvalidPath` during `zz.PackDir` if an entry violates `zz`'s portable path rules instead of skipping it with a warning.
+- `zz.WithWarningHandler(fn)` — receive non-fatal warning messages emitted during directory scanning (such as skipped non-portable filenames).
 - `zz.WithContext(ctx)` — cancel in-flight compression, decompression, directory walking, verification, or extraction cleanly.
+
+> **Permissions & extraction guarantees:** `zz.PackDir` and `zz.UnpackDir` preserve full POSIX permissions (`0000`–`0777`) regardless of the active process `umask`, and carry `setuid`, `setgid`, and `sticky` bits (`07000`), restoring those three special bits when extracting as `root` (`euid == 0`). Disk extraction stages all outputs to sibling temporary files and publishes them atomically after checksum verification so interrupted or killed runs never leave existing destination files missing or truncated.
 
 ---
 
@@ -225,6 +229,7 @@ Other commands:
 Flags:
   -1, -2, -3              Compression level: Fast (-1), Default (-2), Best (-3)
   -z, --open-zips         Losslessly decompose .zip/.jar/.whl DEFLATE entries for dedup
+  --strict-paths          Fail instead of skipping non-portable relative paths during directory walks
   -j <N>                  Maximum worker goroutines (default: NumCPU)
   --max-memory <size>     Memory safety cap, e.g. 512M, 2G, 4G (default: 2G)
   -q, --quiet             Suppress timing and summary messages on stderr
