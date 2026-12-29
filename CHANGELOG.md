@@ -4,6 +4,21 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.5] - 2026-12-28
+
+Transactional extraction rollback, full-precision 128-bit log2 entropy/optimal-pricing tables, and multi-million-execution adversarial verification release candidate (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.4` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Fixed & Hardened
+- **Transactional Non-Destructive Unpack Rollback (`archive.go`, `archive_segmented.go`, `cmd/zz`):**
+  - Replaced destructive pre-removal of destination files during `UnpackDir` / `ExtractDir` / `zz x` with transactional `.zz.aside.*` staging and full rollback on corrupt, truncated, out-of-space (`ENOSPC`), or interrupted archives: newly created partial files and directories are removed first (freeing disk blocks under `ENOSPC`), pre-existing files are restored atomically from set-asides, and modified directory permissions/mtimes are restored on failure.
+  - Hardened `cmd/zz` against archive-inside-input self-inclusion (including symlinked paths), `SIGINT`/`SIGTERM`-interruptible stdin/pipe reads, and `os.SameFile` Unicode `NFC`/`NFD` and case-alias collision detection.
+- **Exact 128-Bit Fixed-Point `log2` Tables in Entropy Gate & Optimal LZ Pricer (`internal/delta/delta.go`, `internal/lz/optimal.go`):**
+  - Replaced `64`-bit `(m * m) >> 32` squaring in `log2FracQ16` (`internal/delta`) and `log2FracQ4` (`internal/lz`) with overflow-free 128-bit `bits.Mul64(m, m)` and fixed `ulog2Q16` counts `>= 2^17`, fixing medium-entropy (`~7.3–7.9 bits/byte`) `-1` delta/entropy gating (`1 MiB` 160-symbol data now compresses to `~92%` instead of storing raw) and sharpening `-2`/`-3` binary LZ token pricing while keeping decoding 100% unchanged.
+- **Memory & Filter Accounting Bounds (`archive.go`, `archive_segmented.go`, `zz.go`):**
+  - Guarded multi-`GiB` segmented `WithMaxOutput` and memory arithmetic against 32-bit/64-bit overflow and tightened `WithPathFilter` ancestor/prefix normalization.
+- **Comprehensive Pre-`1.0` Verification & Chaos Soak (`std_compression_test.go`, `fs_fault_soak_test.go`, `cold_audit_regression_test.go`, `break_it_test.go`):**
+  - Added standard compression torture suites (`> 4 GiB` streaming, AVX2 pure-VEX `objdump` verification, bit-flip/truncation detection, multi-frame `OneByteReader` concatenation), stateful filesystem fault-injection soak tests, concurrent hot-directory source-mutation `-race` tests, hostile filename / CLI `--` tests, deceptive `.zip` (`-z`) fallback tests, `8 MiB ± 1 B` `mmap` boundary tests, and `50,000,000+` `GOEXPERIMENT=simd` fuzz executions.
+
 ## [v1.0.0-rc.4] - 2026-12-27
 
 Multi-`10 GiB` / `> 4 GiB`-file 64-bit segmented archive streaming and AMD64 AVX2 VEX-codegen release candidate (**100% backward-compatible** with all `v0.1.0`–`v1.0.0-rc.3` `ZFRM\x00\x02` frames and `ZARC\x00\x02` `archFlags == 0` single-solid archives).
