@@ -484,6 +484,12 @@ type tokenEv struct {
 
 // CrackDeflate parses a raw DEFLATE stream into uncompressed raw bytes + compact replay notes.
 func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []byte, notes []byte, ok bool) {
+	return CrackDeflateCtx(comp, expectedRawLen, pred, nil)
+}
+
+// CrackDeflateCtx parses a raw DEFLATE stream into uncompressed raw bytes + compact replay notes,
+// aborting promptly if cancelFn reports cancellation.
+func CrackDeflateCtx(comp []byte, expectedRawLen int, pred *lzPredictor, cancelFn func() bool) (rawOut []byte, notes []byte, ok bool) {
 	if expectedRawLen < 0 || expectedRawLen > 16*1024*1024 {
 		return nil, nil, false
 	}
@@ -494,6 +500,9 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 	hasLen3 := false
 
 	for {
+		if cancelFn != nil && cancelFn() {
+			return nil, nil, false
+		}
 		hdrStart := r.bitPos
 		bfinal, ok1 := r.readBits(1)
 		btype, ok2 := r.readBits(2)
@@ -615,6 +624,9 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 			events = append(events, tokenEv{length: 0})
 
 			for {
+				if (len(events)&2047) == 0 && cancelFn != nil && cancelFn() {
+					return nil, nil, false
+				}
 				sym, okS := litH.decode(&r)
 				if !okS {
 					return nil, nil, false
@@ -729,7 +741,10 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 		var mismatchBuf bytes.Buffer
 		var mismatchCnt uint64
 
-		for _, tk := range blockToks {
+		for tokIdx, tk := range blockToks {
+			if (tokIdx&2047) == 0 && cancelFn != nil && cancelFn() {
+				return nil, nil, false
+			}
 			tkLen := int(tk.length)
 			tkDist := int(tk.dist)
 			l0, d0 := pred.predictAt(raw, rawPos)
@@ -778,7 +793,7 @@ func CrackDeflate(comp []byte, expectedRawLen int, pred *lzPredictor) (rawOut []
 		return nil, nil, false
 	}
 
-	rebuilt, okR := ReplayDeflate(raw, notesBytes, len(comp), pred, nil)
+	rebuilt, okR := ReplayDeflate(raw, notesBytes, len(comp), pred, cancelFn)
 	if !okR || !bytes.Equal(rebuilt, comp) {
 		return nil, nil, false
 	}
@@ -1156,6 +1171,10 @@ func EstimateZipRawBytes(zipBytes []byte, capBytes int64) (rawCap int64, peakExt
 }
 
 func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
+	return TryOpenZipCtx(zipBytes, maxRawBudget, nil)
+}
+
+func TryOpenZipCtx(zipBytes []byte, maxRawBudget int64, cancelFn func() bool) (*OpenedZip, bool) {
 	if len(zipBytes) < 30 || uint64(len(zipBytes)) > 1<<30 || binary.LittleEndian.Uint32(zipBytes[:4]) != 0x04034b50 {
 		return nil, false
 	}
@@ -1177,6 +1196,9 @@ func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
 	)
 
 	for _, f := range zr.File {
+		if cancelFn != nil && cancelFn() {
+			return nil, false
+		}
 		if len(members) >= MaxZipMembers {
 			break
 		}
@@ -1195,9 +1217,12 @@ func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
 			continue
 		}
 		cEnd := cStart + f.CompressedSize64
+		// Advance prevEnd even if CrackDeflate declines this member so crafted central
+		// directories with thousands of entries pointing at the same offset fail in O(1).
+		prevEnd = cEnd
 		compSlice := zipBytes[cStart:cEnd]
 
-		rawBytes, notes, ok := CrackDeflate(compSlice, int(f.UncompressedSize64), &pred)
+		rawBytes, notes, ok := CrackDeflateCtx(compSlice, int(f.UncompressedSize64), &pred, cancelFn)
 		if !ok {
 			continue
 		}
@@ -1215,7 +1240,6 @@ func TryOpenZip(zipBytes []byte, maxRawBudget int64) (*OpenedZip, bool) {
 			NoteOffset: noteOff,
 			NoteSize:   uint32(len(notes)),
 		})
-		prevEnd = cEnd
 	}
 
 	if len(members) == 0 {

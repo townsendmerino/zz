@@ -111,6 +111,266 @@ func matchesArchiveFilter(p string, filters []string) bool {
 	return false
 }
 
+func segmentedBudgets(cfg config) (segTarget uint64, streamChunkBytes int, err error) {
+	if cfg.maxMemory < 8192 {
+		return 0, 0, ErrLimitExceeded
+	}
+	if cfg.maxMemory >= 4*int64(minBlockSize) {
+		// Preserve exact existing 512 KiB..64 MiB/16 MiB thresholds for all normal memory budgets (>= 256 KiB).
+		st := min(int64(defaultSolidSegmentBytes), cfg.maxMemory/4)
+		sc := int(min(int64(defaultStreamChunkBytes), cfg.maxMemory/4))
+		return uint64(st), sc, nil
+	}
+	// For tiny custom memory caps (8 KiB .. <256 KiB), size chunks strictly below maxMemory/2
+	// so compressed_chunk + raw_chunk always fits within the reader's WithMaxMemory cap.
+	sc := max(2048, (cfg.maxMemory-2048)/3)
+	return uint64(sc), int(sc), nil
+}
+
+func packFilesSegmented(w io.Writer, files []File, cfg config) error {
+	if len(files) > maxFilesCount {
+		return fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
+	}
+	segTarget, streamChunkBytes, err := segmentedBudgets(cfg)
+	if err != nil {
+		return err
+	}
+	entries := make([]segPlanEntry, 0, len(files))
+	fileOrigIdx := make([]int, 0, len(files))
+	var dirOrigIdxs []int
+	for i := range files {
+		cp, sErr := sanitizeRelPath(files[i].Path)
+		if sErr != nil {
+			return sErr
+		}
+		if files[i].Mode.IsDir() {
+			if len(files[i].Data) != 0 {
+				return fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
+			}
+			dirOrigIdxs = append(dirOrigIdxs, i)
+		} else {
+			perm := files[i].Mode.Perm()
+			if perm == 0 {
+				perm = 0644
+			}
+			data := files[i].Data
+			entries = append(entries, segPlanEntry{
+				path:    cp,
+				mode:    perm,
+				modTime: files[i].ModTime.UTC().Truncate(time.Second),
+				size:    uint64(len(data)),
+				crc:     checksum32(data),
+				sha256:  sha256.Sum256(data),
+				class:   classifyFileHead(data[:min(len(data), 4096)], uint64(len(data)), segTarget, cfg.openZips),
+			})
+			fileOrigIdx = append(fileOrigIdx, i)
+		}
+	}
+	slices.SortFunc(dirOrigIdxs, func(a, b int) int {
+		ca, _ := sanitizeRelPath(files[a].Path)
+		cb, _ := sanitizeRelPath(files[b].Path)
+		return cmp.Compare(ca, cb)
+	})
+	// Sort regular file entries canonically by path while tracking original File indices.
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return cmp.Compare(entries[a].path, entries[b].path)
+	})
+	sortedEntries := make([]segPlanEntry, 0, len(files))
+	sortedOrigIdx := make([]int, len(order))
+	for pos, old := range order {
+		sortedEntries = append(sortedEntries, entries[old])
+		sortedOrigIdx[pos] = fileOrigIdx[old]
+	}
+	entries = sortedEntries
+	fileOrigIdx = sortedOrigIdx
+	fileCount := len(entries)
+
+	for _, di := range dirOrigIdxs {
+		cp, _ := sanitizeRelPath(files[di].Path)
+		perm := files[di].Mode.Perm()
+		if perm == 0 {
+			perm = 0755
+		}
+		entries = append(entries, segPlanEntry{
+			path:    cp,
+			mode:    fs.ModeDir | perm,
+			modTime: files[di].ModTime.UTC().Truncate(time.Second),
+			isDir:   true,
+			crc:     checksum32(nil),
+		})
+	}
+
+	cleanRel := make([]string, len(entries))
+	isDirFlags := make([]bool, len(entries))
+	for i := range entries {
+		cleanRel[i] = entries[i].path
+		isDirFlags[i] = entries[i].isDir
+	}
+	if err := validateEntryPaths(cleanRel, isDirFlags); err != nil {
+		return err
+	}
+	cleanRel = nil
+	isDirFlags = nil
+
+	seenByDigest := make(map[segDupKey]int, fileCount/2+8)
+	var textUnique, exeUnique, binUnique, zipUnique, largeUnique []int
+	for i := range fileCount {
+		e := &entries[i]
+		if e.size == 0 {
+			continue
+		}
+		dk := segDupKey{size: e.size, crc: e.crc, sha256: e.sha256}
+		if canon, ok := seenByDigest[dk]; ok {
+			e.isClone = true
+			e.canonIdx = canon
+			continue
+		}
+		seenByDigest[dk] = i
+		if e.size > segTarget {
+			largeUnique = append(largeUnique, i)
+			continue
+		}
+		switch e.class {
+		case segClassText:
+			textUnique = append(textUnique, i)
+		case segClassExe:
+			exeUnique = append(exeUnique, i)
+		case segClassZip:
+			zipUnique = append(zipUnique, i)
+		default:
+			binUnique = append(binUnique, i)
+		}
+	}
+	seenByDigest = nil
+
+	sortSegmentedSmallFiles(entries, textUnique, exeUnique, binUnique, zipUnique)
+	orderedSmall := make([]int, 0, len(textUnique)+len(exeUnique)+len(binUnique)+len(zipUnique))
+	orderedSmall = append(orderedSmall, textUnique...)
+	orderedSmall = append(orderedSmall, exeUnique...)
+	orderedSmall = append(orderedSmall, binUnique...)
+	orderedSmall = append(orderedSmall, zipUnique...)
+
+	var segments []segPlanSegment
+	for pos := 0; pos < len(orderedSmall); {
+		segIdx := len(segments)
+		var segBytes uint64
+		start := pos
+		for pos < len(orderedSmall) && (pos-start) < maxFilesPerSolidSegment {
+			sz := entries[orderedSmall[pos]].size
+			if pos > start && segBytes+sz > segTarget {
+				break
+			}
+			entries[orderedSmall[pos]].segIdx = segIdx
+			entries[orderedSmall[pos]].segOrd = pos - start
+			segBytes += sz
+			pos++
+		}
+		segments = append(segments, segPlanSegment{
+			kind:      segKindSolid,
+			rawBytes:  segBytes,
+			entryIdxs: orderedSmall[start:pos],
+		})
+	}
+	for _, eIdx := range largeUnique {
+		segIdx := len(segments)
+		entries[eIdx].segIdx = segIdx
+		entries[eIdx].segOrd = 0
+		segments = append(segments, segPlanSegment{
+			kind:      segKindStream,
+			rawBytes:  entries[eIdx].size,
+			entryIdxs: []int{eIdx},
+		})
+	}
+
+	bw := bufio.NewWriterSize(w, 256<<10)
+	if err := writeSegmentedFrontIndex(bw, entries, segments, cfg); err != nil {
+		return err
+	}
+
+	var compChunkBuf bytes.Buffer
+	var segBuf bytes.Buffer
+	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
+
+	for sIdx := range segments {
+		if err := cfg.ctxErr(); err != nil {
+			return err
+		}
+		seg := &segments[sIdx]
+		if seg.kind == segKindSolid {
+			segFiles := make([]File, len(seg.entryIdxs))
+			for ord, eIdx := range seg.entryIdxs {
+				e := &entries[eIdx]
+				orig := &files[fileOrigIdx[eIdx]]
+				segFiles[ord] = File{
+					Path:    e.path,
+					Data:    orig.Data,
+					Mode:    e.mode.Perm(),
+					ModTime: e.modTime,
+				}
+			}
+			segBuf.Reset()
+			segCfg := cfg
+			segCfg.maxMemory = max(int64(4096), cfg.maxMemory-int64(seg.rawBytes)-1024)
+			if cfg.openZips {
+				segCfg.maxMemory = min(segCfg.maxMemory, max(int64(4096), cfg.maxMemory/2))
+			}
+			if err := packArchiveToWriter(&segBuf, segFiles, segCfg, false); err != nil {
+				return err
+			}
+			if uint64(segBuf.Len()) >= maxChunkCap {
+				return ErrLimitExceeded
+			}
+			if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
+				return err
+			}
+			if _, err := bw.Write(segBuf.Bytes()); err != nil {
+				return err
+			}
+		} else {
+			eIdx := seg.entryIdxs[0]
+			e := &entries[eIdx]
+			data := files[fileOrigIdx[eIdx]].Data
+			bSize := min(cfg.effectiveBlockSize(), max(minBlockSize, streamChunkBytes))
+			for off := 0; off < len(data); off += streamChunkBytes {
+				if err := cfg.ctxErr(); err != nil {
+					return err
+				}
+				chunk := data[off:min(len(data), off+streamChunkBytes)]
+				compChunkBuf.Reset()
+				if err := CompressTo(&compChunkBuf, chunk,
+					WithLevel(cfg.level),
+					WithWorkers(cfg.workers),
+					WithBlockSize(bSize),
+					WithContext(cfg.ctx),
+				); err != nil {
+					return err
+				}
+				if compChunkBuf.Len() == 0 {
+					return ErrCorrupt
+				}
+				if uint64(compChunkBuf.Len()) >= maxChunkCap || int64(compChunkBuf.Len())+int64(len(chunk)) > cfg.maxMemory {
+					return ErrLimitExceeded
+				}
+				if err := writeUvarToWriter(bw, uint64(compChunkBuf.Len())); err != nil {
+					return err
+				}
+				if _, err := bw.Write(compChunkBuf.Bytes()); err != nil {
+					return err
+				}
+			}
+			if err := writeUvarToWriter(bw, 0); err != nil {
+				return err
+			}
+			_ = e
+		}
+	}
+	return bw.Flush()
+}
+
 func singleSolidCutoff(cfg config) int64 {
 	div := int64(3)
 	if cfg.openZips {
@@ -330,7 +590,10 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	cleanRel = nil
 	isDirFlags = nil
 
-	segTarget := uint64(min(int64(defaultSolidSegmentBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
+	segTarget, streamChunkBytes, err := segmentedBudgets(cfg)
+	if err != nil {
+		return err
+	}
 
 	// Step 1: Stream-hash all regular files in parallel via pooled 128 KiB buffers (0 retained file bytes).
 	if fileCount > 0 {
@@ -524,7 +787,6 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	}
 
 	// Step 3: Stream each segment in bounded RAM directly to bw.
-	streamChunkBytes := int(min(int64(defaultStreamChunkBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
 	var streamRawBuf []byte
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
@@ -637,12 +899,15 @@ func packSingleLargeFileSegmented(w io.Writer, filePath, archiveRelPath string, 
 		}}
 	}
 
+	_, streamChunkBytes, err := segmentedBudgets(cfg)
+	if err != nil {
+		return err
+	}
 	bw := bufio.NewWriterSize(w, 256<<10)
 	if err := writeSegmentedFrontIndex(bw, entries, segments, cfg); err != nil {
 		return err
 	}
 	if sz > 0 {
-		streamChunkBytes := int(min(int64(defaultStreamChunkBytes), min(max(int64(minBlockSize), cfg.maxMemory/4), max(int64(4096), cfg.maxMemory/2))))
 		rawBuf := make([]byte, streamChunkBytes)
 		var compBuf bytes.Buffer
 		if err := streamLargeFileSegment(bw, &compBuf, f, cp, sz, crc, rawBuf, cfg); err != nil {
@@ -802,6 +1067,10 @@ func writeSegmentedFrontIndex(bw *bufio.Writer, entries []segPlanEntry, segments
 	if len(rawIndex) > maxIndexBytes {
 		return fmt.Errorf("%w: segmented archive index (%d bytes) exceeds %d", ErrLimitExceeded, len(rawIndex), maxIndexBytes)
 	}
+	idxCap := effectiveIndexCap(cfg.maxMemory)
+	if uint64(len(rawIndex)) > idxCap {
+		return ErrLimitExceeded
+	}
 	idxStored := rawIndex
 	idxFlag := byte(0)
 	if cfg.level == LevelFast && len(rawIndex) <= quick.MaxBlock {
@@ -820,6 +1089,9 @@ func writeSegmentedFrontIndex(bw *bufio.Writer, entries []segPlanEntry, segments
 			idxStored = lComp
 			idxFlag = 1
 		}
+	}
+	if uint64(len(idxStored)) > idxCap {
+		return ErrLimitExceeded
 	}
 
 	var hdr [19]byte
@@ -917,13 +1189,17 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 
 	segBuf.Reset()
 	segCfg := cfg
+	segCfg.maxMemory = max(int64(4096), cfg.maxMemory-int64(seg.rawBytes)-1024)
 	if cfg.openZips {
-		segCfg.maxMemory = max(int64(4096), cfg.maxMemory/2)
+		segCfg.maxMemory = min(segCfg.maxMemory, max(int64(4096), cfg.maxMemory/2))
 	}
 	if err := packArchiveToWriter(segBuf, segFiles, segCfg, true); err != nil {
 		return err
 	}
 	segFiles = nil
+	if uint64(segBuf.Len()) >= min(uint64(cfg.maxMemory), maxSafeAllocUint64()) {
+		return ErrLimitExceeded
+	}
 
 	if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
 		return err
@@ -967,6 +1243,9 @@ func streamLargeFileSegment(bw *bufio.Writer, compBuf *bytes.Buffer, r io.Reader
 		}
 		if compBuf.Len() == 0 {
 			return ErrCorrupt
+		}
+		if uint64(compBuf.Len()) >= min(uint64(cfg.maxMemory), maxSafeAllocUint64()) || int64(compBuf.Len())+int64(len(chunk)) > cfg.maxMemory {
+			return ErrLimitExceeded
 		}
 		if err := writeUvarToWriter(bw, uint64(compBuf.Len())); err != nil {
 			return err
@@ -1604,6 +1883,10 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		}
 	}
 
+	dirCap := maxAllowedExtractDirs(cfg.maxMemory)
+	if len(dirs) > dirCap {
+		return ErrLimitExceeded
+	}
 	dirList := make([]string, 0, len(dirs))
 	for d := range dirs {
 		dirList = append(dirList, d)
@@ -1613,18 +1896,17 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	replaced := newSetAsideFiles(root)
 	defer replaced.restore()
 
-	preExistingPerm := make(map[string]fs.FileMode)
+	preExistingMode := make(map[string]fs.FileMode)
 	for _, d := range dirList {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
-		if !destWasEmpty && !explicitDir[d] {
-			if fi, err := root.Lstat(d); err == nil && fi.IsDir() {
-				preExistingPerm[d] = fi.Mode().Perm()
-			}
-		}
-		if err := replaced.prepareDir(d, dirs[d], destWasEmpty); err != nil {
+		origMode, existed, err := replaced.prepareDir(d, dirs[d], destWasEmpty)
+		if err != nil {
 			return err
+		}
+		if existed {
+			preExistingMode[d] = origMode
 		}
 	}
 
@@ -1962,7 +2244,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 					}
 					dstE := &parsed.entries[clonePairs[pos][0]]
 					srcE := &parsed.entries[clonePairs[pos][1]]
-					if cErr := cloneSegmentedFileInRoot(root, replaced, srcE.path, dstE, scratch[:]); cErr != nil {
+					if cErr := cloneSegmentedFileInRoot(root, replaced, srcE.path, dstE, scratch[:], cfg); cErr != nil {
 						errOnce.Do(func() { cloneErr = cErr })
 						return
 					}
@@ -1983,28 +2265,10 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	}
 
 	replaced.commit()
-	var firstMetaErr error
-	for i := len(dirList) - 1; i >= 0; i-- {
-		d := dirList[i]
-		if mt, ok := dirTimes[d]; ok {
-			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
-				firstMetaErr = err
-			}
-		}
-		finalPerm := dirs[d] & 0777
-		if keepPerm, wasImplicitExisting := preExistingPerm[d]; wasImplicitExisting {
-			finalPerm = keepPerm & 0777
-		}
-		if explicitDir[d] || finalPerm != ((finalPerm)|0700) || preExistingPerm[d] != 0 {
-			if err := root.Chmod(d, finalPerm); err != nil && firstMetaErr == nil {
-				firstMetaErr = err
-			}
-		}
-	}
-	return firstMetaErr
+	return finalizeDirMetadata(root, dirList, dirs, explicitDir, dirTimes, preExistingMode)
 }
 
-func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel string, dstEntry *parsedSegmentedEntry, buf []byte) error {
+func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel string, dstEntry *parsedSegmentedEntry, buf []byte, cfg config) error {
 	inF, err := root.Open(filepath.FromSlash(donorRel))
 	if err != nil {
 		return err
@@ -2031,6 +2295,10 @@ func cloneSegmentedFileInRoot(root *os.Root, replaced *setAsideFiles, donorRel s
 	var crc uint32
 	var copyErr error
 	for copied < dstEntry.size {
+		if err := cfg.ctxErr(); err != nil {
+			copyErr = err
+			break
+		}
 		want := int(min(uint64(len(buf)), dstEntry.size-copied))
 		n, rErr := inF.Read(buf[:want])
 		if n > 0 {

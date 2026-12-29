@@ -4,6 +4,20 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.6] - 2026-12-28
+
+Final Anthropic Claude Sonnet pre-`1.0` hardening release candidate (**100% wire-compatible** with all `v0.1.0`–`v1.0.0-rc.5` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Fixed & Hardened
+- **Zero-Allocation ELF/PE/Mach-O Section-Header Parsing (`internal/exe/exe.go`):**
+  - Replaced stdlib `debug/elf`, `debug/pe`, and `debug/macho` calls with direct bounds-checked raw header parsing, eliminating multi-`GiB` memory-limit bypasses from crafted ELF `SHF_COMPRESSED` `.shstrtab` zlib bombs and shared PE relocation tables while preserving bit-identical code spans on valid binaries.
+- **Sticky/Setgid Directory Preservation & Private `0700` Safety (`archive.go`, `archive_segmented.go`):**
+  - Preserved `ModeSetuid | ModeSetgid | ModeSticky` across both successful unpacks and failed-unpack rollbacks, avoided widening pre-existing `0700` implicit parent directories during extraction, preserved original on-disk case spelling (`README` vs `readme`) during `.zz-old` rollback on case-insensitive disks, and bounded implicit ancestor directory counts under `WithMaxMemory`.
+- **Pack/Unpack `WithMaxMemory` Symmetry (`archive.go`, `archive_segmented.go`):**
+  - Added automatic 64-bit segmented routing to `PackFiles` when inputs exceed `singleSolidCutoff`, dropped FastCDC copies or `.zip` cracking when they would exceed the reader's unpack budget, and scaled sub-`256 KiB` segmented budgets so any archive packed under `WithMaxMemory(M)` unpacks cleanly under `WithMaxMemory(M)`.
+- **`.zip` Cracker, `fs.ReadDirFile`, & CLI Polish (`internal/deflate/replay.go`, `archive.go`, `cmd/zz`):**
+  - Advanced `prevEnd` before `CrackDeflateCtx` and wired context cancellation through `TryOpenZipCtx` (making crafted overlapping central-directory `.zip` entries `O(1)`), fixed `memDir.ReadDir(math.MaxInt)` integer overflow after partial reads, avoided `mmap` on mutable raw compression inputs in `cmd/zz`, added `tmp.Sync()` before atomic rename, and made writerless FIFO opens interruptible on `SIGINT`/`SIGTERM`.
+
 ## [v1.0.0-rc.5] - 2026-12-28
 
 Transactional extraction rollback, full-precision 128-bit log2 entropy/optimal-pricing tables, and multi-million-execution adversarial verification release candidate (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.4` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).

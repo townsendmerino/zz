@@ -53,6 +53,9 @@ const (
 	entryFlagDir     byte = 1 << 3
 	knownEntryFlags  byte = entryFlagCracked | entryFlagExe | entryFlagModTime | entryFlagDir
 
+	dirSpecialMask  fs.FileMode = fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+	dirModeKeepMask fs.FileMode = fs.ModePerm | dirSpecialMask
+
 	laneStored    uint8 = 0
 	laneTextBWT   uint8 = 1
 	laneTextLZ    uint8 = 2
@@ -567,13 +570,35 @@ func maxSafeAllocUint64() uint64 {
 	return min(cap32, maxInt)
 }
 
+var errNeedsSegmented = errors.New("zz: archive exceeds single-solid unpack memory budget")
+
 // PackFiles compresses a slice of [File] entries into a content-aware multi-file archive written to w.
 func PackFiles(w io.Writer, files []File, opts ...Option) error {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	return packArchiveToWriter(w, files, cfg, false)
+	cutoff := singleSolidCutoff(cfg)
+	safeMax := maxSafeAllocUint64()
+	var rawSum uint64
+	var maxSingle int64
+	for i := range files {
+		if !files[i].Mode.IsDir() {
+			sz := len(files[i].Data)
+			rawSum = satAddU64(rawSum, uint64(sz))
+			if int64(sz) > maxSingle {
+				maxSingle = int64(sz)
+			}
+		}
+	}
+	if cutoff >= 4096 && (rawSum > uint64(cutoff) || maxSingle > cutoff || rawSum > safeMax) {
+		return packFilesSegmented(w, files, cfg)
+	}
+	err := packArchiveToWriter(w, files, cfg, false)
+	if errors.Is(err, errNeedsSegmented) {
+		return packFilesSegmented(w, files, cfg)
+	}
+	return err
 }
 
 // UnpackBytes verifies and decompresses an in-memory multi-file archive without copying the input slice.
@@ -1020,6 +1045,7 @@ type setAsideFiles struct {
 	createdDirInfo []os.FileInfo
 	existingDirs   []savedDirMeta
 	dirsByParent   map[string][]os.FileInfo
+	parentEntries  map[string][]fs.DirEntry
 	mu             sync.Mutex
 	createdFiles   []string
 }
@@ -1032,67 +1058,111 @@ type setAsideFile struct {
 }
 
 type savedDirMeta struct {
-	rel     string
-	perm    fs.FileMode
-	modTime time.Time
+	rel      string
+	mode     fs.FileMode
+	modTime  time.Time
+	chmodded bool
 }
 
 func newSetAsideFiles(root *os.Root) *setAsideFiles {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	return &setAsideFiles{
-		root:         root,
-		token:        hex.EncodeToString(rnd[:]),
-		dirsByParent: make(map[string][]os.FileInfo),
+		root:          root,
+		token:         hex.EncodeToString(rnd[:]),
+		dirsByParent:  make(map[string][]os.FileInfo),
+		parentEntries: make(map[string][]fs.DirEntry),
 	}
 }
 
-func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmpty bool) error {
+func (sa *setAsideFiles) resolveOnDiskRelPath(relLocal string, fi os.FileInfo) string {
+	par := filepath.Dir(relLocal)
+	base := filepath.Base(relLocal)
+	ents, ok := sa.parentEntries[par]
+	if !ok {
+		if df, err := sa.root.Open(par); err == nil {
+			ents, _ = df.ReadDir(-1)
+			_ = df.Close()
+		}
+		sa.parentEntries[par] = ents
+	}
+	for _, de := range ents {
+		if de.Name() == base {
+			return relLocal
+		}
+	}
+	foldBase := foldPathCase(base)
+	for _, de := range ents {
+		cand := de.Name()
+		if par != "." {
+			cand = filepath.Join(par, cand)
+		}
+		if foldPathCase(de.Name()) == foldBase {
+			if cfi, err := sa.root.Lstat(cand); err == nil && os.SameFile(fi, cfi) {
+				return cand
+			}
+		}
+	}
+	for _, de := range ents {
+		cand := de.Name()
+		if par != "." {
+			cand = filepath.Join(par, cand)
+		}
+		if cfi, err := sa.root.Lstat(cand); err == nil && os.SameFile(fi, cfi) {
+			return cand
+		}
+	}
+	return relLocal
+}
+
+func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmpty bool) (fs.FileMode, bool, error) {
 	par := filepath.Dir(d)
 	if !destWasEmpty {
 		if fi, err := sa.root.Lstat(d); err == nil {
 			if (fi.Mode() & os.ModeSymlink) != 0 {
-				return fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
+				return 0, false, fmt.Errorf("%w: refusing to traverse symlink directory %q", fs.ErrInvalid, d)
 			}
 			if !fi.IsDir() {
-				return fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
+				return 0, false, fmt.Errorf("%w: destination path %q exists and is not a directory", fs.ErrExist, d)
 			}
 			for _, prev := range sa.dirsByParent[par] {
 				if os.SameFile(fi, prev) {
-					return fmt.Errorf("%w: colliding destination directory %q", ErrCorrupt, d)
+					return 0, false, fmt.Errorf("%w: colliding destination directory %q", ErrCorrupt, d)
 				}
 			}
-			curPerm := fi.Mode().Perm()
+			curMode := fi.Mode() & dirModeKeepMask
+			workMode := curMode | 0700
+			chmodded := curMode != workMode
+			if chmodded {
+				if err := sa.root.Chmod(d, workMode); err != nil {
+					return 0, false, err
+				}
+			}
 			sa.dirsByParent[par] = append(sa.dirsByParent[par], fi)
 			sa.existingDirs = append(sa.existingDirs, savedDirMeta{
-				rel:     d,
-				perm:    curPerm,
-				modTime: fi.ModTime(),
+				rel:      d,
+				mode:     curMode,
+				modTime:  fi.ModTime(),
+				chmodded: chmodded,
 			})
-			workPerm := curPerm | (targetPerm & 0777) | 0700
-			if curPerm != workPerm {
-				if err := sa.root.Chmod(d, workPerm); err != nil {
-					return err
-				}
-			}
-			return nil
+			return curMode, true, nil
 		} else if !os.IsNotExist(err) {
-			return err
+			return 0, false, err
 		}
 	}
-	workPerm := (targetPerm & 0777) | 0700
-	if err := sa.root.Mkdir(d, workPerm); err != nil {
+	workMode := (targetPerm & dirModeKeepMask) | 0700
+	if err := sa.root.Mkdir(d, workMode); err != nil {
 		if os.IsExist(err) {
-			return fmt.Errorf("%w: colliding destination directory %q: %v", ErrCorrupt, d, err)
+			return 0, false, fmt.Errorf("%w: colliding destination directory %q: %v", ErrCorrupt, d, err)
 		}
-		return err
+		return 0, false, err
 	}
 	sa.createdDirs = append(sa.createdDirs, d)
 	if fi, err := sa.root.Lstat(d); err == nil {
 		sa.dirsByParent[par] = append(sa.dirsByParent[par], fi)
 		sa.createdDirInfo = append(sa.createdDirInfo, fi)
 	}
-	return nil
+	return 0, false, nil
 }
 
 // setAsideIfExisting moves a pre-existing regular file at relLocal out of the way, rejecting
@@ -1115,23 +1185,24 @@ func (sa *setAsideFiles) setAsideIfExisting(relLocal string) error {
 		}
 		return fmt.Errorf("%w: refusing to overwrite non-regular file %q", fs.ErrExist, relLocal)
 	}
-	kept := filepath.Join(filepath.Dir(relLocal), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
+	origOnDisk := sa.resolveOnDiskRelPath(relLocal, fi)
+	kept := filepath.Join(filepath.Dir(origOnDisk), ".zz-old-"+sa.token+"-"+strconv.Itoa(len(sa.items)))
 	origPerm := fi.Mode().Perm()
 	chmodUsed := false
-	rErr := sa.root.Rename(relLocal, kept)
+	rErr := sa.root.Rename(origOnDisk, kept)
 	if rErr != nil && runtime.GOOS == "windows" {
-		_ = sa.root.Chmod(relLocal, 0600)
+		_ = sa.root.Chmod(origOnDisk, 0600)
 		chmodUsed = true
-		rErr = sa.root.Rename(relLocal, kept)
+		rErr = sa.root.Rename(origOnDisk, kept)
 	}
 	if rErr != nil {
 		if chmodUsed {
-			_ = sa.root.Chmod(relLocal, origPerm)
+			_ = sa.root.Chmod(origOnDisk, origPerm)
 		}
 		return rErr
 	}
 	sa.items = append(sa.items, setAsideFile{
-		orig:      relLocal,
+		orig:      origOnDisk,
 		kept:      kept,
 		origPerm:  origPerm,
 		chmodUsed: chmodUsed,
@@ -1175,12 +1246,57 @@ func (sa *setAsideFiles) restore() {
 
 	for i := len(sa.existingDirs) - 1; i >= 0; i-- {
 		ed := sa.existingDirs[i]
-		_ = sa.root.Chmod(ed.rel, ed.perm)
+		if ed.chmodded {
+			_ = sa.root.Chmod(ed.rel, ed.mode)
+		}
 		if !ed.modTime.IsZero() {
 			_ = sa.root.Chtimes(ed.rel, ed.modTime, ed.modTime)
 		}
 	}
 	sa.existingDirs = nil
+}
+
+func maxAllowedExtractDirs(maxMem int64) int {
+	capByMem := uint64(maxMem)/256 + 64
+	return int(min(uint64(maxFilesCount), capByMem))
+}
+
+func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.FileMode, explicitDir map[string]bool, dirTimes map[string]time.Time, preExistingMode map[string]fs.FileMode) error {
+	var firstMetaErr error
+	for i := len(dirList) - 1; i >= 0; i-- {
+		d := dirList[i]
+		if mt, ok := dirTimes[d]; ok {
+			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
+				firstMetaErr = err
+			}
+		}
+		if origMode, existed := preExistingMode[d]; existed {
+			workMode := origMode | 0700
+			if !explicitDir[d] {
+				if origMode != workMode {
+					if err := root.Chmod(d, origMode); err != nil && firstMetaErr == nil {
+						firstMetaErr = err
+					}
+				}
+			} else {
+				targetMode := (origMode & dirSpecialMask) | (dirs[d] & dirModeKeepMask)
+				if targetMode != workMode {
+					if err := root.Chmod(d, targetMode); err != nil && firstMetaErr == nil {
+						firstMetaErr = err
+					}
+				}
+			}
+		} else {
+			targetMode := dirs[d] & dirModeKeepMask
+			workMode := targetMode | 0700
+			if targetMode != workMode {
+				if err := root.Chmod(d, targetMode); err != nil && firstMetaErr == nil {
+					firstMetaErr = err
+				}
+			}
+		}
+	}
+	return firstMetaErr
 }
 
 // commit discards set-aside originals once every target file has been extracted and disarms restore.
@@ -1281,6 +1397,10 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 		}
 	}
 
+	dirCap := maxAllowedExtractDirs(cfg.maxMemory)
+	if len(dirs) > dirCap {
+		return ErrLimitExceeded
+	}
 	dirList := make([]string, 0, len(dirs))
 	for d := range dirs {
 		dirList = append(dirList, d)
@@ -1290,18 +1410,17 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	replaced := newSetAsideFiles(root)
 	defer replaced.restore()
 
-	preExistingPerm := make(map[string]fs.FileMode)
+	preExistingMode := make(map[string]fs.FileMode)
 	for _, d := range dirList {
 		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
-		if !destWasEmpty && !explicitDir[d] {
-			if fi, err := root.Lstat(d); err == nil && fi.IsDir() {
-				preExistingPerm[d] = fi.Mode().Perm()
-			}
-		}
-		if err := replaced.prepareDir(d, dirs[d], destWasEmpty); err != nil {
+		origMode, existed, err := replaced.prepareDir(d, dirs[d], destWasEmpty)
+		if err != nil {
 			return err
+		}
+		if existed {
+			preExistingMode[d] = origMode
 		}
 	}
 
@@ -1401,25 +1520,7 @@ func writeDirFiles(destDir string, files []File, cfg *config) error {
 	}
 
 	replaced.commit()
-	var firstMetaErr error
-	for i := len(dirList) - 1; i >= 0; i-- {
-		d := dirList[i]
-		if mt, ok := dirTimes[d]; ok {
-			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
-				firstMetaErr = err
-			}
-		}
-		finalPerm := dirs[d] & 0777
-		if keepPerm, wasImplicitExisting := preExistingPerm[d]; wasImplicitExisting {
-			finalPerm = keepPerm & 0777
-		}
-		if explicitDir[d] || finalPerm != ((finalPerm)|0700) || preExistingPerm[d] != 0 {
-			if err := root.Chmod(d, finalPerm); err != nil && firstMetaErr == nil {
-				firstMetaErr = err
-			}
-		}
-	}
-	return firstMetaErr
+	return finalizeDirMetadata(root, dirList, dirs, explicitDir, dirTimes, preExistingMode)
 }
 
 func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) error {
@@ -1500,14 +1601,15 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 			close(ch)
 			var wg sync.WaitGroup
 			wg.Add(wCnt)
+			cancelZip := func() bool { return cfg.ctxErr() != nil }
 			for range wCnt {
 				go func() {
 					defer wg.Done()
 					for pl := range ch {
-						if cfg.ctxErr() != nil {
+						if cancelZip() {
 							return
 						}
-						if oz, ok := deflate.TryOpenZip(files[pl.idx].Data, pl.rawCap); ok {
+						if oz, ok := deflate.TryOpenZipCtx(files[pl.idx].Data, pl.rawCap, cancelZip); ok {
 							cracked[pl.idx] = crackedItem{oz: oz, ok: true}
 						}
 					}
@@ -1516,6 +1618,19 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 			wg.Wait()
 			if err := cfg.ctxErr(); err != nil {
 				return err
+			}
+			// Guarantee unpackArchiveParsed's streamLen + sum(crackedOrigSize) <= cfg.maxMemory check!
+			unpackZipPeak := rawInputSum
+			for i := range files {
+				if cracked[i].ok {
+					oz := cracked[i].oz
+					added := int64(len(oz.RawData)) + int64(len(oz.Skeleton)) + int64(len(oz.Notes))
+					if unpackZipPeak+added > cfg.maxMemory {
+						cracked[i] = crackedItem{}
+						continue
+					}
+					unpackZipPeak += added
+				}
 			}
 		}
 	}
@@ -1855,6 +1970,11 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		live = stream
 	} else {
 		live, copies = deduplicateStream(stream, cfg.workers)
+		// Drop FastCDC copies if liveLen + streamLen would exceed the reader's unpack memory cap.
+		if len(copies) > 0 && satAddU64(uint64(len(live)), uint64(streamLen)) > uint64(cfg.maxMemory) {
+			live = stream
+			copies = nil
+		}
 	}
 	stream = nil
 
@@ -2345,6 +2465,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	if len(rawIndex) > maxIndexBytes {
 		return fmt.Errorf("%w: archive index (%d bytes) exceeds %d", ErrLimitExceeded, len(rawIndex), maxIndexBytes)
 	}
+	idxCap := effectiveIndexCap(cfg.maxMemory)
+	if uint64(len(rawIndex)) > idxCap {
+		return ErrLimitExceeded
+	}
 	idxStored := rawIndex
 	idxFlag := byte(0)
 	if cfg.level == LevelFast && len(rawIndex) <= quick.MaxBlock {
@@ -2363,6 +2487,19 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 			idxStored = lComp
 			idxFlag = 1
 		}
+	}
+	if uint64(len(idxStored)) > idxCap {
+		return ErrLimitExceeded
+	}
+	var totalPayloadsU uint64
+	for i := range metas {
+		totalPayloadsU = satAddU64(totalPayloadsU, uint64(len(metas[i].payload)))
+	}
+	if totalPayloadsU > safeMax || satAddU64(totalPayloadsU, uint64(liveLen)) > satAddU64(uint64(cfg.maxMemory), 64<<10) {
+		if !ownFiles && cfg.maxMemory >= 8192 {
+			return errNeedsSegmented
+		}
+		return ErrLimitExceeded
 	}
 	idxCRC := checksum32(idxStored)
 
@@ -3578,7 +3715,7 @@ func (d *memDir) ReadDir(n int) ([]fs.DirEntry, error) {
 		}
 		return nil, io.EOF
 	}
-	if n <= 0 || d.pos+n > len(d.entries) {
+	if n <= 0 || n >= len(d.entries)-d.pos {
 		out := slices.Clone(d.entries[d.pos:])
 		d.pos = len(d.entries)
 		return out, nil

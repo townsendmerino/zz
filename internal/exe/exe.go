@@ -4,11 +4,7 @@
 package exe
 
 import (
-	"bytes"
 	"cmp"
-	"debug/elf"
-	"debug/macho"
-	"debug/pe"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -106,89 +102,20 @@ func DetectSpans(data []byte) []CodeSpan {
 	magic16 := binary.LittleEndian.Uint16(data[:2])
 
 	if magic32 == 0xFEEDFACF || magic32 == 0xFEEDFACE {
-		if f, err := macho.NewFile(bytes.NewReader(data)); err == nil {
-			var arch uint8
-			switch f.Cpu {
-			case macho.CpuArm64:
-				arch = ArchARM64
-			case macho.CpuAmd64, macho.Cpu386:
-				arch = ArchX86
-			}
-			if arch != 0 {
-				var spans []CodeSpan
-				for _, sec := range f.Sections {
-					if (sec.Flags&(0x80000000|0x00000400)) != 0 && sec.Size >= 64 {
-						off := uint64(sec.Offset)
-						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(sec.Size, min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
-							if sz >= 64 {
-								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
-							}
-						}
-					}
-				}
-				if len(spans) > 0 {
-					return sanitizeSpans(spans, len(data))
-				}
-			}
+		if spans, ok := detectMachOSpans(data, magic32 == 0xFEEDFACF); ok && len(spans) > 0 {
+			return sanitizeSpans(spans, len(data))
 		}
 	}
 
 	if magic32 == 0x464C457F {
-		if f, err := elf.NewFile(bytes.NewReader(data)); err == nil {
-			var arch uint8
-			switch f.Machine {
-			case elf.EM_AARCH64:
-				arch = ArchARM64
-			case elf.EM_X86_64, elf.EM_386:
-				arch = ArchX86
-			}
-			if arch != 0 {
-				var spans []CodeSpan
-				for _, sec := range f.Sections {
-					if sec.Type == elf.SHT_PROGBITS && (sec.Flags&elf.SHF_EXECINSTR) != 0 && sec.Size >= 64 {
-						off := sec.Offset
-						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(sec.Size, min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
-							if sz >= 64 {
-								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
-							}
-						}
-					}
-				}
-				if len(spans) > 0 {
-					return sanitizeSpans(spans, len(data))
-				}
-			}
+		if spans, ok := detectELFSpans(data); ok && len(spans) > 0 {
+			return sanitizeSpans(spans, len(data))
 		}
 	}
 
 	if magic16 == 0x5A4D {
-		if f, err := pe.NewFile(bytes.NewReader(data)); err == nil {
-			var arch uint8
-			switch f.Machine {
-			case pe.IMAGE_FILE_MACHINE_ARM64:
-				arch = ArchARM64
-			case pe.IMAGE_FILE_MACHINE_AMD64, pe.IMAGE_FILE_MACHINE_I386:
-				arch = ArchX86
-			}
-			if arch != 0 {
-				var spans []CodeSpan
-				for _, sec := range f.Sections {
-					if (sec.Characteristics&(0x00000020|0x20000000)) != 0 && sec.Size >= 64 {
-						off := uint64(sec.Offset)
-						if off <= math.MaxUint32 && off <= uint64(len(data)) && uint64(len(data))-off >= 64 {
-							sz := min(uint64(sec.Size), min(uint64(len(data))-off, uint64(math.MaxUint32)-off))
-							if sz >= 64 {
-								spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
-							}
-						}
-					}
-				}
-				if len(spans) > 0 {
-					return sanitizeSpans(spans, len(data))
-				}
-			}
+		if spans, ok := detectPESpans(data); ok && len(spans) > 0 {
+			return sanitizeSpans(spans, len(data))
 		}
 	}
 
@@ -218,6 +145,231 @@ func DetectSpans(data []byte) []CodeSpan {
 		}
 	}
 	return sanitizeSpans(spans, len(data))
+}
+
+func appendBoundedSpan(spans []CodeSpan, dataLen int, off, rawSize uint64, arch uint8) []CodeSpan {
+	if rawSize < 64 || off > math.MaxUint32 || off > uint64(dataLen) || uint64(dataLen)-off < 64 {
+		return spans
+	}
+	sz := min(rawSize, min(uint64(dataLen)-off, uint64(math.MaxUint32)-off))
+	if sz >= 64 {
+		spans = append(spans, CodeSpan{Offset: uint32(off), Size: uint32(sz), Arch: arch})
+	}
+	return spans
+}
+
+// detectMachOSpans parses Mach-O 32/64-bit load commands directly from data without allocating
+// symbol/string tables.
+func detectMachOSpans(data []byte, is64 bool) ([]CodeSpan, bool) {
+	hdrSize := 28
+	if is64 {
+		hdrSize = 32
+	}
+	if len(data) < hdrSize {
+		return nil, false
+	}
+	var arch uint8
+	switch binary.LittleEndian.Uint32(data[4:8]) {
+	case 0x0100000C: // CPU_TYPE_ARM64
+		arch = ArchARM64
+	case 0x01000007, 0x00000007: // CPU_TYPE_X86_64, CPU_TYPE_I386
+		arch = ArchX86
+	default:
+		return nil, false
+	}
+	ncmds := binary.LittleEndian.Uint32(data[16:20])
+	sizeofcmds := binary.LittleEndian.Uint32(data[20:24])
+	if ncmds > 16384 || uint64(hdrSize)+uint64(sizeofcmds) > uint64(len(data)) {
+		return nil, false
+	}
+	cmds := data[hdrSize : hdrSize+int(sizeofcmds)]
+	var spans []CodeSpan
+	pos := 0
+	for range ncmds {
+		if len(cmds)-pos < 8 {
+			return nil, false
+		}
+		cmd := binary.LittleEndian.Uint32(cmds[pos : pos+4])
+		cmdSz := int(binary.LittleEndian.Uint32(cmds[pos+4 : pos+8]))
+		if cmdSz < 8 || cmdSz > len(cmds)-pos {
+			return nil, false
+		}
+		if !is64 && cmd == 0x1 { // LC_SEGMENT
+			if cmdSz < 56 {
+				return nil, false
+			}
+			nsects := binary.LittleEndian.Uint32(cmds[pos+48 : pos+52])
+			if nsects > uint32((cmdSz-56)/68) {
+				return nil, false
+			}
+			for s := range int(nsects) {
+				sb := pos + 56 + s*68
+				flags := binary.LittleEndian.Uint32(cmds[sb+56 : sb+60])
+				if (flags & (0x80000000 | 0x00000400)) != 0 {
+					secSz := uint64(binary.LittleEndian.Uint32(cmds[sb+36 : sb+40]))
+					secOff := uint64(binary.LittleEndian.Uint32(cmds[sb+40 : sb+44]))
+					spans = appendBoundedSpan(spans, len(data), secOff, secSz, arch)
+				}
+			}
+		} else if is64 && cmd == 0x19 { // LC_SEGMENT_64
+			if cmdSz < 72 {
+				return nil, false
+			}
+			nsects := binary.LittleEndian.Uint32(cmds[pos+64 : pos+68])
+			if nsects > uint32((cmdSz-72)/80) {
+				return nil, false
+			}
+			for s := range int(nsects) {
+				sb := pos + 72 + s*80
+				flags := binary.LittleEndian.Uint32(cmds[sb+64 : sb+68])
+				if (flags & (0x80000000 | 0x00000400)) != 0 {
+					secSz := binary.LittleEndian.Uint64(cmds[sb+40 : sb+48])
+					secOff := uint64(binary.LittleEndian.Uint32(cmds[sb+48 : sb+52]))
+					spans = appendBoundedSpan(spans, len(data), secOff, secSz, arch)
+				}
+			}
+		}
+		pos += cmdSz
+	}
+	return spans, true
+}
+
+// detectELFSpans parses ELF32/ELF64 section headers directly without inflating .shstrtab or DWARF sections.
+func detectELFSpans(data []byte) ([]CodeSpan, bool) {
+	if len(data) < 52 || data[6] != 1 {
+		return nil, false
+	}
+	eiClass := data[4]
+	var bo binary.ByteOrder
+	switch data[5] {
+	case 1:
+		bo = binary.LittleEndian
+	case 2:
+		bo = binary.BigEndian
+	default:
+		return nil, false
+	}
+	var arch uint8
+	switch bo.Uint16(data[18:20]) {
+	case 183: // EM_AARCH64
+		arch = ArchARM64
+	case 62, 3: // EM_X86_64, EM_386
+		arch = ArchX86
+	default:
+		return nil, false
+	}
+
+	const (
+		shtProgbits    = 1
+		shfExecinstr   = 0x4
+		maxELFSections = 65536
+	)
+
+	var spans []CodeSpan
+	switch eiClass {
+	case 1: // ELFCLASS32
+		shOff := uint64(bo.Uint32(data[32:36]))
+		shEntSz := uint64(bo.Uint16(data[46:48]))
+		shNum := uint64(bo.Uint16(data[48:50]))
+		if shOff == 0 || shEntSz < 40 || shEntSz > 4096 || shOff > uint64(len(data)) {
+			return nil, false
+		}
+		if shNum == 0 {
+			if uint64(len(data))-shOff < 40 {
+				return nil, false
+			}
+			shNum = uint64(bo.Uint32(data[shOff+20 : shOff+24]))
+		}
+		if shNum > maxELFSections || shNum > (uint64(len(data))-shOff)/shEntSz {
+			return nil, false
+		}
+		for i := range int(shNum) {
+			sh := data[int(shOff)+i*int(shEntSz):]
+			shType := bo.Uint32(sh[4:8])
+			shFlags := bo.Uint32(sh[8:12])
+			if shType == shtProgbits && (shFlags&shfExecinstr) != 0 {
+				off := uint64(bo.Uint32(sh[16:20]))
+				sz := uint64(bo.Uint32(sh[20:24]))
+				spans = appendBoundedSpan(spans, len(data), off, sz, arch)
+			}
+		}
+	case 2: // ELFCLASS64
+		if len(data) < 64 {
+			return nil, false
+		}
+		shOff := bo.Uint64(data[40:48])
+		shEntSz := uint64(bo.Uint16(data[58:60]))
+		shNum := uint64(bo.Uint16(data[60:62]))
+		if shOff == 0 || shEntSz < 64 || shEntSz > 4096 || shOff > uint64(len(data)) {
+			return nil, false
+		}
+		if shNum == 0 {
+			if uint64(len(data))-shOff < 64 {
+				return nil, false
+			}
+			shNum = bo.Uint64(data[shOff+32 : shOff+40])
+		}
+		if shNum > maxELFSections || shNum > (uint64(len(data))-shOff)/shEntSz {
+			return nil, false
+		}
+		for i := range int(shNum) {
+			sh := data[int(shOff)+i*int(shEntSz):]
+			shType := bo.Uint32(sh[4:8])
+			shFlags := bo.Uint64(sh[8:16])
+			if shType == shtProgbits && (shFlags&shfExecinstr) != 0 {
+				off := bo.Uint64(sh[24:32])
+				sz := bo.Uint64(sh[32:40])
+				spans = appendBoundedSpan(spans, len(data), off, sz, arch)
+			}
+		}
+	default:
+		return nil, false
+	}
+	return spans, true
+}
+
+// detectPESpans parses PE/COFF 40-byte section headers directly without loading relocation or symbol tables.
+func detectPESpans(data []byte) ([]CodeSpan, bool) {
+	if len(data) < 64 {
+		return nil, false
+	}
+	peOff := uint64(binary.LittleEndian.Uint32(data[0x3c:0x40]))
+	if peOff > uint64(len(data)) || uint64(len(data))-peOff < 24 {
+		return nil, false
+	}
+	if binary.LittleEndian.Uint32(data[peOff:peOff+4]) != 0x00004550 { // "PE\x00\x00"
+		return nil, false
+	}
+	coff := peOff + 4
+	var arch uint8
+	switch binary.LittleEndian.Uint16(data[coff : coff+2]) {
+	case 0xAA64: // IMAGE_FILE_MACHINE_ARM64
+		arch = ArchARM64
+	case 0x8664, 0x014C: // IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386
+		arch = ArchX86
+	default:
+		return nil, false
+	}
+	numSecs := uint64(binary.LittleEndian.Uint16(data[coff+2 : coff+4]))
+	optHdrSz := uint64(binary.LittleEndian.Uint16(data[coff+16 : coff+18]))
+	if optHdrSz > uint64(len(data))-(coff+20) {
+		return nil, false
+	}
+	secTable := coff + 20 + optHdrSz
+	if numSecs > (uint64(len(data))-secTable)/40 {
+		return nil, false
+	}
+	var spans []CodeSpan
+	for i := range int(numSecs) {
+		sh := data[int(secTable)+i*40:]
+		chars := binary.LittleEndian.Uint32(sh[36:40])
+		if (chars & (0x00000020 | 0x20000000)) != 0 {
+			sz := uint64(binary.LittleEndian.Uint32(sh[16:20]))  // SizeOfRawData
+			off := uint64(binary.LittleEndian.Uint32(sh[20:24])) // PointerToRawData
+			spans = appendBoundedSpan(spans, len(data), off, sz, arch)
+		}
+	}
+	return spans, true
 }
 
 func detectWindowArch(chunk []byte) uint8 {

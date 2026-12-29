@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -318,6 +319,9 @@ func writeFileAtomic(ctx context.Context, destPath string, fn func(w io.Writer) 
 		return 0, err
 	}
 	sz := info.Size()
+	if err := tmp.Sync(); err != nil {
+		return 0, err
+	}
 	if err := tmp.Close(); err != nil {
 		return 0, err
 	}
@@ -348,6 +352,35 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
+}
+
+func openFileInterruptible(ctx context.Context, path string) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		return os.Open(path)
+	}
+	type openRes struct {
+		f   *os.File
+		err error
+	}
+	ch := make(chan openRes, 1)
+	go func() {
+		f, err := os.Open(path)
+		ch <- openRes{f: f, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.f, res.err
+	case <-ctx.Done():
+		go func() {
+			if res := <-ch; res.f != nil {
+				_ = res.f.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 func openArchiveSource(path string, maxMem int64) (f *os.File, mapped []byte, cleanup func(), err error) {
@@ -504,6 +537,8 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopReset := context.AfterFunc(ctx, stop)
+	defer stopReset()
 
 	opts := []zz.Option{
 		zz.WithLevel(level),
@@ -531,32 +566,6 @@ func main() {
 		}
 		t0 := time.Now()
 		sz, err := writeFileAtomic(ctx, archPath, func(w io.Writer) error {
-			origBase := filepath.Base(filepath.Clean(inPath))
-			resolvedIn := inPath
-			if r, rErr := filepath.EvalSymlinks(inPath); rErr == nil {
-				resolvedIn = r
-			}
-			if origBase == "." || origBase == string(filepath.Separator) || origBase == "" {
-				origBase = filepath.Base(resolvedIn)
-			}
-			singleMmapCap := min(maxMem/2, int64(256<<20))
-			if fi, stErr := os.Lstat(resolvedIn); stErr == nil && !fi.IsDir() && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= singleMmapCap {
-				inF, oErr := os.Open(resolvedIn)
-				if oErr == nil {
-					defer inF.Close()
-					if fi2, stErr2 := inF.Stat(); stErr2 == nil && fi2.Mode().IsRegular() && fi2.Size() == fi.Size() {
-						if mapped, unmap, ok := mmapReadOnly(inF, fi2.Size()); ok {
-							defer unmap()
-							return zz.PackFiles(w, []zz.File{{
-								Path:    origBase,
-								Data:    mapped,
-								Mode:    fi2.Mode().Perm(),
-								ModTime: fi2.ModTime().UTC().Truncate(time.Second),
-							}}, opts...)
-						}
-					}
-				}
-			}
 			return zz.PackDir(w, inPath, opts...)
 		})
 		if err != nil {
@@ -750,35 +759,23 @@ func main() {
 			}
 		}
 		var in io.Reader = newInterruptibleReader(ctx, os.Stdin)
-		var mappedIn []byte
 		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {
-			f, err := os.Open(posArgs[0])
+			f, err := openFileInterruptible(ctx, posArgs[0])
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					fmt.Fprintln(os.Stderr, "zz: interrupted")
+					os.Exit(130)
+				}
 				fmt.Fprintf(os.Stderr, "zz s open error: %v\n", err)
 				os.Exit(1)
 			}
-			var unmapFn func()
-			var stopIn func() bool
-			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size() >= mmapThreshold && fi.Size() <= maxMem {
-				if data, unmap, ok := mmapReadOnly(f, fi.Size()); ok {
-					mappedIn = data
-					unmapFn = unmap
-				}
-			}
-			if mappedIn == nil {
-				stopIn = context.AfterFunc(ctx, func() { _ = f.Close() })
-				in = f
-			}
+			stopIn := context.AfterFunc(ctx, func() { _ = f.Close() })
+			in = f
 			var once sync.Once
 			closeInput = func() {
 				once.Do(func() {
-					if stopIn != nil {
-						stopIn()
-					}
-					if unmapFn != nil {
-						unmapFn()
-					}
+					stopIn()
 					_ = f.Close()
 				})
 			}
@@ -786,25 +783,33 @@ func main() {
 		}
 		runCompress := func(out io.Writer) error {
 			defer closeInput()
-			if mappedIn != nil {
-				return zz.CompressTo(out, mappedIn, opts...)
-			}
 			zw, err := zz.NewWriter(out, opts...)
 			if err != nil {
 				return err
 			}
 			if _, err := io.Copy(zw, in); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return err
 			}
 			return zw.Close()
 		}
 		if len(posArgs) >= 2 && posArgs[1] != "-" {
 			if _, err := writeFileAtomic(ctx, posArgs[1], runCompress); err != nil {
+				if errors.Is(err, context.Canceled) {
+					fmt.Fprintln(os.Stderr, "zz: interrupted")
+					os.Exit(130)
+				}
 				fmt.Fprintf(os.Stderr, "zz s error: %v\n", err)
 				os.Exit(1)
 			}
 		} else {
 			if err := runCompress(os.Stdout); err != nil {
+				if errors.Is(err, context.Canceled) {
+					fmt.Fprintln(os.Stderr, "zz: interrupted")
+					os.Exit(130)
+				}
 				fmt.Fprintf(os.Stderr, "zz s error: %v\n", err)
 				os.Exit(1)
 			}
@@ -833,8 +838,12 @@ func main() {
 		var mappedIn []byte
 		closeInput := func() {}
 		if len(posArgs) >= 1 && posArgs[0] != "-" {
-			f, err := os.Open(posArgs[0])
+			f, err := openFileInterruptible(ctx, posArgs[0])
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					fmt.Fprintln(os.Stderr, "zz: interrupted")
+					os.Exit(130)
+				}
 				fmt.Fprintf(os.Stderr, "zz d open error: %v\n", err)
 				os.Exit(1)
 			}
