@@ -48,8 +48,8 @@ Each non-terminal block begins with `rawLen` (`uvarint`), constrained to `1 <= r
      - `2` (`codecLZ`): Context-mixed 16-lane 4-state rANS + LZ77.
      - `3` (`codecTextBWT`): SA-IS Burrows-Wheeler Transform (20-byte header) + 3-state adaptive rANS run coder (`bwtLen < 16 MiB`).
      - `4..7`: Reserved; MUST be rejected with `ErrCorrupt`.
-   - Bit `3` (`0x08`, `flagExeSpans`): Executable machine-code branch filter spans follow.
-   - Bit `4` (`0x10`, `flagDelta`): Fixed-stride ZigZag delta stride byte follows.
+   - Bit `3` (`0x08`, `flagExeSpans`): Executable machine-code filter spans follow.
+   - Bit `4` (`0x10`, `flagDelta`): Structured or spatial `deltaSpec` header follows.
    - Bit `5` (`0x20`, `flagWordDict`): Per-block `WordDict` dictionary and intermediate length follow.
    - Bit `6` (`0x40`, `flagLZP`): Order-6 (48-bit) LZP intermediate length follows (valid only when `codec == codecTextBWT`; rejected on all other codecs).
    - Bit `7` (`0x80`): Reserved; MUST be `0`.
@@ -57,8 +57,18 @@ Each non-terminal block begins with `rawLen` (`uvarint`), constrained to `1 <= r
 3. **`compLen` (`uvarint`, omitted when `codec == codecStored`):** Byte length of `payload`. Must satisfy `0 < compLen < rawLen`.
 4. **`blockCRC32` (`uint32` LE, 4 bytes):** `CRC-32C` of the fully reconstructed `rawLen` output bytes of this block.
 5. **Optional `exeSpans` (present iff `flagExeSpans` set):**
-   - `numSpans` (`uvarint`, `1..4096`), followed by `numSpans` tuples of `(arch uint8, offset uvarint, size uvarint)` where `arch` is `1` (`ArchARM64`: 4-byte aligned ARM64 `B`/`BL`/`ADRP`) or `2` (`ArchX86`: x86/x86-64 `E8`/`E9` relative `CALL`/`JMP`). Each span MUST satisfy `size >= 64`, `offset + size <= rawLen`, sorted non-overlapping order (`offset >= prevEnd`), and 4-byte alignment (`(offset & 3) == 0 && (size & 3) == 0`) when `arch == 1`.
-6. **Optional `deltaStride` (present iff `flagDelta` set):** `uint8` stride in `{1, 2, 3, 4, 8}`.
+   - `numSpans` (`uvarint`, `1..4096`), followed by `numSpans` tuples of `(arch uint8, offset uvarint, size uvarint)` where `arch` is:
+     - `1` (`ArchARM64`): 4-byte aligned ARM64 `B`/`BL`/`ADRP` PC-relative target conversion (`wWords = min(spanLen >> 2, 16M)`, `totalPages = min(((bufLen + 4095) >> 12) + 16384, 512K)`).
+     - `2` (`ArchX86`): 32-bit x86 `E8`/`E9` relative `CALL`/`JMP` target conversion (`wBytes = min(spanLen, 16 MiB)`).
+     - `3` (`ArchX86_64`): 64-bit x86-64 zero-expansion `256 KiB` sub-windowed instruction/operand stream splitter (`wBytes64 = min(bufLen + 16 MiB, 1 GiB)`), partitioning each `<= 256 KiB` sub-window `[subStart, subEnd)` in-place into `[codeSkeleton | branchAbs32 | ripDataAbs32 | dispImm32]` where parsed relative `CALL`/`JMP`/`0F 80..8F Jcc`, `[RIP + disp32]` (`ModRM & 0xC7 == 0x05` and `FF 15/25`), and 32-bit `[reg + disp32]` / `[rsp/r12 + disp32]` / `imm32` operands are stripped from the skeleton and appended as 4-byte little-endian streams in instruction walk order.
+   - Each span MUST satisfy `size >= 64`, `offset + size <= rawLen`, sorted non-overlapping order (`offset >= prevEnd`), and 4-byte alignment (`(offset & 3) == 0 && (size & 3) == 0`) when `arch == 1`.
+6. **Optional `deltaSpec` (present iff `flagDelta` set):** 1 to 9 canonical header bytes identified by leading byte `b0`:
+   - `b0 in {1, 2, 3, 4, 8}` (`KindByteDelta`, 1 byte): Fixed-stride byte-wise ZigZag delta (`stride = b0`).
+   - `b0 in 0x41..0x7F` (`KindShuffle`, `1 + ceil(stride/8)` bytes): Fixed-stride byte-plane transpose (`stride = (b0 - 0x40) + 1` in `2..64`), followed by `ceil(stride/8)` little-endian mask bytes whose bits `0..stride-1` enable per-plane ZigZag byte delta (unused high bits `>= stride` MUST be `0`).
+   - `b0 == 0x82` (`KindWord16Delta`, 1 byte): 1D little-endian `uint16` ZigZag delta followed by 2-plane (`lo`, `hi`) byte transpose over `rawLen &^ 1` bytes (trailing odd byte untouched).
+   - `b0 == 0x91` (`Kind2D8`, 3 bytes) or `b0 == 0x92` (`Kind2D16`, 3 bytes): 2D MED (LOCO-I median edge detector) spatial predictor with little-endian `uint16` row pixel width `W` (`16 <= W <= 16384`; `Kind2D16` operates on `uint16` pixels of `2*W` byte rows and byte-transposes the 16-bit ZigZag residuals).
+   - `b0 in 0xA0..0xAE` (`KindCol32`, 3 bytes): 4-byte little-endian `uint32` column transpose with `K = (b0 - 0xA0) + 2` columns (`K in 2..16`, row stride `4*K` in `8..64` bytes), followed by a 2-byte little-endian `uint16` `colMask` (`(colMask >> K) == 0`) enabling per-column 32-bit ZigZag delta (`zigzag32(cur - prev)`).
+   - Any other `b0` or out-of-range `W` / mask bits MUST be rejected with `ErrCorrupt`.
 7. **Optional `WordDict` (present iff `flagWordDict` set):**
    - `dictLen` (`uvarint`, `1 <= dictLen < rawLen`, `<= 1 MiB`), valid `WordDict` `dictBytes` (`dictLen` bytes), and `midLen` (`uvarint`, `1 <= midLen < rawLen`).
 8. **Optional `lzpLen` (present iff `flagLZP` set):**
@@ -134,7 +144,7 @@ Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
      - When `usedLZP` is set (`laneTextBWT` only): if `usedDict` is false then `midLen == rawLen`; `1 <= lzpLen < midLen` and `lzpLen < 16 MiB`.
      - When `lane == laneTextBWT` and `usedLZP` is false: `lzpLen == (midLen if usedDict else rawLen) < 16 MiB`, and `midLen == 0` if `usedDict` is false.
      - On all other lanes: `lzpLen == 0`, and `midLen == 0` unless `usedDict` is set.
-   - Optional `exeSpans` (if `hasSpans`, validated per §2.2.5) and `deltaStride` (`uint8` in `{1, 2, 3, 4, 8}`, if `hasDelta`).
+   - Optional `exeSpans` (if `hasSpans`, validated per §2.2.5) and `deltaSpec` (if `hasDelta`, encoded and validated per §2.2.6).
 
 ### 3.3 Segmented 64-Bit Multi-Segment Layout (`archFlags == 1`)
 

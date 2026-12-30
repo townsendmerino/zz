@@ -10,10 +10,12 @@
 //   - Text/source lane: frequency-ranked WordDict token preprocessing, order-6
 //     LZP, SA-IS Burrows-Wheeler Transform (Nong-Zhang-Chan 2009) with 4-way
 //     LF checkpoints, and 3-state adaptive rANS run coding (internal/text, internal/runs).
-//   - Pre-filters & archive transforms: bijective ARM64 (B/BL/ADRP) and x86-64
-//     (E8/E9) branch target filtering (internal/exe), fixed-stride ZigZag delta
-//     filtering (internal/delta), gear-hash FastCDC deduplication, and lossless
-//     RFC-1951 .zip DEFLATE decomposition via hop-rank replay (internal/deflate).
+//   - Pre-filters & archive transforms: bijective ARM64 (B/BL/ADRP), 32-bit x86
+//     (E8/E9), and 64-bit x86-64 (skeleton/branch/RIP-data/disp32 stream-splitting)
+//     executable filters (internal/exe); structured fixed-stride byte/uint16/uint32-column
+//     transpose & 2D MED spatial delta filters (internal/delta); gear-hash FastCDC
+//     deduplication; and lossless RFC-1951 .zip DEFLATE decomposition via hop-rank
+//     replay (internal/deflate).
 //   - Integrity: hardware-accelerated Castagnoli CRC-32C on every block, file,
 //     archive index, and stream frame.
 //
@@ -320,15 +322,15 @@ func releaseLaneWS(ws *laneWorkspace) {
 }
 
 type encodedFrameBlock struct {
-	rawLen      uint32
-	crc32       uint32
-	codec       uint8
-	exeSpans    []exe.CodeSpan
-	deltaStride uint8
-	dictBytes   []byte
-	midLen      uint32
-	lzpLen      uint32
-	payload     []byte
+	rawLen    uint32
+	crc32     uint32
+	codec     uint8
+	exeSpans  []exe.CodeSpan
+	deltaSpec delta.Spec
+	dictBytes []byte
+	midLen    uint32
+	lzpLen    uint32
+	payload   []byte
 }
 
 func (eb *encodedFrameBlock) metadataOverhead() int {
@@ -336,9 +338,7 @@ func (eb *encodedFrameBlock) metadataOverhead() int {
 	if len(eb.exeSpans) > 0 {
 		ov += 5 + len(eb.exeSpans)*11
 	}
-	if eb.deltaStride != 0 {
-		ov++
-	}
+	ov += eb.deltaSpec.WireLen()
 	if len(eb.dictBytes) > 0 {
 		ov += 10 + len(eb.dictBytes)
 	}
@@ -424,6 +424,87 @@ func sampleThreeWindows(src []byte, dst []byte) []byte {
 	return dst
 }
 
+func selectVerifiedDeltaSpec(chunk []byte, level int, ws *laneWorkspace) (delta.Spec, []byte) {
+	return selectVerifiedArchiveDeltaSpec(chunk, 0, len(chunk), nil, level, ws)
+}
+
+func selectVerifiedArchiveDeltaSpec(live []byte, liveStart, liveEnd int, getFar func() *lz.FarIndex, level int, ws *laneWorkspace) (delta.Spec, []byte) {
+	chunk := live[liveStart:liveEnd]
+	pri, sec := delta.DetectCandidates(chunk)
+	if pri.IsZero() {
+		return delta.Spec{}, chunk
+	}
+	hasCrossWindow := level >= LevelDefault && getFar != nil && (liveStart > 0 || liveEnd < len(live))
+	// Legacy 1-byte KindByteDelta already has a well-calibrated 1st-order entropy gate
+	// and preserves byte order; verify when non-legacy transforms compete or cross-block FarIndex exists.
+	if pri.Kind == delta.KindByteDelta && sec.IsZero() && !hasCrossWindow {
+		ws.filtBuf = delta.EncodeSpec(chunk, ws.filtBuf[:0], pri)
+		return pri, ws.filtBuf
+	}
+	const trialMax = 65536
+	measure := func(s []byte) int {
+		if level == LevelFast {
+			c := quick.EncodeScratch(s, &ws.quickWS)
+			if len(c) == 0 || len(c) >= len(s) {
+				return len(s)
+			}
+			return len(c)
+		}
+		c := lz.EncodeScratch(s, &ws.lzWS, 1)
+		if len(c) == 0 || len(c) >= len(s) {
+			return len(s)
+		}
+		return len(c)
+	}
+	align := max(pri.AlignUnit(), sec.AlignUnit())
+	if align < 1 {
+		align = 1
+	}
+	tLen := min(len(chunk), trialMax)
+	if tLen > align*4 {
+		tLen = (tLen / align) * align
+	}
+	tOff := (len(chunk) - tLen) / 2
+	if align > 1 {
+		tOff = (tOff / align) * align
+	}
+	rawSample := chunk[tOff : tOff+tLen]
+	rawCost := measure(rawSample)
+	if hasCrossWindow {
+		if wc := lz.EncodeWindowScratch(live, liveStart+tOff, liveStart+tOff+tLen, getFar(), &ws.lzWS, 1); len(wc) > 0 && len(wc) < rawCost {
+			rawCost = len(wc)
+		}
+	}
+
+	bestSpec := delta.Spec{}
+	bestCost := (rawCost * 98) / 100 // require >= 2% actual compressed win
+	for _, cand := range [2]delta.Spec{pri, sec} {
+		if cand.IsZero() {
+			continue
+		}
+		if cand.Kind == delta.KindByteDelta && bestSpec.IsZero() {
+			ws.auxBuf = delta.EncodeSpec(rawSample, ws.auxBuf[:0], cand)
+			c := measure(ws.auxBuf)
+			if c < bestCost {
+				bestCost = c
+				bestSpec = cand
+			}
+			continue
+		}
+		ws.auxBuf = delta.EncodeSpec(rawSample, ws.auxBuf[:0], cand)
+		c := measure(ws.auxBuf)
+		if c < bestCost {
+			bestCost = c
+			bestSpec = cand
+		}
+	}
+	if bestSpec.IsZero() {
+		return delta.Spec{}, chunk
+	}
+	ws.filtBuf = delta.EncodeSpec(chunk, ws.filtBuf[:0], bestSpec)
+	return bestSpec, ws.filtBuf
+}
+
 func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOnly bool) encodedFrameBlock {
 	var eb encodedFrameBlock
 	eb.rawLen = uint32(len(chunk))
@@ -457,20 +538,19 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		if len(chunk) <= quick.MaxBlock {
 			work := chunk
 			var spans []exe.CodeSpan
-			var dStride uint8
+			var dSpec delta.Spec
 			if !isTxt {
 				spans = exe.DetectSpans(chunk)
 				if len(spans) > 0 {
 					ws.filtBuf = append(ws.filtBuf[:0], chunk...)
 					exe.FilterForward(ws.filtBuf, spans)
 					work = ws.filtBuf
-				} else if ds := delta.DetectStride(chunk); ds != 0 {
-					ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
-					work = ws.filtBuf
-					dStride = ds
+				} else if ds, filt := selectVerifiedDeltaSpec(chunk, LevelFast, ws); !ds.IsZero() {
+					work = filt
+					dSpec = ds
 				}
 			}
-			if delta.SampleEntropyQ16(work) <= maxEntropyFastQ16 {
+			if delta.EffectiveSampleEntropyQ16(work, dSpec) <= maxEntropyFastQ16 {
 				var comp []byte
 				if scratchOnly {
 					comp = quick.EncodeScratch(work, &ws.quickWS)
@@ -480,7 +560,7 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 				if len(comp) > 0 {
 					eb.codec = codecQuick
 					eb.exeSpans = spans
-					eb.deltaStride = dStride
+					eb.deltaSpec = dSpec
 					eb.payload = comp
 					return commitIfSmaller()
 				}
@@ -617,22 +697,18 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 	}
 
 	work := chunk
-	var dStride uint8
+	var dSpec delta.Spec
 	if !isTxt {
-		if ds := delta.DetectStride(chunk); ds != 0 {
-			ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
-			work = ws.filtBuf
-			dStride = ds
-		}
+		dSpec, work = selectVerifiedDeltaSpec(chunk, level, ws)
 	}
-	if delta.SampleEntropyQ16(work) > maxEntropyFastQ16 {
+	if delta.EffectiveSampleEntropyQ16(work, dSpec) > maxEntropyFastQ16 {
 		return storeRaw()
 	}
 
 	lzComp := lz.Encode(work, &ws.lzWS, level)
 	if len(lzComp) > 0 {
 		eb.codec = codecLZ
-		eb.deltaStride = dStride
+		eb.deltaSpec = dSpec
 		eb.payload = lzComp
 		return commitIfSmaller()
 	}
@@ -652,7 +728,7 @@ func serializeFrameBlock(dst []byte, eb *encodedFrameBlock) []byte {
 	if len(eb.exeSpans) > 0 {
 		flags |= flagExeSpans
 	}
-	if eb.deltaStride != 0 {
+	if !eb.deltaSpec.IsZero() {
 		flags |= flagDelta
 	}
 	if len(eb.dictBytes) > 0 {
@@ -677,8 +753,8 @@ func serializeFrameBlock(dst []byte, eb *encodedFrameBlock) []byte {
 			dst = appendUvar64(dst, uint64(sp.Size))
 		}
 	}
-	if eb.deltaStride != 0 {
-		dst = append(dst, eb.deltaStride)
+	if !eb.deltaSpec.IsZero() {
+		dst = eb.deltaSpec.AppendWire(dst)
 	}
 	if len(eb.dictBytes) > 0 {
 		dst = appendUvar64(dst, uint64(len(eb.dictBytes)))
@@ -693,15 +769,15 @@ func serializeFrameBlock(dst []byte, eb *encodedFrameBlock) []byte {
 }
 
 type parsedFrameBlock struct {
-	rawLen      uint32
-	crc32       uint32
-	codec       uint8
-	exeSpans    []exe.CodeSpan
-	deltaStride uint8
-	dictBytes   []byte
-	midLen      uint32
-	lzpLen      uint32
-	payload     []byte
+	rawLen    uint32
+	crc32     uint32
+	codec     uint8
+	exeSpans  []exe.CodeSpan
+	deltaSpec delta.Spec
+	dictBytes []byte
+	midLen    uint32
+	lzpLen    uint32
+	payload   []byte
 }
 
 func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) ([]byte, error) {
@@ -828,8 +904,8 @@ func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) 
 		return nil, ErrCorrupt
 	}
 
-	if pb.deltaStride != 0 {
-		if !delta.DecodeInPlace(dst, pb.deltaStride) {
+	if !pb.deltaSpec.IsZero() {
+		if !delta.DecodeSpecInPlace(dst, pb.deltaSpec, &ws.auxBuf) {
 			return nil, ErrCorrupt
 		}
 	}
@@ -1025,11 +1101,11 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 		}
 	}
 	if (flags & flagDelta) != 0 {
-		ds, errD := r.ReadByte()
-		if errD != nil || !delta.ValidStride(ds) {
+		ds, validD, errD := delta.ReadWire(r)
+		if errD != nil || !validD {
 			return pb, false, 0, ErrCorrupt
 		}
-		pb.deltaStride = ds
+		pb.deltaSpec = ds
 	}
 	if (flags & flagWordDict) != 0 {
 		dLen, okD := readUvarFromBytes(r)

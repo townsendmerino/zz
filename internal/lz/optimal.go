@@ -730,7 +730,7 @@ func EstimateWindowBytes(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	return int((totalQ4 + 127) >> 7)
 }
 
-// findSequencesGuided runs a fast price-guided 2-step lazy + rep0-lookahead parser for LevelDefault (-2).
+// findSequencesGuided runs a fast price-guided 1-step lazy + rep0-lookahead parser for LevelDefault (-2).
 func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex, ws *Workspace, stride int) []Sequence {
 	n := blockEnd - blockStart
 	if cap(ws.seqs) < n/10 {
@@ -746,7 +746,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	winEst := n + min(blockStart, warmTarget)
 	bLen := bits.Len(uint(winEst))
 	h3Bits := uint(min(15, max(10, bLen-2)))
-	h4Bits := uint(min(17, max(10, bLen-3)))
+	h4Bits := uint(min(16, max(10, bLen-3)))
 	h8Bits := uint(min(16, max(10, bLen-2)))
 
 	warmStart := max(0, blockStart-warmTarget)
@@ -757,8 +757,9 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	s := stream[:blockEnd]
 	base := warmStart
 
+	// 8-way associative L2-resident 4-byte bucket table (64K * 8 * 4B = 2 MiB max).
 	head4 := ensureClearU8(&ws.head4b, 1<<h4Bits)
-	bSize := 1 << (h4Bits + 4)
+	bSize := 1 << (h4Bits + 3)
 	h3, _, h8, bucket4 := allocTablesU32(ws, 2<<h3Bits, 0, 2<<h8Bits, bSize)
 
 	if ws.prices == nil {
@@ -786,10 +787,10 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		h4 := u4 * 0x9E3779B1
 		k4 := h4 >> h4Shift
 		cnt := head4[k4]
-		bucket4[(k4<<4)|uint32(cnt&15)] = (h4 << chainRelBits) | rel1
+		bucket4[(k4<<3)|uint32(cnt&7)] = (h4 << chainRelBits) | rel1
 		nextCnt := cnt + 1
-		if nextCnt >= 32 {
-			nextCnt = 16
+		if nextCnt >= 16 {
+			nextCnt = 8
 		}
 		head4[k4] = nextCnt
 		h8Hash := u8 * 0xBF58476D1CE4E5B9
@@ -798,15 +799,15 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		h8[b8] = (uint32(h8Hash) << chainRelBits) | rel1
 	}
 
-	denseStart := max(warmStart, blockStart-65536)
-	for p := warmStart; p < denseStart; p += 2 {
+	denseStart := max(warmStart, blockStart-32768)
+	for p := (warmStart + 3) &^ 3; p < denseStart; p += 4 {
 		insert(p)
 	}
 	for p := denseStart; p < blockStart; p++ {
 		insert(p)
 	}
 
-	var litPref [33]int
+	var litPref [25]int
 	var litPrefLim, litPrefMax, litP, litR0, litExpStart int
 	litAbvStart := blockStart + stride
 	litSumAt := func(ml int) int {
@@ -822,20 +823,10 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 				ap := litP + k
 				b := s[ap]
 				lp := pr.litPrice[(ap-blockStart)&3][b]
-				if ap >= litExpStart {
-					exp := s[ap-litR0]
-					if b == exp {
-						if expP < lp {
-							lp = expP
-						}
-					} else if (b>>4) == (exp>>4) && lp > 24 {
-						lp -= 8
-					}
-				}
-				if ap >= litAbvStart && b == s[ap-stride] {
-					if abvP < lp {
-						lp = abvP
-					}
+				if ap >= litExpStart && b == s[ap-litR0] && expP < lp {
+					lp = expP
+				} else if ap >= litAbvStart && b == s[ap-stride] && abvP < lp {
+					lp = abvP
 				}
 				acc += int(lp)
 				litPref[k+1] = acc
@@ -856,10 +847,11 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	litStart := blockStart
 	pos := blockStart
 	priceStage := 0
-	nextPriceUpdate := blockStart + 4096
+	nextPriceUpdate := blockStart + 8192
 
 	// bestMatchAt scores candidates in Q4 net gain (litSaved - matchCost), inserting p in-place.
-	bestMatchAt := func(p int, curRep [4]uint32, curLitRun int, doInsert bool) (bestLen int, bestDist uint32, bestKind uint8, bestGain int) {
+	// maxBkt limits 4-byte bucket probes (8 on primary lookup, 4 on speculative lazy lookahead).
+	bestMatchAt := func(p int, curRep [4]uint32, curLitRun int, doInsert bool, maxBkt int) (bestLen int, bestDist uint32, bestKind uint8, bestGain int) {
 		if p >= limit {
 			return 0, 0, 0, 0
 		}
@@ -871,13 +863,13 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		h3Hash := u3 * 0x1E35A7BD
 		b3 := (h3Hash >> h3Shift) << 1
 		tag3 := h3Hash << chainRelBits
-		c3a, c3b := h3[b3], h3[b3+1]
+		c3a := h3[b3]
 
 		h4 := u4 * 0x9E3779B1
 		k4 := h4 >> h4Shift
 		tag4 := h4 << chainRelBits
 		cnt := head4[k4]
-		bOff := k4 << 4
+		bOff := k4 << 3
 
 		h8Hash := u8 * 0xBF58476D1CE4E5B9
 		b8 := uint32(h8Hash>>h8Shift) << 1
@@ -892,7 +884,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		}
 
 		litPrefLim = 0
-		litPrefMax = min(32, blockEnd-p)
+		litPrefMax = min(24, blockEnd-p)
 		litP = p
 		litR0 = int(curRep[0])
 		litExpStart = blockStart + litR0
@@ -914,25 +906,27 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 						bestDist = uint32(d)
 						bestKind = kind
 						bestGain = gain
+						if ml >= 32 {
+							break
+						}
 					}
 				}
 			}
 		}
-		if bestLen >= 64 {
+		if bestLen >= 32 {
 			if doInsert {
-				bucket4[bOff|uint32(cnt&15)] = tag4 | rel1
+				bucket4[bOff|uint32(cnt&7)] = tag4 | rel1
 				nextCnt := cnt + 1
-				if nextCnt >= 32 {
-					nextCnt = 16
+				if nextCnt >= 16 {
+					nextCnt = 8
 				}
 				head4[k4] = nextCnt
 			}
 			return
 		}
 
-		c3Found := bestKind == 1 && bestLen >= 4
 		rel1m1 := rel1 - 1
-		if !c3Found {
+		if bestLen < 4 {
 			if x := (c3a ^ tag3) - 1; x < rel1m1 {
 				if d := int(rel1m1 - x); d <= 16384 && (binary.LittleEndian.Uint32(s[p-d:])&0xFFFFFF) == u3 {
 					ml := 3 + matchLenStream(s, p-d+3, p+3, blockEnd)
@@ -943,41 +937,30 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 						bestKind = 0
 						bestGain = gain
 					}
-					c3Found = true
-				}
-			}
-		}
-		if !c3Found {
-			if x := (c3b ^ tag3) - 1; x < rel1m1 {
-				if d2 := int(rel1m1 - x); d2 <= 16384 && (binary.LittleEndian.Uint32(s[p-d2:])&0xFFFFFF) == u3 {
-					ml := 3 + matchLenStream(s, p-d2+3, p+3, blockEnd)
-					gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), uint32(d2)))
-					if gain > bestGain {
-						bestLen = ml
-						bestDist = uint32(d2)
-						bestKind = 0
-						bestGain = gain
-					}
 				}
 			}
 		}
 
-		if cnt > 0 {
-			bkt := bucket4[bOff : bOff+16 : bOff+16]
-			_ = bkt[15]
+		if cnt > 0 && bestLen < 48 {
+			bkt := bucket4[bOff : bOff+8 : bOff+8]
+			_ = bkt[7]
 			maxLenSeen := 3
 			if bestKind == 1 && bestLen >= 4 && p+bestLen < blockEnd {
 				maxLenSeen = bestLen
 			}
 			tailByte := s[p+maxLenSeen]
-			start := int((cnt - 1) & 15)
-			n1 := start + 1
-			n2 := 0
-			if cnt >= 16 {
-				n2 = 16 - n1
+			avail := int(cnt)
+			if avail > 8 {
+				avail = 8
 			}
-			for i := start; i >= 0; i-- {
-				if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
+			if avail > maxBkt {
+				avail = maxBkt
+			}
+			idx := int((cnt - 1) & 7)
+			for range avail {
+				v := bkt[idx]
+				idx = (idx - 1) & 7
+				if x := (v ^ tag4) - 1; x < rel1m1 {
 					cand := base + int(x)
 					if s[cand+maxLenSeen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
 						ml := 4 + matchLenStream(s, cand+4, p+4, blockEnd)
@@ -991,31 +974,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 								bestKind = 0
 								bestGain = gain
 							}
-							if maxLenSeen >= 64 || p+maxLenSeen >= blockEnd {
-								n2 = 0
-								break
-							}
-							tailByte = s[p+maxLenSeen]
-						}
-					}
-				}
-			}
-			for i := 15; i >= 16-n2; i-- {
-				if x := (bkt[i] ^ tag4) - 1; x < rel1m1 {
-					cand := base + int(x)
-					if s[cand+maxLenSeen] == tailByte && binary.LittleEndian.Uint32(s[cand:]) == u4 {
-						ml := 4 + matchLenStream(s, cand+4, p+4, blockEnd)
-						if ml > maxLenSeen {
-							maxLenSeen = ml
-							d := uint32(p - cand)
-							gain := litSumAt(ml) - int(pr.matchCost(0, tokAl, matAl, lh, uint32(ml), d))
-							if gain > bestGain {
-								bestLen = ml
-								bestDist = d
-								bestKind = 0
-								bestGain = gain
-							}
-							if maxLenSeen >= 64 || p+maxLenSeen >= blockEnd {
+							if maxLenSeen >= 48 || p+maxLenSeen >= blockEnd {
 								break
 							}
 							tailByte = s[p+maxLenSeen]
@@ -1025,15 +984,15 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 		if doInsert {
-			bucket4[bOff|uint32(cnt&15)] = tag4 | rel1
+			bucket4[bOff|uint32(cnt&7)] = tag4 | rel1
 			nextCnt := cnt + 1
-			if nextCnt >= 32 {
-				nextCnt = 16
+			if nextCnt >= 16 {
+				nextCnt = 8
 			}
 			head4[k4] = nextCnt
 		}
 
-		if bestLen < 64 {
+		if bestLen < 48 {
 			if x := (h8a ^ tag8) - 1; x < rel1m1 {
 				cand := base + int(x)
 				if binary.LittleEndian.Uint64(s[cand:]) == u8 {
@@ -1048,7 +1007,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 					}
 				}
 			}
-			if bestLen < 64 {
+			if bestLen < 32 {
 				if x := (h8b ^ tag8) - 1; x < rel1m1 {
 					cand := base + int(x)
 					if binary.LittleEndian.Uint64(s[cand:]) == u8 {
@@ -1066,7 +1025,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			}
 		}
 
-		if far != nil && bestLen < 128 {
+		if far != nil && bestLen < 64 && maxBkt >= 8 {
 			fh := hashFar8(u8)
 			if (fh & far.sampleMask) == 0 {
 				fIdx := uint32(fh >> far.shift)
@@ -1094,7 +1053,7 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 						}
 					}
 					checked := 0
-					for idx := end; idx > lo && checked < 6; idx-- {
+					for idx := end; idx > lo && checked < 4; idx-- {
 						cand := int(far.positions[idx-1])
 						if binary.LittleEndian.Uint64(s[cand:]) != u8 {
 							continue
@@ -1130,32 +1089,17 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 	repBonus := func(p, ml int, dist uint32) int {
 		d := int(dist)
 		mid := p + ml
-		if mid+4 > blockEnd || mid < d {
+		if mid+8 > blockEnd || mid < d {
 			return 0
 		}
-		maxG := min(4, blockEnd-mid-minMatch)
-		if maxG < 0 {
-			return 0
-		}
+		x0 := binary.LittleEndian.Uint64(s[mid:]) ^ binary.LittleEndian.Uint64(s[mid-d:])
 		gFound := -1
-		if mid+8 <= blockEnd {
-			x0 := binary.LittleEndian.Uint64(s[mid:]) ^ binary.LittleEndian.Uint64(s[mid-d:])
-			for g := 0; g <= maxG; g++ {
-				if (x0 & 0xFFFFFF) == 0 {
-					gFound = g
-					break
-				}
-				x0 >>= 8
+		for g := 0; g <= 4; g++ {
+			if (x0 & 0xFFFFFF) == 0 {
+				gFound = g
+				break
 			}
-		} else {
-			for g := 0; g <= maxG; g++ {
-				p2 := mid + g
-				c2 := p2 - d
-				if s[c2] == s[p2] && s[c2+1] == s[p2+1] && s[c2+2] == s[p2+2] {
-					gFound = g
-					break
-				}
-			}
+			x0 >>= 8
 		}
 		if gFound >= 0 {
 			p2 := mid + gFound
@@ -1175,13 +1119,13 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			pr.decayAndRecompute(false)
 			priceStage++
 			if priceStage == 1 {
-				nextPriceUpdate = pos + 8192
+				nextPriceUpdate = pos + 16384
 			} else {
-				nextPriceUpdate = pos + 32768
+				nextPriceUpdate = pos + 65536
 			}
 		}
 
-		ml, dist, kind, gain := bestMatchAt(pos, rep, pos-litStart, true)
+		ml, dist, kind, gain := bestMatchAt(pos, rep, pos-litStart, true, 8)
 		if ml == 0 || gain <= 8 {
 			pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
 			pos++
@@ -1189,36 +1133,23 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		}
 
 		insertedNext := false
-		if ml < 48 && pos+1 < limit {
-			g1 := gain + repBonus(pos, ml, dist)
-			ins1 := ml <= 32
-			ml2, dist2, kind2, gain2 := bestMatchAt(pos+1, rep, pos+1-litStart, ins1)
-			insertedNext = ins1
+		if ml < 24 && pos+1 < limit {
+			g1 := gain
+			if ml <= 16 {
+				g1 += repBonus(pos, ml, dist)
+			}
+			ml2, dist2, kind2, gain2 := bestMatchAt(pos+1, rep, pos+1-litStart, true, 6)
+			insertedNext = true
 			if ml2 > 0 {
-				g2 := gain2 + repBonus(pos+1, ml2, dist2)
+				g2 := gain2
+				if ml2 <= 16 {
+					g2 += repBonus(pos+1, ml2, dist2)
+				}
 				if g2 > g1+12 {
 					pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
 					pos++
-					if !ins1 {
-						insert(pos)
-					}
-					ml, dist, kind, gain = ml2, dist2, kind2, gain2
-					g1 = g2
+					ml, dist, kind = ml2, dist2, kind2
 					insertedNext = false
-					if ml < 48 && pos+1 < limit {
-						ins2 := ml <= 32
-						ml3, dist3, kind3, gain3 := bestMatchAt(pos+1, rep, pos+1-litStart, ins2)
-						insertedNext = ins2
-						if ml3 > 0 && gain3+repBonus(pos+1, ml3, dist3) > g1+12 {
-							pr.recordLiteral(s, pos, blockStart, stride, rep[0], false)
-							pos++
-							if !ins2 {
-								insert(pos)
-							}
-							ml, dist, kind = ml3, dist3, kind3
-							insertedNext = false
-						}
-					}
 				}
 			}
 		}
@@ -1239,18 +1170,42 @@ func findSequencesGuided(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		pr.recordSeq(seq, litStart-blockStart, pos-blockStart)
 		rep = nextRepState(rep, dist, kind)
 
-		step := 1
-		if ml > 96 {
-			step = 4
-		} else if ml > 32 {
-			step = 2
-		}
-		startK := 1
-		if insertedNext && step == 1 && pos == origPos {
-			startK = 2
-		}
-		for k := startK; k < ml; k += step {
-			insert(pos + k)
+		if ml <= 24 {
+			startK := 1
+			if insertedNext && pos == origPos {
+				startK = 2
+			}
+			for k := startK; k < ml; k++ {
+				insert(pos + k)
+			}
+		} else if ml <= 64 {
+			// Step by 2 aligned to even (2/4-byte) offsets so 16/32-bit streams stay indexed.
+			minP := pos + 1
+			if insertedNext && pos == origPos {
+				minP = pos + 2
+			}
+			endP := pos + ml
+			if (minP&1) != 0 && minP < endP {
+				insert(minP)
+				minP++
+			}
+			for p := minP; p < endP; p += 2 {
+				insert(p)
+			}
+		} else {
+			// Step by 4 aligned to 4-byte boundaries so 32-bit instruction/column words stay indexed.
+			minP := pos + 1
+			if insertedNext && pos == origPos {
+				minP = pos + 2
+			}
+			endP := pos + ml
+			if (minP&3) != 0 && minP < endP {
+				insert(minP)
+				minP = (minP + 3) &^ 3
+			}
+			for p := minP; p < endP; p += 4 {
+				insert(p)
+			}
 		}
 		pos += ml
 		litStart = pos

@@ -89,7 +89,7 @@ func serializeFrameBlockHeader(dst []byte, eb *encodedFrameBlock) []byte {
 	if len(eb.exeSpans) > 0 {
 		flags |= flagExeSpans
 	}
-	if eb.deltaStride != 0 {
+	if !eb.deltaSpec.IsZero() {
 		flags |= flagDelta
 	}
 	if len(eb.dictBytes) > 0 {
@@ -114,8 +114,8 @@ func serializeFrameBlockHeader(dst []byte, eb *encodedFrameBlock) []byte {
 			dst = appendUvar64(dst, uint64(sp.Size))
 		}
 	}
-	if eb.deltaStride != 0 {
-		dst = append(dst, eb.deltaStride)
+	if !eb.deltaSpec.IsZero() {
+		dst = eb.deltaSpec.AppendWire(dst)
 	}
 	if len(eb.dictBytes) > 0 {
 		dst = appendUvar64(dst, uint64(len(eb.dictBytes)))
@@ -798,14 +798,14 @@ func (r *Reader) decodeNextBlock() error {
 			}
 		}
 		if (flags & flagDelta) != 0 {
-			ds, err := r.src.ReadByte()
+			ds, validD, err := delta.ReadWire(r.src)
 			if err != nil {
 				return mapStreamReadErr(err)
 			}
-			if !delta.ValidStride(ds) {
+			if !validD {
 				return ErrCorrupt
 			}
-			pb.deltaStride = ds
+			pb.deltaSpec = ds
 		}
 		if (flags & flagWordDict) != 0 {
 			dLen, err := readStreamUvarint(r.src)

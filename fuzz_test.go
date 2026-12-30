@@ -26,6 +26,9 @@ func FuzzDecompress(f *testing.F) {
 		makeSyntheticText(8192),
 		makeSyntheticARM64Code(4096),
 		makeSyntheticX86Code(4096),
+		makeSyntheticELF64X86_64(8192),
+		makeSyntheticCol32Table(8192),
+		makeSynthetic2D16Raster(64, 64),
 		makeSyntheticPCM16Stereo(512),
 	}
 	for _, lvl := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
@@ -61,6 +64,9 @@ func FuzzCompressRoundTrip(f *testing.F) {
 	f.Add(makeSyntheticText(4096), uint8(2), uint8(2))
 	f.Add(makeSyntheticARM64Code(4096), uint8(3), uint8(2))
 	f.Add(makeSyntheticX86Code(4096), uint8(1), uint8(4))
+	f.Add(makeSyntheticELF64X86_64(8192), uint8(2), uint8(2))
+	f.Add(makeSyntheticCol32Table(8192), uint8(2), uint8(2))
+	f.Add(makeSynthetic2D16Raster(64, 64), uint8(1), uint8(2))
 	f.Add(makeSyntheticPCM16Stereo(512), uint8(2), uint8(1))
 
 	f.Fuzz(func(t *testing.T, src []byte, lvlRaw uint8, workersRaw uint8) {

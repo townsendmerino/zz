@@ -104,17 +104,17 @@ type zipRecipe struct {
 }
 
 type archBlockMeta struct {
-	lane        uint8
-	usedDict    bool
-	usedLZP     bool
-	deltaStride uint8
-	rawLen      uint32
-	midLen      uint32
-	lzpLen      uint32
-	payloadLen  uint32
-	crc         uint32
-	spans       []exe.CodeSpan
-	payload     []byte
+	lane       uint8
+	usedDict   bool
+	usedLZP    bool
+	deltaSpec  delta.Spec
+	rawLen     uint32
+	midLen     uint32
+	lzpLen     uint32
+	payloadLen uint32
+	crc        uint32
+	spans      []exe.CodeSpan
+	payload    []byte
 }
 
 // Gear-hash FastCDC content-defined chunking (Xia et al., USENIX ATC 2016)
@@ -888,6 +888,88 @@ func UnpackDir(r io.Reader, destDir string, opts ...Option) error {
 	return writeDirFilesInternal(destDir, files, &cfg, true)
 }
 
+// rootDirCursor caches at most one open child *os.Root handle per worker goroutine so
+// path-grouped operations execute 1-hop openat/utimensat/mkdirat syscalls while preserving
+// full kernel-enforced os.Root confinement and O(workers) file-descriptor bounds.
+type rootDirCursor struct {
+	top    *os.Root
+	curDir string
+	cur    *os.Root
+}
+
+func (rc *rootDirCursor) close() {
+	if rc.cur != nil && rc.cur != rc.top {
+		_ = rc.cur.Close()
+	}
+	rc.cur = nil
+	rc.curDir = ""
+}
+
+func (rc *rootDirCursor) split(relLocal string) (*os.Root, string, error) {
+	dir := filepath.Dir(relLocal)
+	base := filepath.Base(relLocal)
+	if dir == "." || dir == "" {
+		return rc.top, base, nil
+	}
+	if dir == rc.curDir && rc.cur != nil {
+		return rc.cur, base, nil
+	}
+	rc.close()
+	sub, err := rc.top.OpenRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	rc.curDir = dir
+	rc.cur = sub
+	return sub, base, nil
+}
+
+func writeBufferWithCursor(cur *rootDirCursor, topRoot *os.Root, relLocal string, data []byte, applyMode fs.FileMode, modTime time.Time, onCreated func()) error {
+	parRoot, baseName, err := cur.split(relLocal)
+	if err != nil {
+		return err
+	}
+	outF, err := parRoot.OpenFile(baseName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if onCreated != nil {
+		onCreated()
+	}
+	var wErr error
+	if len(data) > 0 {
+		_, wErr = outF.Write(data)
+	}
+	var fchmodErr error
+	usedFchmod := false
+	if wErr == nil && runtime.GOOS != "windows" && (applyMode&0o200) != 0 {
+		fchmodErr = outF.Chmod(applyMode)
+		usedFchmod = true
+	}
+	cErr := outF.Close()
+	if wErr != nil || fchmodErr != nil || cErr != nil {
+		_ = removeFileInRoot(topRoot, relLocal)
+		if wErr != nil {
+			return wErr
+		}
+		if fchmodErr != nil {
+			return fchmodErr
+		}
+		return cErr
+	}
+	if !modTime.IsZero() {
+		if tErr := parRoot.Chtimes(baseName, modTime, modTime); tErr != nil {
+			return tErr
+		}
+	}
+	if runtime.GOOS != "windows" && !usedFchmod {
+		if mErr := parRoot.Chmod(baseName, applyMode); mErr != nil {
+			return mErr
+		}
+	}
+	return nil
+}
+
 func readRegularCapped(f *os.File, budget *atomic.Int64, safeMax uint64) ([]byte, fs.FileInfo, error) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -1029,11 +1111,8 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 		budget.Store(cfg.maxMemory)
 
 		nW := min(min(cfg.workers, maxDiskIOWorkers), len(fileItems))
-		idxCh := make(chan int, len(fileItems))
-		for i := range fileItems {
-			idxCh <- i
-		}
-		close(idxCh)
+		var nextBatch atomic.Int64
+		const readBatch = 32
 
 		var readErr error
 		var errOnce sync.Once
@@ -1042,28 +1121,45 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 		for range nW {
 			go func() {
 				defer wg.Done()
-				for idx := range idxCh {
-					if err := cfg.ctxErr(); err != nil {
-						errOnce.Do(func() { readErr = err })
+				cur := rootDirCursor{top: osRoot}
+				defer cur.close()
+				for {
+					end := int(nextBatch.Add(readBatch))
+					start := end - readBatch
+					if start >= len(fileItems) {
 						return
 					}
-					it := fileItems[idx]
-					f, err := osRoot.Open(filepath.FromSlash(it.rel))
-					if err != nil {
-						errOnce.Do(func() { readErr = err })
-						return
+					if end > len(fileItems) {
+						end = len(fileItems)
 					}
-					b, fi, err := readRegularCapped(f, &budget, safeMax)
-					_ = f.Close()
-					if err != nil {
-						errOnce.Do(func() { readErr = err })
-						return
-					}
-					files[idx] = File{
-						Path:    it.rel,
-						Data:    b,
-						Mode:    scannedDiskMode(fi.Mode(), false),
-						ModTime: fi.ModTime().UTC().Truncate(time.Second),
+					for idx := start; idx < end; idx++ {
+						if err := cfg.ctxErr(); err != nil {
+							errOnce.Do(func() { readErr = err })
+							return
+						}
+						it := fileItems[idx]
+						parRoot, baseName, sErr := cur.split(filepath.FromSlash(it.rel))
+						if sErr != nil {
+							errOnce.Do(func() { readErr = sErr })
+							return
+						}
+						f, err := parRoot.Open(baseName)
+						if err != nil {
+							errOnce.Do(func() { readErr = err })
+							return
+						}
+						b, fi, err := readRegularCapped(f, &budget, safeMax)
+						_ = f.Close()
+						if err != nil {
+							errOnce.Do(func() { readErr = err })
+							return
+						}
+						files[idx] = File{
+							Path:    it.rel,
+							Data:    b,
+							Mode:    scannedDiskMode(fi.Mode(), false),
+							ModTime: fi.ModTime().UTC().Truncate(time.Second),
+						}
 					}
 				}
 			}()
@@ -1231,6 +1327,25 @@ func (sa *setAsideFiles) resolveOnDiskRelPath(relLocal string, fi os.FileInfo) s
 	return relLocal
 }
 
+func (sa *setAsideFiles) prepareDirFast(cur *rootDirCursor, d string, targetPerm fs.FileMode, destWasEmpty, recordDirInfo bool) (fs.FileMode, bool, error) {
+	if !destWasEmpty || recordDirInfo {
+		return sa.prepareDir(d, targetPerm, destWasEmpty)
+	}
+	workMode := (targetPerm & fs.ModePerm) | 0700
+	parRoot, baseName, err := cur.split(d)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := parRoot.Mkdir(baseName, workMode); err != nil {
+		if os.IsExist(err) {
+			return 0, false, fmt.Errorf("%w: colliding destination directory %q: %v", ErrCorrupt, d, err)
+		}
+		return 0, false, err
+	}
+	sa.createdDirs = append(sa.createdDirs, d)
+	return 0, false, nil
+}
+
 func (sa *setAsideFiles) prepareDir(d string, targetPerm fs.FileMode, destWasEmpty bool) (fs.FileMode, bool, error) {
 	par := filepath.Dir(d)
 	if !destWasEmpty {
@@ -1392,10 +1507,19 @@ func maxAllowedExtractDirs(maxMem int64) int {
 
 func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.FileMode, explicitDir map[string]bool, dirTimes map[string]time.Time, preExistingMode map[string]fs.FileMode) error {
 	var firstMetaErr error
+	cur := rootDirCursor{top: root}
+	defer cur.close()
 	for i := len(dirList) - 1; i >= 0; i-- {
 		d := dirList[i]
+		parRoot, baseName, sErr := cur.split(d)
+		if sErr != nil {
+			if firstMetaErr == nil {
+				firstMetaErr = sErr
+			}
+			continue
+		}
 		if mt, ok := dirTimes[d]; ok {
-			if err := root.Chtimes(d, mt, mt); err != nil && firstMetaErr == nil {
+			if err := parRoot.Chtimes(baseName, mt, mt); err != nil && firstMetaErr == nil {
 				firstMetaErr = err
 			}
 		}
@@ -1403,14 +1527,14 @@ func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.Fil
 			workMode := origMode | 0700
 			if !explicitDir[d] {
 				if origMode != workMode {
-					if err := root.Chmod(d, origMode); err != nil && firstMetaErr == nil {
+					if err := parRoot.Chmod(baseName, origMode); err != nil && firstMetaErr == nil {
 						firstMetaErr = err
 					}
 				}
 			} else {
 				targetMode := (origMode & dirSpecialMask) | (dirs[d] & dirModeKeepMask)
 				if targetMode != workMode {
-					if err := root.Chmod(d, targetMode); err != nil && firstMetaErr == nil {
+					if err := parRoot.Chmod(baseName, targetMode); err != nil && firstMetaErr == nil {
 						firstMetaErr = err
 					}
 				}
@@ -1418,7 +1542,7 @@ func finalizeDirMetadata(root *os.Root, dirList []string, dirs map[string]fs.Fil
 		} else {
 			targetMode := dirs[d] & dirModeKeepMask
 			if runtime.GOOS != "windows" {
-				if err := root.Chmod(d, targetMode); err != nil && firstMetaErr == nil {
+				if err := parRoot.Chmod(baseName, targetMode); err != nil && firstMetaErr == nil {
 					firstMetaErr = err
 				}
 			}
@@ -1436,22 +1560,31 @@ func (sa *setAsideFiles) commit() error {
 
 	// Pass 1: publish brand-new files first so any intra-archive Unicode normalization collision
 	// fails cleanly with ErrCorrupt before touching a single pre-existing file.
+	cur := rootDirCursor{top: sa.root}
+	defer cur.close()
 	for idx := range staged {
 		sf := &staged[idx]
 		if _, existed := sa.existingTarget[sf.finalRel]; existed {
 			continue
 		}
-		if lErr := sa.root.Link(sf.tmpRel, sf.finalRel); lErr == nil {
+		parRoot, finalBase, sErr := cur.split(sf.finalRel)
+		if sErr != nil {
+			return sErr
+		}
+		tmpBase := filepath.Base(sf.tmpRel)
+		if lErr := parRoot.Link(tmpBase, finalBase); lErr == nil {
 			sa.recordCreatedFile(sf.finalRel)
-			_ = removeFileInRoot(sa.root, sf.tmpRel)
+			if rErr := parRoot.Remove(tmpBase); rErr != nil {
+				_ = removeFileInRoot(sa.root, sf.tmpRel)
+			}
 			continue
 		} else if os.IsExist(lErr) {
 			return fmt.Errorf("%w: colliding destination path %q: %v", ErrCorrupt, filepath.ToSlash(sf.finalRel), lErr)
 		}
-		if _, stErr := sa.root.Lstat(sf.finalRel); stErr == nil {
+		if _, stErr := parRoot.Lstat(finalBase); stErr == nil {
 			return fmt.Errorf("%w: colliding destination path %q", ErrCorrupt, filepath.ToSlash(sf.finalRel))
 		}
-		if rErr := sa.root.Rename(sf.tmpRel, sf.finalRel); rErr != nil {
+		if rErr := parRoot.Rename(tmpBase, finalBase); rErr != nil {
 			return rErr
 		}
 		sa.recordCreatedFile(sf.finalRel)
@@ -1531,6 +1664,7 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 	cleanPaths := make([]string, len(files))
 	foldedPaths := make([]string, len(files))
 	isDirFlags := make([]bool, len(files))
+	hasNonASCII := false
 
 	addAncestors := func(slashDir string) {
 		for cur := slashDir; cur != "." && cur != "/"; cur = path.Dir(cur) {
@@ -1551,6 +1685,14 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 		}
 		if err != nil {
 			return err
+		}
+		if !hasNonASCII {
+			for k := range len(cp) {
+				if cp[k] >= utf8.RuneSelf {
+					hasNonASCII = true
+					break
+				}
+			}
 		}
 		if f.Mode.IsDir() && len(f.Data) != 0 {
 			return fmt.Errorf("%w: directory entry %q cannot carry file data", ErrCorrupt, cp)
@@ -1612,17 +1754,24 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 	defer replaced.restore()
 
 	preExistingMode := make(map[string]fs.FileMode)
-	for _, d := range dirList {
-		if err := cfg.ctxErr(); err != nil {
-			return err
+	needDirInfo := !destWasEmpty || hasNonASCII || hasCaseCollision
+	{
+		dirCur := rootDirCursor{top: root}
+		for _, d := range dirList {
+			if err := cfg.ctxErr(); err != nil {
+				dirCur.close()
+				return err
+			}
+			origMode, existed, err := replaced.prepareDirFast(&dirCur, d, dirs[d], destWasEmpty, needDirInfo)
+			if err != nil {
+				dirCur.close()
+				return err
+			}
+			if existed {
+				preExistingMode[d] = origMode
+			}
 		}
-		origMode, existed, err := replaced.prepareDir(d, dirs[d], destWasEmpty)
-		if err != nil {
-			return err
-		}
-		if existed {
-			preExistingMode[d] = origMode
-		}
+		dirCur.close()
 	}
 
 	var regIndices []int
@@ -1631,8 +1780,11 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 			regIndices = append(regIndices, i)
 		}
 	}
+	slices.SortFunc(regIndices, func(a, b int) int {
+		return cmp.Compare(cleanPaths[a], cleanPaths[b])
+	})
 
-	if !destWasEmpty || len(dirList) > 0 {
+	if !destWasEmpty || (hasNonASCII && len(dirList) > 0) {
 		// Serial pre-pass moves pre-existing regular files aside and catches NFC/NFD dir-vs-file
 		// collisions before parallel O_CREATE|O_EXCL workers run; originals stay until commit().
 		for _, i := range regIndices {
@@ -1646,12 +1798,15 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 		}
 	}
 
+	// When destDir started completely empty, all paths are pure ASCII (no NFC/NFD folding ambiguity),
+	// case-collision safety was verified above, and all file contents are already CRC-verified in RAM,
+	// write directly to target filenames using 1-hop cached directory os.Root handles (still tracking
+	// createdFiles for rollback on mid-write I/O error or context cancellation).
+	directEmpty := destWasEmpty && !hasNonASCII
+
 	if len(regIndices) > 0 {
-		ch := make(chan int, len(regIndices))
-		for _, idx := range regIndices {
-			ch <- idx
-		}
-		close(ch)
+		var nextBatch atomic.Int64
+		const writeBatch = 32
 
 		var writeErr error
 		var errOnce sync.Once
@@ -1661,42 +1816,42 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 		for range nW {
 			go func() {
 				defer wg.Done()
-				for i := range ch {
-					if err := cfg.ctxErr(); err != nil {
-						errOnce.Do(func() { writeErr = err })
+				cur := rootDirCursor{top: root}
+				defer cur.close()
+				for {
+					end := int(nextBatch.Add(writeBatch))
+					start := end - writeBatch
+					if start >= len(regIndices) {
 						return
 					}
-					relLocal := filepath.FromSlash(cleanPaths[i])
-					tmpLocal := replaced.nextStagedPath(relLocal)
-					applyMode := applyExtractFileMode(files[i].Mode, fromArchive)
-					outF, err := root.OpenFile(tmpLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-					if err != nil {
-						errOnce.Do(func() { writeErr = err })
-						return
+					if end > len(regIndices) {
+						end = len(regIndices)
 					}
-					replaced.recordStagedFile(tmpLocal, relLocal)
-					_, wErr := outF.Write(files[i].Data)
-					cErr := outF.Close()
-					if wErr != nil {
-						_ = removeFileInRoot(root, tmpLocal)
-						errOnce.Do(func() { writeErr = wErr })
-						return
-					}
-					if cErr != nil {
-						_ = removeFileInRoot(root, tmpLocal)
-						errOnce.Do(func() { writeErr = cErr })
-						return
-					}
-					if !files[i].ModTime.IsZero() {
-						if tErr := root.Chtimes(tmpLocal, files[i].ModTime, files[i].ModTime); tErr != nil {
-							errOnce.Do(func() { writeErr = tErr })
+					for pos := start; pos < end; pos++ {
+						if err := cfg.ctxErr(); err != nil {
+							errOnce.Do(func() { writeErr = err })
 							return
 						}
-					}
-					if runtime.GOOS != "windows" {
-						if mErr := root.Chmod(tmpLocal, applyMode); mErr != nil {
-							errOnce.Do(func() { writeErr = mErr })
-							return
+						i := regIndices[pos]
+						relLocal := filepath.FromSlash(cleanPaths[i])
+						applyMode := applyExtractFileMode(files[i].Mode, fromArchive)
+						if directEmpty {
+							wErr := writeBufferWithCursor(&cur, root, relLocal, files[i].Data, applyMode, files[i].ModTime, func() {
+								replaced.recordCreatedFile(relLocal)
+							})
+							if wErr != nil {
+								errOnce.Do(func() { writeErr = wErr })
+								return
+							}
+						} else {
+							tmpLocal := replaced.nextStagedPath(relLocal)
+							wErr := writeBufferWithCursor(&cur, root, tmpLocal, files[i].Data, applyMode, files[i].ModTime, func() {
+								replaced.recordStagedFile(tmpLocal, relLocal)
+							})
+							if wErr != nil {
+								errOnce.Do(func() { writeErr = wErr })
+								return
+							}
 						}
 					}
 				}
@@ -2059,6 +2214,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 
 	var stream []byte
 	var exeStreamStart, exeStreamEnd int
+	var binStreamCuts []int
 	var recipes []zipRecipe
 
 	if len(files) == 1 && !files[0].Mode.IsDir() && !cracked[0].ok {
@@ -2106,6 +2262,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		}
 		exeStreamEnd = len(stream)
 		for _, i := range binOrder {
+			sz := len(files[i].Data)
+			if sz >= minBlockSize {
+				binStreamCuts = append(binStreamCuts, len(stream), len(stream)+sz)
+			}
 			appendEntry(i)
 		}
 
@@ -2189,6 +2349,18 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	}
 	exeLiveStart := streamToLiveApprox(exeStreamStart)
 	exeLiveEnd := streamToLiveApprox(exeStreamEnd)
+	var binLiveCuts []int
+	if len(binStreamCuts) > 0 {
+		binLiveCuts = make([]int, 0, len(binStreamCuts))
+		for _, sc := range binStreamCuts {
+			lc := streamToLiveApprox(sc)
+			if lc > 0 && lc < len(live) {
+				binLiveCuts = append(binLiveCuts, lc)
+			}
+		}
+		slices.Sort(binLiveCuts)
+		binLiveCuts = slices.Compact(binLiveCuts)
+	}
 
 	blockSize := cfg.effectiveBlockSize()
 	if cfg.level == LevelFast && blockSize > quick.MaxBlock {
@@ -2205,12 +2377,19 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	}
 	var rawBlocks []rawBlock
 	nTextBlocks := 0
+	cutCursor := 0
 	for off := 0; off < len(live); {
 		end := min(len(live), off+blockSize)
 		if off < exeLiveStart && end > exeLiveStart {
 			end = exeLiveStart
 		} else if off < exeLiveEnd && end > exeLiveEnd {
 			end = exeLiveEnd
+		}
+		for cutCursor < len(binLiveCuts) && binLiveCuts[cutCursor] <= off {
+			cutCursor++
+		}
+		if cutCursor < len(binLiveCuts) && binLiveCuts[cutCursor] < end {
+			end = binLiveCuts[cutCursor]
 		}
 		chunk := live[off:end]
 		inPreExe := (off >= exeLiveStart && end <= exeLiveEnd && exeLiveEnd > exeLiveStart)
@@ -2258,8 +2437,15 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	textSample = nil
 
 	var farIdx *lz.FarIndex
-	if cfg.level >= LevelDefault {
-		farIdx = lz.BuildFarIndexEffort(live, cfg.workers, cfg.level)
+	var farOnce sync.Once
+	getFarIdx := func() *lz.FarIndex {
+		if cfg.level < LevelDefault {
+			return nil
+		}
+		farOnce.Do(func() {
+			farIdx = lz.BuildFarIndexEffort(live, cfg.workers, cfg.level)
+		})
+		return farIdx
 	}
 
 	metas := make([]archBlockMeta, len(rawBlocks))
@@ -2312,25 +2498,24 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 					if effort == LevelFast {
 						work := chunk
 						var spans []exe.CodeSpan
-						var ds uint8
+						var ds delta.Spec
 						if !rb.alreadyExeFilt && !rb.isText {
 							spans = exe.DetectSpans(chunk)
 							if len(spans) > 0 {
 								ws.filtBuf = append(ws.filtBuf[:0], chunk...)
 								exe.FilterForward(ws.filtBuf, spans)
 								work = ws.filtBuf
-							} else if d := delta.DetectStride(chunk); d != 0 {
-								ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], d)
-								work = ws.filtBuf
+							} else if d, filt := selectVerifiedDeltaSpec(chunk, LevelFast, ws); !d.IsZero() {
+								work = filt
 								ds = d
 							}
 						}
-						if delta.SampleEntropyQ16(work) <= maxEntropyArchQ16 {
+						if delta.EffectiveSampleEntropyQ16(work, ds) <= maxEntropyArchQ16 {
 							comp := quick.Encode(work, &ws.quickWS)
 							if len(comp) > 0 && len(comp) < len(chunk) {
 								bm.lane = laneQuick
 								bm.spans = spans
-								bm.deltaStride = ds
+								bm.deltaSpec = ds
 								bm.payload = comp
 								metas[rb.idx] = bm
 								continue
@@ -2363,7 +2548,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 								}
 							}
 							if effort >= LevelBest || bestPayload == nil {
-								lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+								lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 								if len(lzComp) > 0 && len(lzComp) < len(chunk) &&
 									(bestPayload == nil || len(lzComp) <= len(bestPayload)+len(bestSpans)*8) {
 									bestPayload = lzComp
@@ -2401,7 +2586,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							ws.auxBuf = tbwt
 							trun := runs.EncodeScratch(tbwt[20:], &ws.runWS)
 							cMid := len(chunk) / 2
-							tlz := lz.EncodeWindowScratch(live, rb.liveStart+cMid-32768, rb.liveStart+cMid+32768, farIdx, &ws.lzWS, 1)
+							tlz := lz.EncodeWindowScratch(live, rb.liveStart+cMid-32768, rb.liveStart+cMid+32768, nil, &ws.lzWS, 1)
 							if uint64(len(tlz))*uint64(len(chunk))*100 < uint64(len(trun))*uint64(len(work))*86 {
 								tryBWT = false
 								tryStreamLZ = true
@@ -2456,14 +2641,14 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 						}
 
 						if tryStreamLZ && effort >= LevelBest && bestPayload != nil && len(chunk) >= probeMinBlock {
-							estBytes := lz.EstimateWindowBytes(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS)
+							estBytes := lz.EstimateWindowBytes(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS)
 							if estBytes*100 > len(bestPayload)*129 {
 								tryStreamLZ = false
 							}
 						}
 
 						if tryStreamLZ {
-							lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+							lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) && (bestPayload == nil || len(lzComp) < len(bestPayload)) {
 								bestPayload = lzComp
 								bestLane = laneGenericLZ
@@ -2487,12 +2672,20 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 					}
 
 					if !rb.alreadyExeFilt && !rb.isText {
-						if ds := delta.DetectStride(chunk); ds != 0 {
-							ws.filtBuf = delta.Encode(chunk, ws.filtBuf[:0], ds)
-							lzComp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+						if ds, filt := selectVerifiedArchiveDeltaSpec(live, rb.liveStart, rb.liveEnd, getFarIdx, effort, ws); !ds.IsZero() {
+							lzComp := lz.Encode(filt, &ws.lzWS, effort)
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) {
+								if effort >= LevelBest && len(rawBlocks) > 1 {
+									winComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+									if len(winComp) > 0 && len(winComp) <= len(lzComp)+ds.WireLen() {
+										bm.lane = laneGenericLZ
+										bm.payload = winComp
+										metas[rb.idx] = bm
+										continue
+									}
+								}
 								bm.lane = laneTextLZ
-								bm.deltaStride = ds
+								bm.deltaSpec = ds
 								bm.payload = lzComp
 								metas[rb.idx] = bm
 								continue
@@ -2507,7 +2700,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 						continue
 					}
 
-					lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, farIdx, &ws.lzWS, effort)
+					lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 					if len(lzComp) > 0 && len(lzComp) < len(chunk) {
 						bm.lane = laneGenericLZ
 						bm.payload = lzComp
@@ -2626,7 +2819,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		if len(bm.spans) > 0 {
 			flags |= 1 << 6
 		}
-		if bm.deltaStride != 0 {
+		if !bm.deltaSpec.IsZero() {
 			flags |= 1 << 7
 		}
 		idxBuf.WriteByte(flags)
@@ -2645,8 +2838,9 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 				putUvar(&idxBuf, uint64(sp.Size))
 			}
 		}
-		if bm.deltaStride != 0 {
-			idxBuf.WriteByte(bm.deltaStride)
+		if !bm.deltaSpec.IsZero() {
+			var dWire [12]byte
+			idxBuf.Write(bm.deltaSpec.AppendWire(dWire[:0]))
 		}
 	}
 
@@ -3212,11 +3406,11 @@ func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsed
 			}
 		}
 		if hasDelta {
-			ds, errD := ir.ReadByte()
-			if errD != nil || !delta.ValidStride(ds) {
+			ds, validD, errD := delta.ReadWire(ir)
+			if errD != nil || !validD {
 				return nil, ErrCorrupt
 			}
-			bm.deltaStride = ds
+			bm.deltaSpec = ds
 		}
 		if fullArchive != nil {
 			pEnd := pCursor + int(pl)
@@ -3412,7 +3606,7 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-							if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
+							if !bm.deltaSpec.IsZero() && !delta.DecodeSpecInPlace(dec, bm.deltaSpec, &ws.auxBuf) {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
@@ -3470,7 +3664,7 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}
-							if bm.deltaStride != 0 && !delta.DecodeInPlace(dec, bm.deltaStride) {
+							if !bm.deltaSpec.IsZero() && !delta.DecodeSpecInPlace(dec, bm.deltaSpec, &ws.auxBuf) {
 								errOnce.Do(func() { decErr = ErrCorrupt })
 								return
 							}

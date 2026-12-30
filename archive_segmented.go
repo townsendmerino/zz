@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/townsendmerino/zz/internal/lz"
 	"github.com/townsendmerino/zz/internal/quick"
@@ -542,7 +543,8 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 		if len(fileItems) > 0 {
 			var budget atomic.Int64
 			budget.Store(cfg.maxMemory)
-			var next atomic.Int64
+			var nextBatch atomic.Int64
+			const readBatch = 32
 			var readErr error
 			var errOnce sync.Once
 			nW := min(min(cfg.workers, maxDiskIOWorkers), len(fileItems))
@@ -551,32 +553,45 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			for range nW {
 				go func() {
 					defer wg.Done()
+					cur := rootDirCursor{top: osRoot}
+					defer cur.close()
 					for {
-						idx := int(next.Add(1) - 1)
-						if idx >= len(fileItems) {
+						end := int(nextBatch.Add(readBatch))
+						start := end - readBatch
+						if start >= len(fileItems) {
 							return
 						}
-						if err := cfg.ctxErr(); err != nil {
-							errOnce.Do(func() { readErr = err })
-							return
+						if end > len(fileItems) {
+							end = len(fileItems)
 						}
-						it := fileItems[idx]
-						f, oErr := osRoot.Open(filepath.FromSlash(it.rel))
-						if oErr != nil {
-							errOnce.Do(func() { readErr = oErr })
-							return
-						}
-						b, fi, rErr := readRegularCapped(f, &budget, safeMax)
-						_ = f.Close()
-						if rErr != nil {
-							errOnce.Do(func() { readErr = rErr })
-							return
-						}
-						files[idx] = File{
-							Path:    it.rel,
-							Data:    b,
-							Mode:    scannedDiskMode(fi.Mode(), false),
-							ModTime: fi.ModTime().UTC().Truncate(time.Second),
+						for idx := start; idx < end; idx++ {
+							if err := cfg.ctxErr(); err != nil {
+								errOnce.Do(func() { readErr = err })
+								return
+							}
+							it := fileItems[idx]
+							parRoot, baseName, sErr := cur.split(filepath.FromSlash(it.rel))
+							if sErr != nil {
+								errOnce.Do(func() { readErr = sErr })
+								return
+							}
+							f, oErr := parRoot.Open(baseName)
+							if oErr != nil {
+								errOnce.Do(func() { readErr = oErr })
+								return
+							}
+							b, fi, rErr := readRegularCapped(f, &budget, safeMax)
+							_ = f.Close()
+							if rErr != nil {
+								errOnce.Do(func() { readErr = rErr })
+								return
+							}
+							files[idx] = File{
+								Path:    it.rel,
+								Data:    b,
+								Mode:    scannedDiskMode(fi.Mode(), false),
+								ModTime: fi.ModTime().UTC().Truncate(time.Second),
+							}
 						}
 					}
 				}()
@@ -641,7 +656,8 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 
 	// Step 1: Stream-hash all regular files in parallel via pooled 128 KiB buffers (0 retained file bytes).
 	if fileCount > 0 {
-		var next atomic.Int64
+		var nextBatch atomic.Int64
+		const scanBatch = 32
 		var scanErr error
 		var errOnce sync.Once
 		nW := min(min(cfg.workers, maxDiskIOWorkers), fileCount)
@@ -652,97 +668,110 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 				defer wg.Done()
 				scratch := segScanBufPool.Get().(*[segScanScratchSize]byte)
 				defer segScanBufPool.Put(scratch)
+				cur := rootDirCursor{top: osRoot}
+				defer cur.close()
 
 				for {
-					idx := int(next.Add(1) - 1)
-					if idx >= fileCount {
+					end := int(nextBatch.Add(scanBatch))
+					start := end - scanBatch
+					if start >= fileCount {
 						return
 					}
-					if err := cfg.ctxErr(); err != nil {
-						errOnce.Do(func() { scanErr = err })
-						return
+					if end > fileCount {
+						end = fileCount
 					}
-					e := &entries[idx]
-					if e.size == 0 {
-						e.crc = checksum32(nil)
-						continue
-					}
-					f, oErr := osRoot.Open(filepath.FromSlash(e.path))
-					if oErr != nil {
-						errOnce.Do(func() { scanErr = oErr })
-						return
-					}
-					if fi, stErr := f.Stat(); stErr != nil || !fi.Mode().IsRegular() {
-						_ = f.Close()
-						errOnce.Do(func() {
-							if stErr != nil {
-								scanErr = stErr
-							} else {
-								scanErr = fmt.Errorf("%w: non-regular file %q", fs.ErrInvalid, e.path)
-							}
-						})
-						return
-					}
-					h256 := sha256.New()
-					var crc uint32
-					var readN uint64
-					headWant := int(min(e.size, uint64(len(scratch))))
-					nHead, hErr := io.ReadFull(f, scratch[:headWant])
-					if hErr != nil {
-						_ = f.Close()
-						errOnce.Do(func() {
-							if errors.Is(hErr, io.EOF) || errors.Is(hErr, io.ErrUnexpectedEOF) {
-								scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
-							} else {
-								scanErr = hErr
-							}
-						})
-						return
-					}
-					headSlice := scratch[:nHead]
-					e.class = classifyFileHead(headSlice, e.size, segTarget, cfg.openZips)
-					readN += uint64(nHead)
-					_, _ = h256.Write(headSlice)
-					crc = crc32.Update(crc, crcTable, headSlice)
-
-					for {
+					for idx := start; idx < end; idx++ {
 						if err := cfg.ctxErr(); err != nil {
-							_ = f.Close()
 							errOnce.Do(func() { scanErr = err })
 							return
 						}
-						n, rErr := f.Read(scratch[:])
-						if n > 0 {
-							chunk := scratch[:n]
-							readN += uint64(n)
-							if readN > e.size {
-								_ = f.Close()
-								errOnce.Do(func() {
-									scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
-								})
-								return
-							}
-							_, _ = h256.Write(chunk)
-							crc = crc32.Update(crc, crcTable, chunk)
+						e := &entries[idx]
+						if e.size == 0 {
+							e.crc = checksum32(nil)
+							continue
 						}
-						if rErr == io.EOF {
-							break
-						}
-						if rErr != nil {
-							_ = f.Close()
-							errOnce.Do(func() { scanErr = rErr })
+						parRoot, baseName, sErr := cur.split(filepath.FromSlash(e.path))
+						if sErr != nil {
+							errOnce.Do(func() { scanErr = sErr })
 							return
 						}
+						f, oErr := parRoot.Open(baseName)
+						if oErr != nil {
+							errOnce.Do(func() { scanErr = oErr })
+							return
+						}
+						if fi, stErr := f.Stat(); stErr != nil || !fi.Mode().IsRegular() {
+							_ = f.Close()
+							errOnce.Do(func() {
+								if stErr != nil {
+									scanErr = stErr
+								} else {
+									scanErr = fmt.Errorf("%w: non-regular file %q", fs.ErrInvalid, e.path)
+								}
+							})
+							return
+						}
+						h256 := sha256.New()
+						var crc uint32
+						var readN uint64
+						headWant := int(min(e.size, uint64(len(scratch))))
+						nHead, hErr := io.ReadFull(f, scratch[:headWant])
+						if hErr != nil {
+							_ = f.Close()
+							errOnce.Do(func() {
+								if errors.Is(hErr, io.EOF) || errors.Is(hErr, io.ErrUnexpectedEOF) {
+									scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
+								} else {
+									scanErr = hErr
+								}
+							})
+							return
+						}
+						headSlice := scratch[:nHead]
+						e.class = classifyFileHead(headSlice, e.size, segTarget, cfg.openZips)
+						readN += uint64(nHead)
+						_, _ = h256.Write(headSlice)
+						crc = crc32.Update(crc, crcTable, headSlice)
+
+						for {
+							if err := cfg.ctxErr(); err != nil {
+								_ = f.Close()
+								errOnce.Do(func() { scanErr = err })
+								return
+							}
+							n, rErr := f.Read(scratch[:])
+							if n > 0 {
+								chunk := scratch[:n]
+								readN += uint64(n)
+								if readN > e.size {
+									_ = f.Close()
+									errOnce.Do(func() {
+										scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
+									})
+									return
+								}
+								_, _ = h256.Write(chunk)
+								crc = crc32.Update(crc, crcTable, chunk)
+							}
+							if rErr == io.EOF {
+								break
+							}
+							if rErr != nil {
+								_ = f.Close()
+								errOnce.Do(func() { scanErr = rErr })
+								return
+							}
+						}
+						_ = f.Close()
+						if readN != e.size {
+							errOnce.Do(func() {
+								scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
+							})
+							return
+						}
+						e.crc = crc
+						copy(e.sha256[:], h256.Sum(nil))
 					}
-					_ = f.Close()
-					if readN != e.size {
-						errOnce.Do(func() {
-							scanErr = fmt.Errorf("zz: concurrent file size change while scanning %q", e.path)
-						})
-						return
-					}
-					e.crc = crc
-					copy(e.sha256[:], h256.Sum(nil))
 				}
 			}()
 		}
@@ -1829,9 +1858,19 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	// across wanted entries only (so WithPathFilter can extract clean subtrees even if excluded dirs collide).
 	var foldedPaths []string
 	var isDirFlags []bool
+	hasNonASCII := false
 	for i := range parsed.entries {
 		if wantEntry[i] {
-			foldedPaths = append(foldedPaths, foldPathCase(parsed.entries[i].path))
+			p := parsed.entries[i].path
+			if !hasNonASCII {
+				for k := range len(p) {
+					if p[k] >= utf8.RuneSelf {
+						hasNonASCII = true
+						break
+					}
+				}
+			}
+			foldedPaths = append(foldedPaths, foldPathCase(p))
 			isDirFlags = append(isDirFlags, parsed.entries[i].isDir)
 		}
 	}
@@ -1926,20 +1965,27 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 	defer replaced.restore()
 
 	preExistingMode := make(map[string]fs.FileMode)
-	for _, d := range dirList {
-		if err := cfg.ctxErr(); err != nil {
-			return err
+	needDirInfo := !destWasEmpty || hasNonASCII || hasCaseCollision
+	{
+		dirCur := rootDirCursor{top: root}
+		for _, d := range dirList {
+			if err := cfg.ctxErr(); err != nil {
+				dirCur.close()
+				return err
+			}
+			origMode, existed, err := replaced.prepareDirFast(&dirCur, d, dirs[d], destWasEmpty, needDirInfo)
+			if err != nil {
+				dirCur.close()
+				return err
+			}
+			if existed {
+				preExistingMode[d] = origMode
+			}
 		}
-		origMode, existed, err := replaced.prepareDir(d, dirs[d], destWasEmpty)
-		if err != nil {
-			return err
-		}
-		if existed {
-			preExistingMode[d] = origMode
-		}
+		dirCur.close()
 	}
 
-	if !destWasEmpty || len(dirList) > 0 {
+	if !destWasEmpty || (hasNonASCII && len(dirList) > 0) {
 		for _, idx := range allTargetFileIdxs {
 			if err := cfg.ctxErr(); err != nil {
 				return err
@@ -1960,7 +2006,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		stagedRelMu.Unlock()
 	}
 
-	writeOneBuffer := func(targetIdx int, data []byte) error {
+	writeOneBuffer := func(cur *rootDirCursor, targetIdx int, data []byte) error {
 		targetEntry := &parsed.entries[targetIdx]
 		relLocal := filepath.FromSlash(targetEntry.path)
 		tmpLocal := replaced.nextStagedPath(relLocal)
@@ -1968,36 +2014,10 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		if _, holdRead := donorNeedsReadFix[targetIdx]; holdRead {
 			applyMode |= 0400
 		}
-		outF, err := root.OpenFile(tmpLocal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
-		}
-		replaced.recordStagedFile(tmpLocal, relLocal)
-		setStagedEntryRel(targetIdx, tmpLocal)
-		var wErr error
-		if len(data) > 0 {
-			_, wErr = outF.Write(data)
-		}
-		cErr := outF.Close()
-		if wErr != nil {
-			_ = removeFileInRoot(root, tmpLocal)
-			return wErr
-		}
-		if cErr != nil {
-			_ = removeFileInRoot(root, tmpLocal)
-			return cErr
-		}
-		if !targetEntry.modTime.IsZero() {
-			if tErr := root.Chtimes(tmpLocal, targetEntry.modTime, targetEntry.modTime); tErr != nil {
-				return tErr
-			}
-		}
-		if runtime.GOOS != "windows" {
-			if mErr := root.Chmod(tmpLocal, applyMode); mErr != nil {
-				return mErr
-			}
-		}
-		return nil
+		return writeBufferWithCursor(cur, root, tmpLocal, data, applyMode, targetEntry.modTime, func() {
+			replaced.recordStagedFile(tmpLocal, relLocal)
+			setStagedEntryRel(targetIdx, tmpLocal)
+		})
 	}
 
 	// Write 0-byte empty regular files in parallel.
@@ -2011,6 +2031,8 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 		for range nW {
 			go func() {
 				defer wg.Done()
+				cur := rootDirCursor{top: root}
+				defer cur.close()
 				for {
 					pos := int(nextE.Add(1) - 1)
 					if pos >= len(emptyFileIdxs) {
@@ -2020,7 +2042,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 						errOnce.Do(func() { empErr = err })
 						return
 					}
-					if wErr := writeOneBuffer(emptyFileIdxs[pos], nil); wErr != nil {
+					if wErr := writeOneBuffer(&cur, emptyFileIdxs[pos], nil); wErr != nil {
 						errOnce.Do(func() { empErr = wErr })
 						return
 					}
@@ -2083,6 +2105,8 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 			for range nW {
 				go func() {
 					defer wg.Done()
+					cur := rootDirCursor{top: root}
+					defer cur.close()
 					for {
 						ord := int(nextF.Add(1) - 1)
 						if ord >= len(segFiles) {
@@ -2103,7 +2127,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 						if targetIdx == -1 {
 							continue
 						}
-						if wErr := writeOneBuffer(targetIdx, fl.Data); wErr != nil {
+						if wErr := writeOneBuffer(&cur, targetIdx, fl.Data); wErr != nil {
 							errOnce.Do(func() { segWriteErr = wErr })
 							return
 						}

@@ -1,6 +1,11 @@
-// Package exe implements zero-expansion, bijective in-place PC-relative branch and page
-// target filters for ARM64 (B, BL, ADRP) and x86/x86-64 (E8 CALL, E9 JMP) across
-// Mach-O, ELF, Windows PE, and raw stream blocks.
+// Package exe implements zero-expansion, bijective in-place machine-code pre-filters:
+//   - ArchARM64 (1): 4-byte aligned ARM64 PC-relative B, BL, and ADRP target conversion
+//   - ArchX86 (2): 32-bit x86 E8/E9 CALL/JMP PC-relative target conversion
+//   - ArchX86_64 (3): 64-bit x86-64 256 KiB-windowed instruction/operand stream splitter
+//     separating instruction skeletons from PC-relative branch targets (CALL/JMP/Jcc),
+//     RIP-relative data displacements, and 32-bit struct/stack/immediate operands
+//
+// Supported across Mach-O, ELF, Windows PE, and raw stream blocks.
 package exe
 
 import (
@@ -8,13 +13,19 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 const (
-	ArchARM64 uint8 = 1
-	ArchX86   uint8 = 2
-	MaxSpans        = 4096
+	ArchARM64  uint8 = 1
+	ArchX86    uint8 = 2
+	ArchX86_64 uint8 = 3
+	MaxSpans         = 4096
+
+	x86SplitSubWin = 256 << 10
 )
 
 // CodeSpan marks a disjoint executable machine-code interval [Offset, Offset+Size) and its architecture.
@@ -24,6 +35,10 @@ type CodeSpan struct {
 	Arch   uint8
 }
 
+func validArch(a uint8) bool {
+	return a == ArchARM64 || a == ArchX86 || a == ArchX86_64
+}
+
 // ValidateSpans verifies that spans are sorted, disjoint, aligned, in-bounds, and <= MaxSpans.
 func ValidateSpans(spans []CodeSpan, rawLen uint64) bool {
 	if len(spans) > MaxSpans {
@@ -31,7 +46,7 @@ func ValidateSpans(spans []CodeSpan, rawLen uint64) bool {
 	}
 	var prevEnd uint64
 	for _, sp := range spans {
-		if sp.Arch != ArchARM64 && sp.Arch != ArchX86 {
+		if !validArch(sp.Arch) {
 			return false
 		}
 		off := uint64(sp.Offset)
@@ -57,7 +72,7 @@ func sanitizeSpans(spans []CodeSpan, bufLen int) []CodeSpan {
 	out := spans[:0]
 	var prevEnd uint64
 	for _, sp := range spans {
-		if sp.Arch != ArchARM64 && sp.Arch != ArchX86 {
+		if !validArch(sp.Arch) {
 			continue
 		}
 		start := uint64(sp.Offset)
@@ -73,10 +88,14 @@ func sanitizeSpans(spans []CodeSpan, bufLen int) []CodeSpan {
 			}
 		}
 		if end >= start+64 {
+			maxMerge := uint64(1 << 24)
+			if sp.Arch == ArchX86_64 {
+				maxMerge = 1 << 30
+			}
 			if len(out) > 0 {
 				last := &out[len(out)-1]
 				if last.Arch == sp.Arch && uint64(last.Offset)+uint64(last.Size) == start &&
-					end-uint64(last.Offset) <= (1<<24) {
+					end-uint64(last.Offset) <= maxMerge {
 					last.Size = uint32(end - uint64(last.Offset))
 					prevEnd = end
 					continue
@@ -158,8 +177,6 @@ func appendBoundedSpan(spans []CodeSpan, dataLen int, off, rawSize uint64, arch 
 	return spans
 }
 
-// detectMachOSpans parses Mach-O 32/64-bit load commands directly from data without allocating
-// symbol/string tables.
 func detectMachOSpans(data []byte, is64 bool) ([]CodeSpan, bool) {
 	hdrSize := 28
 	if is64 {
@@ -172,7 +189,9 @@ func detectMachOSpans(data []byte, is64 bool) ([]CodeSpan, bool) {
 	switch binary.LittleEndian.Uint32(data[4:8]) {
 	case 0x0100000C: // CPU_TYPE_ARM64
 		arch = ArchARM64
-	case 0x01000007, 0x00000007: // CPU_TYPE_X86_64, CPU_TYPE_I386
+	case 0x01000007: // CPU_TYPE_X86_64
+		arch = ArchX86_64
+	case 0x00000007: // CPU_TYPE_I386
 		arch = ArchX86
 	default:
 		return nil, false
@@ -234,7 +253,6 @@ func detectMachOSpans(data []byte, is64 bool) ([]CodeSpan, bool) {
 	return spans, true
 }
 
-// detectELFSpans parses ELF32/ELF64 section headers directly without inflating .shstrtab or DWARF sections.
 func detectELFSpans(data []byte) ([]CodeSpan, bool) {
 	if len(data) < 52 || data[6] != 1 {
 		return nil, false
@@ -253,7 +271,15 @@ func detectELFSpans(data []byte) ([]CodeSpan, bool) {
 	switch bo.Uint16(data[18:20]) {
 	case 183: // EM_AARCH64
 		arch = ArchARM64
-	case 62, 3: // EM_X86_64, EM_386
+	case 62: // EM_X86_64
+		if bo != binary.LittleEndian {
+			return nil, false
+		}
+		arch = ArchX86_64
+	case 3: // EM_386
+		if bo != binary.LittleEndian {
+			return nil, false
+		}
 		arch = ArchX86
 	default:
 		return nil, false
@@ -328,7 +354,6 @@ func detectELFSpans(data []byte) ([]CodeSpan, bool) {
 	return spans, true
 }
 
-// detectPESpans parses PE/COFF 40-byte section headers directly without loading relocation or symbol tables.
 func detectPESpans(data []byte) ([]CodeSpan, bool) {
 	if len(data) < 64 {
 		return nil, false
@@ -345,7 +370,9 @@ func detectPESpans(data []byte) ([]CodeSpan, bool) {
 	switch binary.LittleEndian.Uint16(data[coff : coff+2]) {
 	case 0xAA64: // IMAGE_FILE_MACHINE_ARM64
 		arch = ArchARM64
-	case 0x8664, 0x014C: // IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386
+	case 0x8664: // IMAGE_FILE_MACHINE_AMD64
+		arch = ArchX86_64
+	case 0x014C: // IMAGE_FILE_MACHINE_I386
 		arch = ArchX86
 	default:
 		return nil, false
@@ -364,8 +391,8 @@ func detectPESpans(data []byte) ([]CodeSpan, bool) {
 		sh := data[int(secTable)+i*40:]
 		chars := binary.LittleEndian.Uint32(sh[36:40])
 		if (chars & (0x00000020 | 0x20000000)) != 0 {
-			sz := uint64(binary.LittleEndian.Uint32(sh[16:20]))  // SizeOfRawData
-			off := uint64(binary.LittleEndian.Uint32(sh[20:24])) // PointerToRawData
+			sz := uint64(binary.LittleEndian.Uint32(sh[16:20]))
+			off := uint64(binary.LittleEndian.Uint32(sh[20:24]))
 			spans = appendBoundedSpan(spans, len(data), off, sz, arch)
 		}
 	}
@@ -377,13 +404,13 @@ func detectWindowArch(chunk []byte) uint8 {
 	for i := 0; i+4 <= len(chunk); i += 4 {
 		w := binary.LittleEndian.Uint32(chunk[i:])
 		switch {
-		case (w & 0xFFFFFC1F) == 0xD65F0000: // RET Rn (including 0xD65F03C0)
+		case (w & 0xFFFFFC1F) == 0xD65F0000:
 			armHits += 4
 			armAnchors++
-		case w == 0x910003FD || w == 0xD503233F || w == 0xD50323BF: // MOV x29,sp / PACIASP / AUTIASP
+		case w == 0x910003FD || w == 0xD503233F || w == 0xD50323BF:
 			armHits += 3
 			armAnchors++
-		case (w & 0xFE007FFF) == 0xA8007BFD: // 64-bit STP/LDP x29, x30, [sp, #imm] (signed/pre/post-index)
+		case (w & 0xFE007FFF) == 0xA8007BFD:
 			armHits += 3
 			armAnchors++
 		case (w & 0xFC000000) == 0x94000000:
@@ -411,7 +438,7 @@ func detectWindowArch(chunk []byte) uint8 {
 			} else {
 				callInvalid++
 			}
-		case 0x48:
+		case 0x48, 0x4C:
 			nb := chunk[i+1]
 			if nb == 0x89 || nb == 0x8B || nb == 0x83 || nb == 0x8D {
 				rexHits++
@@ -420,8 +447,13 @@ func detectWindowArch(chunk []byte) uint8 {
 			retHits++
 		}
 	}
-	if callValid >= 12 && callValid > callInvalid*2 && (rexHits >= 24 || retHits >= 6) {
-		return ArchX86
+	if callValid >= 12 && callValid > callInvalid*2 {
+		if rexHits >= 24 {
+			return ArchX86_64
+		}
+		if retHits >= 6 {
+			return ArchX86
+		}
 	}
 	return 0
 }
@@ -454,10 +486,395 @@ func permuteInverse(val, pc, w int32) int32 {
 	return val
 }
 
-// e8OrE9Mask returns a non-zero mask whose lowest set bit is in the first byte equal to 0xE8 or 0xE9.
 func e8OrE9Mask(u uint64) uint64 {
 	x := (u & 0xFEFEFEFEFEFEFEFE) ^ 0xE8E8E8E8E8E8E8E8
 	return (x - 0x0101010101010101) & ^x & 0x8080808080808080
+}
+
+// x86-64 operand stream classes for ArchX86_64.
+const (
+	x86StreamNone   uint8 = 0
+	x86StreamBranch uint8 = 1 // CALL/JMP/Jcc PC-relative targets (permuted to absolute code offset)
+	x86StreamRIP    uint8 = 2 // [RIP + disp32] data/GOT targets (permuted to absolute file offset)
+	x86StreamDisp   uint8 = 3 // [reg + disp32], [rsp + disp32], and 32-bit immediate operands
+)
+
+// matchX86_64Rule classifies an x86-64 instruction prefix at s[0:] given remaining original
+// sub-window bytes rem = subLen - origPos.
+//
+// Prefix-freedom / No-Desync Invariant (guaranteeing 100% bijection on arbitrary bytes):
+//   - H1 (hdrLen=1) contains ONLY {0xE8, 0xE9}.
+//   - H2 (hdrLen=2) never starts with H1.
+//   - H3 (hdrLen=3) never starts with H1 or H2, and s[1] is never in H1.
+//   - H4 (hdrLen=4) never starts with H1, H2, or H3, s[1] is never in H1, (s[1],s[2]) is never in H2,
+//     and s[2] is never in H1.
+//
+// Consequently, Forward and Inverse parse identical instruction boundaries on every byte slice []byte.
+func matchX86_64Rule(s []byte, rem int) (hdrLen int, streamKind uint8) {
+	if rem < 5 {
+		return 0, x86StreamNone
+	}
+	b0 := s[0]
+	if b0 == 0xE8 || b0 == 0xE9 {
+		return 1, x86StreamBranch
+	}
+	if rem < 6 {
+		return 0, x86StreamNone
+	}
+	b1 := s[1]
+	if b0 == 0x0F && (b1&0xF0) == 0x80 {
+		return 2, x86StreamBranch
+	}
+	if b0 == 0xFF && (b1 == 0x15 || b1 == 0x25) {
+		return 2, x86StreamRIP
+	}
+	switch b0 {
+	case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x38, 0x39, 0x3A, 0x3B, 0x01, 0x03, 0x29, 0x2B, 0x84, 0x85:
+		if (b1 & 0xC7) == 0x05 {
+			return 2, x86StreamRIP
+		}
+		if (b1&0xC0) == 0x80 && (b1&0x07) != 0x04 {
+			switch b0 {
+			case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x39, 0x3B, 0x85:
+				return 2, x86StreamDisp
+			}
+		}
+	case 0xC7:
+		if (b1 & 0xF8) == 0xC0 {
+			return 2, x86StreamDisp
+		}
+	case 0x81:
+		if (b1 & 0xC0) == 0xC0 {
+			return 2, x86StreamDisp
+		}
+	}
+
+	if rem < 7 || b1 == 0xE8 || b1 == 0xE9 {
+		return 0, x86StreamNone
+	}
+	b2 := s[2]
+	if (b0 & 0xF0) == 0x40 {
+		switch b1 {
+		case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x38, 0x39, 0x3A, 0x3B, 0x01, 0x03, 0x29, 0x2B, 0x63, 0x84, 0x85:
+			if (b2 & 0xC7) == 0x05 {
+				return 3, x86StreamRIP
+			}
+			if (b2&0xC0) == 0x80 && (b2&0x07) != 0x04 {
+				switch b1 {
+				case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x39, 0x3B, 0x63, 0x85:
+					return 3, x86StreamDisp
+				}
+			}
+			// H4: REX + MOV/LEA/CMP + ModRM([SIB + disp32]) + SIB(0x24 = [rsp/r12 + disp32])
+			if rem >= 8 && (b2&0xC7) == 0x84 {
+				switch b1 {
+				case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x39, 0x3B:
+					if s[3] == 0x24 {
+						return 4, x86StreamDisp
+					}
+				}
+			}
+		case 0xC7:
+			if (b0&0xF8) == 0x48 && (b2&0xF8) == 0xC0 {
+				return 3, x86StreamDisp
+			}
+		case 0x81:
+			if (b0&0xF8) == 0x48 && (b2&0xC0) == 0xC0 {
+				return 3, x86StreamDisp
+			}
+		}
+		return 0, x86StreamNone
+	}
+	if (b1&0xC7) == 0x84 && b2 == 0x24 {
+		switch b0 {
+		case 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0x39, 0x3B:
+			return 3, x86StreamDisp
+		}
+	}
+	if b0 == 0x0F {
+		switch b1 {
+		case 0x10, 0x11, 0x28, 0x29, 0x2E, 0x2F, 0xB6, 0xB7, 0xBE, 0xBF:
+			if (b2 & 0xC7) == 0x05 {
+				return 3, x86StreamRIP
+			}
+		}
+	}
+	return 0, x86StreamNone
+}
+
+var x86LeadByte = [256]bool{
+	0x01: true, 0x03: true, 0x0F: true,
+	0x29: true, 0x2B: true,
+	0x38: true, 0x39: true, 0x3A: true, 0x3B: true,
+	0x40: true, 0x41: true, 0x42: true, 0x43: true, 0x44: true, 0x45: true, 0x46: true, 0x47: true,
+	0x48: true, 0x49: true, 0x4A: true, 0x4B: true, 0x4C: true, 0x4D: true, 0x4E: true, 0x4F: true,
+	0x81: true, 0x84: true, 0x85: true,
+	0x88: true, 0x89: true, 0x8A: true, 0x8B: true, 0x8D: true,
+	0xC7: true, 0xE8: true, 0xE9: true, 0xFF: true,
+}
+
+type x86SplitScratch struct {
+	buf    [x86SplitSubWin]byte
+	branch []uint32
+	rip    []uint32
+	disp   []uint32
+	tags   []uint32
+}
+
+var x86ScratchPool = sync.Pool{
+	New: func() any {
+		return &x86SplitScratch{
+			branch: make([]uint32, 0, 8192),
+			rip:    make([]uint32, 0, 8192),
+			disp:   make([]uint32, 0, 8192),
+			tags:   make([]uint32, 0, 16384),
+		}
+	},
+}
+
+func filterX86_64SubForward(sub []byte, baseFileOff int, wBytes int32, sc *x86SplitScratch) {
+	m := len(sub)
+	skel := sc.buf[:m]
+	sLen := 0
+	br := sc.branch[:0]
+	rp := sc.rip[:0]
+	dp := sc.disp[:0]
+
+	pos := 0
+	fastLim := m - 4
+	for pos < fastLim {
+		runStart := pos
+		for pos < fastLim && !x86LeadByte[sub[pos]] {
+			pos++
+		}
+		if pos > runStart {
+			sLen += copy(skel[sLen:], sub[runStart:pos])
+			if pos >= fastLim {
+				break
+			}
+		}
+		hl, kind := matchX86_64Rule(sub[pos:], m-pos)
+		if hl == 0 {
+			skel[sLen] = sub[pos]
+			sLen++
+			pos++
+			continue
+		}
+		sLen += copy(skel[sLen:], sub[pos:pos+hl])
+		v := binary.LittleEndian.Uint32(sub[pos+hl:])
+		switch kind {
+		case x86StreamBranch:
+			pc := int32(baseFileOff + pos + hl + 4)
+			if uint64(pc) < uint64(wBytes) {
+				v = uint32(permuteForward(int32(v), pc, wBytes))
+			}
+			br = append(br, v)
+		case x86StreamRIP:
+			pc := int32(baseFileOff + pos + hl + 4)
+			if uint64(pc) < uint64(wBytes) {
+				v = uint32(permuteForward(int32(v), pc, wBytes))
+			}
+			rp = append(rp, v)
+		default:
+			dp = append(dp, v)
+		}
+		pos += hl + 4
+	}
+	if pos < m {
+		sLen += copy(skel[sLen:], sub[pos:m])
+	}
+	sc.branch = br
+	sc.rip = rp
+	sc.disp = dp
+
+	copy(sub, skel[:sLen])
+	outPos := sLen
+	for _, v := range br {
+		binary.LittleEndian.PutUint32(sub[outPos:], v)
+		outPos += 4
+	}
+	for _, v := range rp {
+		binary.LittleEndian.PutUint32(sub[outPos:], v)
+		outPos += 4
+	}
+	for _, v := range dp {
+		binary.LittleEndian.PutUint32(sub[outPos:], v)
+		outPos += 4
+	}
+}
+
+func filterX86_64SplitForward(seg []byte, spanFileStart int, wBytes int32) {
+	nSub := (len(seg) + x86SplitSubWin - 1) / x86SplitSubWin
+	if nSub <= 1 {
+		if nSub == 1 {
+			sc := x86ScratchPool.Get().(*x86SplitScratch)
+			filterX86_64SubForward(seg, spanFileStart, wBytes, sc)
+			x86ScratchPool.Put(sc)
+		}
+		return
+	}
+	nW := 1
+	if nSub >= 4 {
+		nW = min(min(runtime.GOMAXPROCS(0), 8), nSub)
+	}
+	if nW <= 1 {
+		sc := x86ScratchPool.Get().(*x86SplitScratch)
+		for subOff := 0; subOff < len(seg); subOff += x86SplitSubWin {
+			sub := seg[subOff:min(len(seg), subOff+x86SplitSubWin)]
+			filterX86_64SubForward(sub, spanFileStart+subOff, wBytes, sc)
+		}
+		x86ScratchPool.Put(sc)
+		return
+	}
+	var nextIdx atomic.Int64
+	work := func() {
+		sc := x86ScratchPool.Get().(*x86SplitScratch)
+		defer x86ScratchPool.Put(sc)
+		for {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= nSub {
+				return
+			}
+			subOff := idx * x86SplitSubWin
+			sub := seg[subOff:min(len(seg), subOff+x86SplitSubWin)]
+			filterX86_64SubForward(sub, spanFileStart+subOff, wBytes, sc)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(nW - 1)
+	for range nW - 1 {
+		go func() {
+			defer wg.Done()
+			work()
+		}()
+	}
+	work()
+	wg.Wait()
+}
+
+func filterX86_64SubInverse(sub []byte, baseFileOff int, wBytes int32, sc *x86SplitScratch) {
+	m := len(sub)
+	copy(sc.buf[:m], sub)
+	src := sc.buf[:m]
+
+	// Pass 1: walk skeleton once, skipping non-lead runs and recording post-header skeleton offsets.
+	tags := sc.tags[:0]
+	sPos, origPos := 0, 0
+	kBr, kRip := 0, 0
+	fastLim := m - 4
+	for origPos < fastLim {
+		for origPos < fastLim && !x86LeadByte[src[sPos]] {
+			sPos++
+			origPos++
+		}
+		if origPos >= fastLim {
+			break
+		}
+		hl, kind := matchX86_64Rule(src[sPos:], m-origPos)
+		if hl == 0 {
+			sPos++
+			origPos++
+			continue
+		}
+		sPos += hl
+		origPos += hl + 4
+		tags = append(tags, (uint32(sPos)<<2)|uint32(kind))
+		if kind == x86StreamBranch {
+			kBr++
+		} else if kind == x86StreamRIP {
+			kRip++
+		}
+	}
+	sPos += m - origPos
+	sc.tags = tags
+
+	brBase := sPos
+	ripBase := brBase + 4*kBr
+	dispBase := ripBase + 4*kRip
+
+	// Pass 2: replay recorded tags with bulk memmove slices + 4-byte operand interleaving.
+	prevSPos, wPos := 0, 0
+	iBr, iRip, iDisp := 0, 0, 0
+	for _, tag := range tags {
+		sEnd := int(tag >> 2)
+		kind := uint8(tag & 3)
+		wPos += copy(sub[wPos:], src[prevSPos:sEnd])
+		prevSPos = sEnd
+		var v uint32
+		switch kind {
+		case x86StreamBranch:
+			v = binary.LittleEndian.Uint32(src[brBase+iBr*4:])
+			iBr++
+			pc := int32(baseFileOff + wPos + 4)
+			if uint64(pc) < uint64(wBytes) {
+				v = uint32(permuteInverse(int32(v), pc, wBytes))
+			}
+		case x86StreamRIP:
+			v = binary.LittleEndian.Uint32(src[ripBase+iRip*4:])
+			iRip++
+			pc := int32(baseFileOff + wPos + 4)
+			if uint64(pc) < uint64(wBytes) {
+				v = uint32(permuteInverse(int32(v), pc, wBytes))
+			}
+		default:
+			v = binary.LittleEndian.Uint32(src[dispBase+iDisp*4:])
+			iDisp++
+		}
+		binary.LittleEndian.PutUint32(sub[wPos:], v)
+		wPos += 4
+	}
+	if prevSPos < sPos {
+		copy(sub[wPos:], src[prevSPos:sPos])
+	}
+}
+
+func filterX86_64SplitInverse(seg []byte, spanFileStart int, wBytes int32) {
+	nSub := (len(seg) + x86SplitSubWin - 1) / x86SplitSubWin
+	if nSub <= 1 {
+		if nSub == 1 {
+			sc := x86ScratchPool.Get().(*x86SplitScratch)
+			filterX86_64SubInverse(seg, spanFileStart, wBytes, sc)
+			x86ScratchPool.Put(sc)
+		}
+		return
+	}
+	nW := 1
+	if nSub >= 4 {
+		nW = min(min(runtime.GOMAXPROCS(0), 8), nSub)
+	}
+	if nW <= 1 {
+		sc := x86ScratchPool.Get().(*x86SplitScratch)
+		for subOff := 0; subOff < len(seg); subOff += x86SplitSubWin {
+			sub := seg[subOff:min(len(seg), subOff+x86SplitSubWin)]
+			filterX86_64SubInverse(sub, spanFileStart+subOff, wBytes, sc)
+		}
+		x86ScratchPool.Put(sc)
+		return
+	}
+	var nextIdx atomic.Int64
+	work := func() {
+		sc := x86ScratchPool.Get().(*x86SplitScratch)
+		defer x86ScratchPool.Put(sc)
+		for {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= nSub {
+				return
+			}
+			subOff := idx * x86SplitSubWin
+			sub := seg[subOff:min(len(seg), subOff+x86SplitSubWin)]
+			filterX86_64SubInverse(sub, spanFileStart+subOff, wBytes, sc)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(nW - 1)
+	for range nW - 1 {
+		go func() {
+			defer wg.Done()
+			work()
+		}()
+	}
+	work()
+	wg.Wait()
 }
 
 func filterARM64Forward(seg []byte, start int, totalPages int32) {
@@ -578,18 +995,22 @@ func filterARM64Inverse(seg []byte, start int, totalPages int32) {
 	}
 }
 
-// FilterForward transforms PC-relative calls/jumps/pages to absolute offsets in-place with zero size change.
+// FilterForward transforms PC-relative calls/jumps/pages/displacements in-place with zero size change.
 func FilterForward(buf []byte, spans []CodeSpan) {
 	totalPages := int32(min(((uint64(len(buf))+4095)>>12)+16384, 1<<19))
+	wBytes64 := int32(min(uint64(len(buf))+(16<<20), 1<<30))
 	for _, sp := range spans {
 		start := int(sp.Offset)
 		end := start + int(sp.Size)
 		if start < 0 || end > len(buf) || end <= start {
 			continue
 		}
-		if sp.Arch == ArchARM64 {
+		switch sp.Arch {
+		case ArchARM64:
 			filterARM64Forward(buf[start:end], start, totalPages)
-		} else if sp.Arch == ArchX86 {
+		case ArchX86_64:
+			filterX86_64SplitForward(buf[start:end], start, wBytes64)
+		case ArchX86:
 			seg := buf[start:end]
 			n := len(seg)
 			wBytes := int32(min(uint64(n), 1<<24))
@@ -630,6 +1051,7 @@ func FilterForward(buf []byte, spans []CodeSpan) {
 // FilterInverse restores the exact original bytes modified by FilterForward.
 func FilterInverse(buf []byte, spans []CodeSpan) {
 	totalPages := int32(min(((uint64(len(buf))+4095)>>12)+16384, 1<<19))
+	wBytes64 := int32(min(uint64(len(buf))+(16<<20), 1<<30))
 	for idx := len(spans) - 1; idx >= 0; idx-- {
 		sp := spans[idx]
 		start := int(sp.Offset)
@@ -637,9 +1059,12 @@ func FilterInverse(buf []byte, spans []CodeSpan) {
 		if start < 0 || end > len(buf) || end <= start {
 			continue
 		}
-		if sp.Arch == ArchARM64 {
+		switch sp.Arch {
+		case ArchARM64:
 			filterARM64Inverse(buf[start:end], start, totalPages)
-		} else if sp.Arch == ArchX86 {
+		case ArchX86_64:
+			filterX86_64SplitInverse(buf[start:end], start, wBytes64)
+		case ArchX86:
 			seg := buf[start:end]
 			n := len(seg)
 			wBytes := int32(min(uint64(n), 1<<24))
