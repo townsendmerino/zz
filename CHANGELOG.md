@@ -4,6 +4,21 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.8] - 2026-12-30
+
+Compression ratio and throughput release candidate adding structured column/2D spatial delta filters, a 64-bit `x86-64` instruction/operand stream splitter, and batched `os.Root` small-file I/O (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.7` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Added & Improved
+- **Structured Column & 2D MED Spatial Delta Pre-Filters (`internal/delta`, `zz.go`, `stream.go`, `archive.go`, `docs/FORMAT.md`):**
+  - Extended `deltaSpec` while keeping legacy `{1, 2, 3, 4, 8}` 1-byte `KindByteDelta` wire codes bit-for-bit compatible: added `KindCol32` (`0xA0..0xAE`, 4-byte `uint32` column transpose + per-column 32-bit ZigZag delta for `8..64 B` scientific/numeric record tables), `Kind2D8` / `Kind2D16` (`0x91`/`0x92`, LOCO-I MED 2D spatial predictor with active-gradient row-width probing for 8/16-bit rasters), `KindWord16Delta` (`0x82`), and `KindShuffle` (`0x41..0x7F`).
+  - Added `>= 64 KiB` binary-file block-boundary snapping in solid archives and a `64 KiB` aligned Quick/LZ1 trial gate that competes against cross-block `FarIndex` windows (saving `-1.68 MB` at `-1`, `-0.56 MB` at `-2` — beating `7z -mx=9` on Silesia at `25.5×` speed — and `-1.44 MB` at `-3` with zero container/dedup regressions).
+- **64-Bit `x86-64` Instruction & Displacement Stream Splitter (`ArchX86_64 = 3`, `internal/exe`, `docs/FORMAT.md`):**
+  - Added a `256 KiB` L2-resident sub-windowed zero-expansion bijective splitter for 64-bit `x86-64` binaries (`EM_X86_64`, `IMAGE_FILE_MACHINE_AMD64`, `CPU_TYPE_X86_64`), separating instruction skeletons from PC-relative `CALL`/`JMP`/`0F 8x Jcc` targets, `[RIP + disp32]` / `FF 15/25` data targets, and 32-bit `[reg + disp32]` / `[rsp + disp32]` / `imm32` operands while keeping `ArchARM64 = 1` and 32-bit `i386` `ArchX86 = 2` untouched (`-5.97` to `-6.43 MB` on `294 MB` of Linux `x86-64` ELF binaries across `-1`/`-2`/`-3`).
+  - Accelerated forward and inverse filtering via an exhaustively verified `x86LeadByte[256]` run-skipping lookup table, single-walk Pass-2 tag replay, and multi-subwindow parallelism on `>= 1 MiB` spans.
+- **Small-File `os.Root` Handle Batching & `LevelDefault` (`-2`) Throughput (`archive.go`, `archive_segmented.go`, `internal/lz/optimal.go`):**
+  - Added per-worker cached subdirectory `*os.Root` cursors (`rootDirCursor`) with 32-file path-sorted batching, open-fd `fchmod`, and a fresh-ASCII empty-destination direct write path (`zz x` on `12,064` Go stdlib source files speeds up **3.5× on Linux** to `808 MB/s` and **5.1×–6.5× on macOS APFS** while preserving rollback tracking and `.zz-new-*` atomic staging on non-empty or Unicode trees).
+  - Made `FarIndex` construction lazy (`sync.Once`) and refactored `findSequencesGuided` (`-2`) to an L2/L3-resident `2 MiB` 8-way `bucket4` with 1-step lazy lookahead and 2/4-byte-aligned match skipping (**+10%–29% faster `-2` compression** and up to `-239 MiB` lower `-2` Peak RSS).
+
 ## [v1.0.0-rc.7] - 2026-12-29
 
 December 2026 correctness review remediation release candidate hardening crash-safe atomic extraction, `WithZipOpen` (`-z`) memory-cap backoff, layout-independent `PackFiles` ordering, directory `umask` / mode `0000` / special-bit fidelity, and non-portable path handling (**100% wire-compatible** with all `v0.1.0`–`v1.0.0-rc.6` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
