@@ -1,7 +1,7 @@
 // Segmented 64-bit multi-file archiving (ZARC\x00\x02 archFlagSegmented):
 //   - Bounded 64 MiB solid multi-file segments preserving global content-similarity grouping
-//   - 16 MiB-batched multi-core streaming for arbitrarily large (> 4 GiB) single files
-//   - 0-byte whole-file duplicate sharing (SHA-256-128 + CRC-32C + 64-bit size)
+//   - 64 MiB-batched multi-core streaming for arbitrarily large (> 4 GiB) single files
+//   - 0-byte whole-file duplicate sharing (SHA-256 + CRC-32C + 64-bit size)
 //   - O(1) header-only ListArchive, bounded-RAM VerifyArchive, and seek-accelerated path filtering
 package zz
 
@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -42,7 +43,7 @@ const (
 	segKindStream uint8 = 2
 
 	defaultSolidSegmentBytes = 64 << 20
-	defaultStreamChunkBytes  = 16 << 20
+	defaultStreamChunkBytes  = 64 << 20
 	defaultSingleSolidMax    = 256 << 20
 	maxFilesPerSolidSegment  = 16384
 	segScanScratchSize       = 128 << 10
@@ -117,9 +118,11 @@ func segmentedBudgets(cfg config) (segTarget uint64, streamChunkBytes int, err e
 		return 0, 0, ErrLimitExceeded
 	}
 	if cfg.maxMemory >= 4*int64(minBlockSize) {
-		// Preserve exact existing 512 KiB..64 MiB/16 MiB thresholds for all normal memory budgets (>= 256 KiB).
-		st := min(int64(defaultSolidSegmentBytes), cfg.maxMemory/4)
-		sc := int(min(int64(defaultStreamChunkBytes), cfg.maxMemory/4))
+		// Preserve exact existing 512 KiB..16 MiB thresholds for budgets <= 64 MiB while scaling
+		// stream chunks up to 64 MiB (32 x 2 MiB blocks) on larger budgets for full multi-core saturation.
+		safeQuarter := int64(min(uint64(cfg.maxMemory/4), maxSafeAllocUint64()/4))
+		st := min(int64(defaultSolidSegmentBytes), safeQuarter)
+		sc := int(min(int64(defaultStreamChunkBytes), safeQuarter))
 		return uint64(st), sc, nil
 	}
 	// For tiny custom memory caps (8 KiB .. <256 KiB), size chunks strictly below maxMemory/2
@@ -128,7 +131,7 @@ func segmentedBudgets(cfg config) (segTarget uint64, streamChunkBytes int, err e
 	return uint64(sc), int(sc), nil
 }
 
-func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes uint64, availBeforeSeg int64, cfg config) error {
+func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes uint64, availBeforeSeg int64, cfg config, ownSegFiles bool) error {
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
 	fitsBudget := func(avail int64) bool {
 		sLen := segBuf.Len()
@@ -140,7 +143,7 @@ func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes 
 
 	if !cfg.openZips {
 		segBuf.Reset()
-		if err := packArchiveToWriter(segBuf, segFiles, cfg, false); err != nil {
+		if err := packArchiveToWriter(segBuf, segFiles, cfg, ownSegFiles); err != nil {
 			if errors.Is(err, errNeedsSegmented) {
 				return ErrLimitExceeded
 			}
@@ -188,7 +191,7 @@ func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes 
 	closedCfg := cfg
 	closedCfg.openZips = false
 	closedCfg.zipBudgetCap = 0
-	if pErr := packArchiveToWriter(segBuf, segFiles, closedCfg, false); pErr != nil {
+	if pErr := packArchiveToWriter(segBuf, segFiles, closedCfg, ownSegFiles); pErr != nil {
 		if errors.Is(pErr, errNeedsSegmented) {
 			return ErrLimitExceeded
 		}
@@ -209,6 +212,12 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 		return err
 	}
 	entries := make([]segPlanEntry, len(files))
+	sizeCount := make(map[uint64]uint32, len(files))
+	for i := range files {
+		if !files[i].Mode.IsDir() && len(files[i].Data) > 0 {
+			sizeCount[uint64(len(files[i].Data))]++
+		}
+	}
 	var totalAllBytes uint64
 	for i := range files {
 		cp, sErr := sanitizeCallerRelPath(files[i].Path)
@@ -230,17 +239,22 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 			data := files[i].Data
 			sz := uint64(len(data))
 			totalAllBytes = satAddU64(totalAllBytes, sz)
+			var digest [32]byte
+			if sz > 0 && sizeCount[sz] > 1 {
+				digest = sha256.Sum256(data)
+			}
 			entries[i] = segPlanEntry{
 				path:    cp,
 				mode:    files[i].Mode,
 				modTime: files[i].ModTime.UTC().Truncate(time.Second),
 				size:    sz,
 				crc:     checksum32(data),
-				sha256:  sha256.Sum256(data),
+				sha256:  digest,
 				class:   classifyFileHead(data[:min(len(data), 4096)], sz, segTarget, cfg.openZips),
 			}
 		}
 	}
+	sizeCount = nil
 
 	cleanRel := make([]string, len(entries))
 	isDirFlags := make([]bool, len(entries))
@@ -356,7 +370,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 					ModTime: e.modTime,
 				}
 			}
-			if err := packSolidSegmentBounded(&segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg); err != nil {
+			if err := packSolidSegmentBounded(&segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, false); err != nil {
 				return err
 			}
 			if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
@@ -657,7 +671,16 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 	}
 
 	// Step 1: Stream-hash all regular files in parallel via pooled 128 KiB buffers (0 retained file bytes).
+	// Only compute SHA-256 for files whose byte size appears more than once in the tree; unique-sized files
+	// cannot match any other entry's segDupKey{size, crc, sha256}, while CRC-32C + full byte-count verification
+	// still runs on every file.
 	if fileCount > 0 {
+		sizeCount := make(map[uint64]uint32, fileCount)
+		for i := range fileCount {
+			if sz := entries[i].size; sz > 0 {
+				sizeCount[sz]++
+			}
+		}
 		var nextBatch atomic.Int64
 		const scanBatch = 32
 		var scanErr error
@@ -713,7 +736,11 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 							})
 							return
 						}
-						h256 := sha256.New()
+						needSHA := sizeCount[e.size] > 1
+						var h256 hash.Hash
+						if needSHA {
+							h256 = sha256.New()
+						}
 						var crc uint32
 						var readN uint64
 						headWant := int(min(e.size, uint64(len(scratch))))
@@ -732,7 +759,9 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 						headSlice := scratch[:nHead]
 						e.class = classifyFileHead(headSlice, e.size, segTarget, cfg.openZips)
 						readN += uint64(nHead)
-						_, _ = h256.Write(headSlice)
+						if needSHA {
+							_, _ = h256.Write(headSlice)
+						}
 						crc = crc32.Update(crc, crcTable, headSlice)
 
 						for {
@@ -752,7 +781,9 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 									})
 									return
 								}
-								_, _ = h256.Write(chunk)
+								if needSHA {
+									_, _ = h256.Write(chunk)
+								}
 								crc = crc32.Update(crc, crcTable, chunk)
 							}
 							if rErr == io.EOF {
@@ -772,12 +803,15 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 							return
 						}
 						e.crc = crc
-						copy(e.sha256[:], h256.Sum(nil))
+						if needSHA {
+							copy(e.sha256[:], h256.Sum(nil))
+						}
 					}
 				}
 			}()
 		}
 		wg.Wait()
+		sizeCount = nil
 		if scanErr != nil {
 			return scanErr
 		}
@@ -1265,7 +1299,7 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 		return readErr
 	}
 
-	if err := packSolidSegmentBounded(segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg); err != nil {
+	if err := packSolidSegmentBounded(segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, true); err != nil {
 		return err
 	}
 	segFiles = nil

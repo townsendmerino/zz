@@ -808,3 +808,120 @@ func TestStaticANSRoundTripDeterminismAndRejections(t *testing.T) {
 		}
 	}
 }
+
+func TestSegmentedLargeStreamChunkDeterminism(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 70 MiB segmented stream test in -short mode")
+	}
+	srcDir := t.TempDir()
+	tile := makeSyntheticELF64X86_64(1 << 20)
+	bigBin := bytes.Repeat(tile, 70) // 70 MiB > 64 MiB segTarget -> segKindStream with 64 MiB + 6 MiB chunks
+	binPath := filepath.Join(srcDir, "large_elf.bin")
+	if err := os.WriteFile(binPath, bigBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "small.go"), makeSyntheticText(32<<10), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var b1, b8 bytes.Buffer
+	if err := zz.PackDir(&b1, srcDir, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithMaxMemory(512<<20), zz.WithWorkers(1)); err != nil {
+		t.Fatalf("PackDir w=1: %v", err)
+	}
+	if err := zz.PackDir(&b8, srcDir, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithMaxMemory(512<<20), zz.WithWorkers(8)); err != nil {
+		t.Fatalf("PackDir w=8: %v", err)
+	}
+	if !bytes.Equal(b1.Bytes(), b8.Bytes()) {
+		t.Fatalf("64 MiB segKindStream PackDir w=1 (%d B) != w=8 (%d B)", b1.Len(), b8.Len())
+	}
+	if cnt, _, err := zz.VerifyArchive(bytes.NewReader(b8.Bytes()), zz.WithMaxMemory(512<<20), zz.WithWorkers(8)); err != nil || cnt != 2 {
+		t.Fatalf("VerifyArchive: cnt=%d err=%v", cnt, err)
+	}
+	outDir := t.TempDir()
+	if err := zz.UnpackDir(bytes.NewReader(b8.Bytes()), outDir, zz.WithMaxMemory(512<<20), zz.WithWorkers(8)); err != nil {
+		t.Fatalf("UnpackDir: %v", err)
+	}
+	gotBin, err := os.ReadFile(filepath.Join(outDir, "large_elf.bin"))
+	if err != nil || !bytes.Equal(gotBin, bigBin) {
+		t.Fatalf("extracted large_elf.bin mismatch: err=%v len=%d", err, len(gotBin))
+	}
+}
+
+func TestSegmentedDedupAndInPlaceEXEFilter(t *testing.T) {
+	// Force segmented packing via an 8 MiB memory budget with ~6 MiB of total files:
+	// - two unique-sized ELF binaries (exercises unique-size SHA-256 skip + in-place ownSegFiles EXE filter)
+	// - two identical 1 MiB ELF binaries (exercises clone deduplication when sizeCount[sz] > 1)
+	// - two equal-sized but distinct 1 MiB ELF binaries (exercises SHA-256 non-collision when sizeCount[sz] > 1)
+	exeUniqueA := makeSyntheticELF64X86_64(1100 << 10)
+	exeUniqueB := makeSyntheticELF64X86_64(1300 << 10)
+	exeDup := makeSyntheticELF64X86_64(1024 << 10)
+	exeSameSizeDiffA := makeSyntheticELF64X86_64(900 << 10)
+	exeSameSizeDiffB := append([]byte(nil), exeSameSizeDiffA...)
+	exeSameSizeDiffB[len(exeSameSizeDiffB)/2] ^= 0x5a
+
+	files := []zz.File{
+		{Path: "bin/unique_a", Data: append([]byte(nil), exeUniqueA...), Mode: 0755},
+		{Path: "bin/unique_b", Data: append([]byte(nil), exeUniqueB...), Mode: 0755},
+		{Path: "bin/dup_1", Data: append([]byte(nil), exeDup...), Mode: 0755},
+		{Path: "bin/dup_2", Data: append([]byte(nil), exeDup...), Mode: 0755},
+		{Path: "bin/samesize_a", Data: append([]byte(nil), exeSameSizeDiffA...), Mode: 0755},
+		{Path: "bin/samesize_b", Data: append([]byte(nil), exeSameSizeDiffB...), Mode: 0755},
+	}
+	callerCopy := make([][]byte, len(files))
+	for i := range files {
+		callerCopy[i] = append([]byte(nil), files[i].Data...)
+	}
+
+	srcDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(srcDir, filepath.FromSlash(f.Path)), f.Data, f.Mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opts := []zz.Option{zz.WithMaxMemory(8 << 20), zz.WithWorkers(4), zz.WithStaticANS(true)}
+	var dirBuf, filesBuf bytes.Buffer
+	if err := zz.PackDir(&dirBuf, srcDir, opts...); err != nil {
+		t.Fatalf("PackDir segmented: %v", err)
+	}
+	if err := zz.PackFiles(&filesBuf, files, opts...); err != nil {
+		t.Fatalf("PackFiles segmented: %v", err)
+	}
+	// Caller-owned PackFiles buffers must never be mutated in place by EXE pre-filtering.
+	for i := range files {
+		if !bytes.Equal(files[i].Data, callerCopy[i]) {
+			t.Fatalf("PackFiles mutated caller buffer %s in place", files[i].Path)
+		}
+	}
+
+	for name, raw := range map[string][]byte{"PackDir": dirBuf.Bytes(), "PackFiles": filesBuf.Bytes()} {
+		if len(raw) < 7 || !bytes.HasPrefix(raw, []byte("ZARC\x00\x02")) || raw[6]&1 == 0 {
+			t.Fatalf("%s did not produce segmented ZARC container", name)
+		}
+		outDir := t.TempDir()
+		if err := zz.UnpackDir(bytes.NewReader(raw), outDir, zz.WithMaxMemory(8<<20), zz.WithWorkers(4)); err != nil {
+			t.Fatalf("%s UnpackDir: %v", name, err)
+		}
+		for i, want := range files {
+			got, err := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(want.Path)))
+			if err != nil || !bytes.Equal(got, callerCopy[i]) {
+				t.Fatalf("%s entry %s mismatch: err=%v len=%d", name, want.Path, err, len(got))
+			}
+		}
+	}
+
+	// Verify clone deduplication actually fired for dup_2: adding a 3rd identical copy adds only ~tens of bytes.
+	if err := os.WriteFile(filepath.Join(srcDir, "bin", "dup_3"), exeDup, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var dirBuf3 bytes.Buffer
+	if err := zz.PackDir(&dirBuf3, srcDir, opts...); err != nil {
+		t.Fatalf("PackDir segmented with 3rd dup: %v", err)
+	}
+	if delta := dirBuf3.Len() - dirBuf.Len(); delta > 256 {
+		t.Fatalf("clone deduplication did not fire: 3rd identical 1 MiB file added %d compressed bytes", delta)
+	}
+}

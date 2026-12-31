@@ -9,7 +9,7 @@
 Every `v1.x` release upholds five invariants:
 
 1. **Backward-Compatible Wire Formats (`ZFRM\x00\x02` & `ZARC\x00\x02`):**
-   All valid streams and archives produced by `v1.0` will continue to decode bit-for-bit across `v1.x`, enforced in CI by pinned golden fixtures ([`golden_test.go`](../golden_test.go)). Reserved format extension points (`frameFlags`, primary codec IDs `4..7`, and block `flags` bit `0x80` in [`docs/FORMAT.md`](FORMAT.md)) fail closed with `zz.ErrCorrupt` on older decoders rather than silently misdecoding.
+   All valid streams and archives produced by `v1.0` will continue to decode bit-for-bit across `v1.x`, enforced in CI by pinned golden fixtures ([`golden_test.go`](../golden_test.go)). Reserved format extension points (`frameFlags`, primary codec IDs `5..7`, archive lane ID `7`, and block `flags` bit `0x80` in [`docs/FORMAT.md`](FORMAT.md)) fail closed with `zz.ErrCorrupt` on older decoders rather than silently misdecoding.
 2. **Go `1.x` Package API Compatibility:**
    Exported types, functions, and options in `package zz` follow semantic versioning compatibility across all `v1.x` releases.
 3. **Zero External Dependencies & `CGO_ENABLED=0`:**
@@ -23,14 +23,14 @@ Every `v1.x` release upholds five invariants:
 
 ## 2. Candidate Built-In Content Lanes (`v1.1+`)
 
-Universal portability is a core strength of `.zz`: any standard `zz` CLI binary or `zz.Decompress` call should be able to unpack standard `.zz` files without hunting down external codec packages. New general-purpose content lanes are therefore planned as **built-in, pure-Go lanes** using the reserved primary codec slots (`4..7`) and pre-filter flags in [`docs/FORMAT.md`](FORMAT.md):
+Universal portability is a core strength of `.zz`: any standard `zz` CLI binary or `zz.Decompress` call should be able to unpack standard `.zz` files without hunting down external codec packages. New general-purpose content lanes are therefore planned as **built-in, pure-Go lanes** using the reserved primary codec slots (`5..7`) and pre-filter flags in [`docs/FORMAT.md`](FORMAT.md):
 
 - **IEEE-754 Numeric, Columnar & Time-Series Lane:**
-  Bit-exact integer/XOR pre-filtering (`Gorilla` / `Chimp`-style leading/trailing-zero XOR coding paired with monotonic delta-of-delta) for `float32`/`float64` arrays and 64-bit timestamp columns common in telemetry, scientific datasets, financial ticks, and columnar buffers—operating strictly on raw IEEE-754 integer bit patterns so cross-ISA determinism holds without floating-point drift.
-- **Uncompressed Raster & PCM Audio Pre-Filters:**
-  Bijective 2D spatial predictors (`Sub` / `Up` / `Paeth` + channel decorrelation) for raw uncompressed textures and images (`.bmp`, `.tga`, raw game/UI asset bundles) and 16/24-bit multi-channel PCM audio delta coding.
+  Bit-exact integer/XOR pre-filtering (`Gorilla` / `Chimp`-style leading/trailing-zero XOR coding paired with monotonic delta-of-delta) for `float32`/`float64` arrays and 64-bit timestamp columns common in telemetry, scientific datasets, financial ticks, and columnar buffers—operating strictly on raw IEEE-754 integer bit patterns so cross-ISA determinism holds without floating-point drift (complementing `v1.0`'s fixed-stride `KindCol32` and `KindShuffle` filters).
+- **Multi-Channel Raster & PCM Audio Pre-Filters:**
+  Channel decorrelation (`YCoCg-R` / `Sub+Paeth`) for multi-channel RGBA/RGB uncompressed textures (`.bmp`, `.tga`, raw UI/game asset bundles) and 16/24-bit multi-channel PCM audio delta coding (building on `v1.0`'s 8/16-bit LOCO-I MED `Kind2D8`/`Kind2D16` predictors).
 - **`riscv64` Machine-Code Branch Filter:**
-  Extending `exeSpans` (`arch=3`) with bijective RISC-V PC-relative branch/jump (`JAL` / `AUIPC`) target conversion alongside the existing `arm64` (`arch=1`) and `x86-64` (`arch=2`) filters in [`internal/exe`](../internal/exe/exe.go).
+  Extending `exeSpans` (`arch=4`) with bijective RISC-V PC-relative branch/jump (`JAL` / `AUIPC`) target conversion alongside the existing `arm64` (`arch=1`), 32-bit `x86` (`arch=2`), and 64-bit `x86-64` (`arch=3`) filters in [`internal/exe`](../internal/exe/exe.go).
 
 ---
 

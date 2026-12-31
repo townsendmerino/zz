@@ -4,7 +4,7 @@
 [![CI](https://github.com/townsendmerino/zz/actions/workflows/ci.yml/badge.svg)](https://github.com/townsendmerino/zz/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-`zz` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) lossless compression library and multi-file archiver. Instead of treating every file as an undifferentiated byte stream, `zz` classifies blocks and archive entries on the fly and routes them across specialized pre-filters and entropy coders—combining high-speed table-Huffman LZ77, context-mixed 16-lane rANS LZ, SA-IS Burrows-Wheeler + LZP + word-dictionary text modeling, bijective ARM64 branch & 64-bit `x86-64` instruction/displacement stream-splitting filters, structured fixed-stride column/byte-transpose & 2D MED spatial delta filters, gear-hash FastCDC deduplication, and bit-exact `.zip` DEFLATE container decomposition.
+`zz` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) lossless compression library and multi-file archiver. Instead of treating every file as an undifferentiated byte stream, `zz` classifies blocks and archive entries on the fly and routes them across specialized pre-filters and entropy coders—combining high-speed table-Huffman LZ77, division-free 4-state/4-alignment static tANS (`StaticANS`), context-mixed 16-lane rANS LZ, SA-IS Burrows-Wheeler + LZP + word-dictionary text modeling, bijective ARM64 branch & 64-bit `x86-64` instruction/displacement stream-splitting filters, structured fixed-stride column/byte-transpose & 2D MED spatial delta filters, gear-hash FastCDC deduplication, and bit-exact `.zip` DEFLATE container decomposition.
 
 ## Table of Contents
 
@@ -79,12 +79,12 @@ GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
 
 | Level / Flag | Default Block | Active Transforms & Entropy Coders | Best For |
 |---|---|---|---|
-| `LevelFast` (`-1`) | `1 MiB` | Bijective ARM64/x86/x86-64 executable filter or structured column/2D/stride ZigZag delta + 2-way 4-byte hash LZ77 (3 repeat offsets) + 4-stream interleaved 11-bit canonical table Huffman | Real-time caching, CI artifacts, fast disk backups (up to **3.0 GB/s** encode / **6.7 GB/s** decode per core in memory) |
-| `LevelDefault` (`-2`) | `2 MiB` | **Text:** Shared `WordDict` + order-6 `LZP` + SA-IS `BWT` + 3-state adaptive rANS runs (with automatic mid-block LZ racing)<br>**Binaries/Structured:** ARM64/x86/x86-64 stream-splitting or verified column/2D/stride delta filter + L2-resident 8-way lazy LZ77 + cross-block 8-byte `FarIndex` + stride-aware `Cdf16` context mixing + 4-state 32-bit rANS | Default general-purpose archiving, source trees, SDK distributions, mixed executable + asset bundles |
+| `LevelFast` (`-1`) | `1 MiB` (`2 MiB` at `--fast-effort 2`) | Bijective ARM64/x86/x86-64 executable filter or structured column/2D/stride ZigZag delta + 2-way 4-byte hash LZ77 (`--fast-effort 2`: 4-way 4B + 2-way 8B + `rep[0..2]` 1-step lazy LZ77, 100% `-1` wire-compatible) + 4-stream interleaved 11-bit canonical table Huffman | Real-time caching, CI artifacts, fast disk backups (up to **4.8 GB/s** encode / **6.7 GB/s** decode per core in memory) |
+| `LevelDefault` (`-2`) | `2 MiB` | **Text:** Shared `WordDict` + order-6 `LZP` + SA-IS `BWT` + 3-state adaptive rANS runs (with automatic mid-block LZ racing)<br>**Binaries/Structured:** ARM64/x86/x86-64 stream-splitting or verified column/2D/stride delta filter + L2-resident 8-way lazy LZ77 + cross-block 8-byte `FarIndex` + stride-aware `Cdf16` context mixing + 4-state 32-bit rANS (or `--static-ans`: division-free 4-state/4-alignment 11-bit static tANS at `2.2×–3.3×` binary speed) | Default general-purpose archiving, source trees, SDK distributions, mixed executable + asset bundles |
 | `LevelBest` (`-3`) | `8 MiB` | Forward-DP optimal LZ parsing (`optLimit=2048`) with `rep[0]` gap-bridging, stratified CSR `FarIndex`, 512 KiB cross-block sliding warmup, and full BWT/LZP vs. LZ racing | Cold storage, release tarballs, maximum ratio while remaining faster than LZMA2/`7zz` |
 | `WithZipOpen` (`-z`) | *(modifier)* | Losslessly cracks nested `.zip`/`.jar`/`.whl`/`.nupkg` RFC-1951 DEFLATE entries into raw payloads + compact hop-rank replay notes so content deduplicates across `.zip` boundaries, then reconstructs **bit-exact** `.zip` bytes on unpack | Go module caches, Java `.jar`/Maven trees, Python wheelhouse bundles |
 
-In multi-file archives (`ZARC\x00\x02`), files are grouped by content affinity (source code -> markup/config -> native binaries -> cracked `.zip` payloads -> general binary) and passed through parallel 2 MiB-sharded gear-hash **FastCDC** deduplication before block compression. Workspaces exceeding `256 MiB` (or `maxMemory / 2`) or containing multi-GiB files automatically use 64-bit segmented `ZARC\x00\x02` (`archFlagSegmented`): whole-file duplicates across worktrees or builds collapse to **`0` payload bytes** (`entryFlagClone`), unique files pack into globally content-sorted `64 MiB` solid sub-archives, and `> 64 MiB` / `> 4 GiB` files stream in `16 MiB` multi-core `ZFRM` windows with seek-accelerated selective extraction. Incompressible high-entropy chunks automatically bypass compression into zero-expansion stored blocks.
+In multi-file archives (`ZARC\x00\x02`), files are grouped by content affinity (source code -> markup/config -> native binaries -> cracked `.zip` payloads -> general binary) and passed through parallel 2 MiB-sharded gear-hash **FastCDC** deduplication before block compression. Workspaces exceeding `256 MiB` (or `maxMemory / 2`) or containing multi-GiB files automatically use 64-bit segmented `ZARC\x00\x02` (`archFlagSegmented`): whole-file duplicates across worktrees or builds collapse to **`0` payload bytes** (`entryFlagClone`), unique files pack into globally content-sorted `64 MiB` solid sub-archives, and `> 64 MiB` / `> 4 GiB` files stream in `64 MiB` (clamped to `maxMemory / 4`) multi-core `ZFRM` windows with seek-accelerated selective extraction. Incompressible high-entropy chunks automatically bypass compression into zero-expansion stored blocks.
 
 ---
 
@@ -195,6 +195,8 @@ http.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(arc
 ### Configuration Options
 
 - `zz.WithLevel(zz.LevelFast | zz.LevelDefault | zz.LevelBest)` — select compression level (default `LevelDefault`).
+- `zz.WithFastEffort(1 | 2)` — select `LevelFast` (`-1`) matchfinder effort (`2` enables `2 MiB` blocks and a deeper 4-way 4B + 2-way 8B + 1-step lazy matchfinder cutting `-1` output size by `9%–15%` with zero wire-format change).
+- `zz.WithStaticANS(true)` — use the fast division-free 4-state/4-alignment 11-bit static tANS binary backend (`codecStaticANS` / `laneStaticANS`) instead of context-mixed 16-lane adaptive rANS at `LevelDefault` (`-2`), trading `~1–3` percentage points on binaries for `2.2×` faster binary encode and `3.3×` faster binary decode.
 - `zz.WithWorkers(n)` — cap concurrent worker goroutines (`<= 0` uses `runtime.NumCPU()`, clamped to `1024`).
 - `zz.WithBlockSize(bytes)` — override uncompressed frame/archive block size (clamped to `[64 KiB, 16 MiB]`).
 - `zz.WithZipOpen(true)` — enable lossless `.zip`/`.jar`/`.whl` DEFLATE decomposition in `PackFiles`/`PackDir`.
@@ -228,6 +230,8 @@ Other commands:
 
 Flags:
   -1, -2, -3              Compression level: Fast (-1), Default (-2), Best (-3)
+  --fast-effort <1|2>     Matchfinder effort at -1 (2 = deeper 100% v1.0 wire-compatible quick)
+  --static-ans            Use fast block-static 4-state/4-alignment tANS binary backend at -2
   -z, --open-zips         Losslessly decompose .zip/.jar/.whl DEFLATE entries for dedup
   --strict-paths          Fail instead of skipping non-portable relative paths during directory walks
   -j <N>                  Maximum worker goroutines (default: NumCPU)
@@ -290,9 +294,11 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,475 MB/s** | **3,331 MB/s** |
-| **`zz` `LevelDefault` (`-2`)** | **3.98 MB** | **12.43%** | **142 MB/s** | **352 MB/s** |
-| **`zz` `LevelBest` (`-3`)** | **3.80 MB** | **11.88%** | **15 MB/s** | **173 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,628 MB/s** | **3,619 MB/s** |
+| **`zz` `LevelFast` (`-1`, `WithFastEffort(2)`)** | **4.85 MB** | **15.14%** | **674 MB/s** | **3,602 MB/s** |
+| **`zz` `LevelDefault` (`-2`, `WithStaticANS`)** | **4.00 MB** | **12.51%** | **149 MB/s** | **364 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **3.98 MB** | **12.43%** | **144 MB/s** | **349 MB/s** |
+| **`zz` `LevelBest` (`-3`)** | **3.80 MB** | **11.88%** | **15 MB/s** | **181 MB/s** |
 | `klauspost/compress/zstd` (Fastest) | 5.54 MB | 17.32% | 636 MB/s | 1,846 MB/s |
 | `klauspost/compress/zstd` (Default) | 5.15 MB | 16.09% | 560 MB/s | 1,948 MB/s |
 | `klauspost/compress/zstd` (Best) | 4.37 MB | 13.66% | 75 MB/s | 2,131 MB/s |
@@ -310,8 +316,10 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **10.26 MB** | **32.07%** | **723 MB/s** | **2,229 MB/s** |
-| **`zz` `LevelDefault` (`-2`)** | **7.80 MB** | **24.38%** | **94 MB/s** | **439 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **10.26 MB** | **32.07%** | **808 MB/s** | **2,510 MB/s** |
+| **`zz` `LevelFast` (`-1`, `WithFastEffort(2)`)** | **9.33 MB** | **29.14%** | **354 MB/s** | **2,235 MB/s** |
+| **`zz` `LevelDefault` (`-2`, `WithStaticANS`)** | **8.92 MB** | **27.87%** | **245 MB/s** | **1,509 MB/s** |
+| **`zz` `LevelDefault` (`-2`)** | **7.80 MB** | **24.38%** | **113 MB/s** | **455 MB/s** |
 | **`zz` `LevelBest` (`-3`)** | **7.13 MB** | **22.28%** | **14 MB/s** | **292 MB/s** |
 | `klauspost/compress/zstd` (Fastest) | 11.52 MB | 35.99% | 549 MB/s | 1,259 MB/s |
 | `klauspost/compress/zstd` (Default) | 10.90 MB | 34.08% | 397 MB/s | 1,304 MB/s |
@@ -334,9 +342,11 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 
 | CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
 |---|---:|---:|---:|---:|---:|---:|
-| **`zz -1` (Fast)** | **22.23 MB** | **31.00%** | **0.46s** | **156 MB/s** | **0.06s** | **1,256 MB/s** |
-| **`zz -2` (Default)** | **13.74 MB** | **19.16%** | **0.86s** | **84 MB/s** | **0.30s** | **238 MB/s** |
-| **`zz -3` (Best)** | **12.67 MB** | **17.67%** | **4.01s** | **18 MB/s** | **0.28s** | **254 MB/s** |
+| **`zz -1` (Fast)** | **22.23 MB** | **31.00%** | **0.46s** | **155 MB/s** | **0.06s** | **1,303 MB/s** |
+| **`zz -1 --fast-effort=2`** | **20.32 MB** | **28.33%** | **0.24s** | **300 MB/s** | **0.07s** | **1,093 MB/s** |
+| **`zz -2 --static-ans`** | **15.58 MB** | **21.72%** | **0.51s** | **141 MB/s** | **0.31s** | **235 MB/s** |
+| **`zz -2` (Default)** | **13.74 MB** | **19.16%** | **0.77s** | **93 MB/s** | **0.29s** | **246 MB/s** |
+| **`zz -3` (Best)** | **12.67 MB** | **17.67%** | **4.00s** | **18 MB/s** | **0.25s** | **286 MB/s** |
 | `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 12.50 MB | 17.43% | 10.95s | 7 MB/s | 0.53s | 135 MB/s |
 | `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 12.08 MB | 16.85% | 13.16s | 5 MB/s | 0.53s | 137 MB/s |
 | `tar + lz4 -1` | 38.25 MB | 53.33% | 0.10s | 747 MB/s | 0.09s | 809 MB/s |
@@ -354,8 +364,10 @@ End-to-end wall-clock archiving and extraction on macOS APFS (`zz` and `7zz` arc
 | CLI Utility | Archive Size | Ratio | Pack (s) | Pack MB/s | Unpack (s) | Unpack MB/s |
 |---|---:|---:|---:|---:|---:|---:|
 | **`zz -1` (Fast)** | **31.89 MB** | **24.05%** | **0.74s** | **179 MB/s** | **1.23s** | **108 MB/s** |
-| **`zz -2` (Default)** | **23.47 MB** | **17.70%** | **1.66s** | **80 MB/s** | **1.60s** | **83 MB/s** |
-| **`zz -3` (Best)** | **22.08 MB** | **16.65%** | **9.05s** | **15 MB/s** | **1.62s** | **82 MB/s** |
+| **`zz -1 --fast-effort=2`** | **28.00 MB** | **21.12%** | **0.94s** | **142 MB/s** | **1.32s** | **101 MB/s** |
+| **`zz -2 --static-ans`** | **24.14 MB** | **18.21%** | **1.63s** | **81 MB/s** | **1.55s** | **86 MB/s** |
+| **`zz -2` (Default)** | **23.47 MB** | **17.70%** | **1.62s** | **82 MB/s** | **1.57s** | **84 MB/s** |
+| **`zz -3` (Best)** | **22.08 MB** | **16.65%** | **8.93s** | **15 MB/s** | **1.62s** | **82 MB/s** |
 | `7zz -mx=5 -mmt=on` (7-Zip 26.06) | 22.43 MB | 16.92% | 21.43s | 6 MB/s | 2.21s | 60 MB/s |
 | `7zz -mx=9 -mmt=on` (7-Zip Ultra) | 21.56 MB | 16.26% | 31.81s | 4 MB/s | 2.21s | 60 MB/s |
 | `tar + lz4 -1` | 52.14 MB | 39.33% | 7.50s | 18 MB/s | 5.85s | 23 MB/s |

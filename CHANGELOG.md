@@ -4,6 +4,20 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.9] - 2026-12-30
+
+Pre-`1.0` pure-Go throughput, `StaticANS` binary codec (`codecStaticANS = 4` / `laneStaticANS = 6`), wire-compatible `--fast-effort=2`, and segmented archive memory/throughput release candidate (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.8` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Added & Improved
+- **Hot-Loop Bounds-Check Elimination & Exact 64-Bit Reciprocal rANS Normalization (`internal/quick`, `internal/lz`, `internal/text`, `internal/cdf`):**
+  - Replaced hardware integer division (`UDIV`/`DIVL`) in `cdf.Collector.Flush` with an exhaustively verified 32,769-entry 64-bit reciprocal table (`bits.Mul64(uint64(y)<<1, rcpTable[freq])`), eliminated slice bounds checks (`runtime.panicIndex`) and closure funcval indirection across `quick`, `lz`, `sais`, and `bwt` hot loops, and added endian/alignment-safe word helpers (`+29%–41%` single-core `-1`/`-2` compression throughput on Apple M1 Pro with **100% bit-identical** default `-1`/`-2`/`-3` wire output).
+- **Wire-Compatible `zz.WithFastEffort(2)` / `--fast-effort 2` (`internal/quick`, `zz.go`, `stream.go`, `archive.go`, `cmd/zz`):**
+  - Added a deeper `LevelFast` (`-1`) matchfinder (`2 MiB` default block size, `64K` 4-way 4-byte + `32K` 2-way 8-byte hash tables, `rep[0..2]` at `ml >= 3`, and 1-step lazy lookahead) emitting standard `codecQuick` (`1`) / `laneQuick` (`2`) bitstreams (`9%–15%` smaller `-1` archives and streams while remaining 100% decodable by existing `v1.0.0-rc.*` binaries).
+- **`StaticANS` 4-State/4-Alignment tANS Binary Backend (`codecStaticANS = 4`, `laneStaticANS = 6`, `internal/lz/static_ans.go`, `zz.go`, `cmd/zz`, `docs/FORMAT.md`):**
+  - Added `zz.WithStaticANS(true)` / `--static-ans` using a division-free 4-state interleaved 11-bit (`2048`-state) tANS / Finite State Entropy coder with automatic `(pos & 3)` 4-lane alignment-locked literal tables over full 32-bit cross-block window + `FarIndex` + `DeferredCopy` + `rep[0..3]` (`minMatch = 3`) LZ77 sequences (`2.2×` faster binary encode and `3.3×` faster binary decode than `-2` on ARM64 binaries; `+40%–49%` faster pack and `+24%` faster unpack on Linux `x86-64` ELF executables).
+- **Segmented Archive Scaling & Peak-RAM Reduction (`archive_segmented.go`, `docs/FORMAT.md`):**
+  - Scaled `segKindStream` large-file multi-core `ZFRM` chunk batches to `64 MiB` (clamped deterministically to `maxMemory / 4`), skipped redundant Step-1 `SHA-256` hashing on files whose byte size is unique in the tree (preserving full `CRC-32C` and concurrent size-change verification), and enabled in-place executable pre-filtering on freshly read solid-segment buffers (`+15%–19%` faster segmented `-1` / `--fast-effort=2` pack and `-88` to `-156 MiB` lower Peak RSS across `-1`/`-2`/`-3` on `294 MB` Linux `x86-64` ELF archives).
+
 ## [v1.0.0-rc.8] - 2026-12-30
 
 Compression ratio and throughput release candidate adding structured column/2D spatial delta filters, a 64-bit `x86-64` instruction/operand stream splitter, and batched `os.Root` small-file I/O (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.7` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
