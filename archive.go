@@ -2483,6 +2483,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 			go func() {
 				defer wg.Done()
 				ws := acquireLaneWS()
+				ws.fastEffort = cfg.fastEffort
 				defer releaseLaneWS(ws)
 
 				for rb := range jobCh {
@@ -2511,7 +2512,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							}
 						}
 						if delta.EffectiveSampleEntropyQ16(work, ds) <= maxEntropyArchQ16 {
-							comp := quick.Encode(work, &ws.quickWS)
+							comp := quick.EncodeEffort(work, &ws.quickWS, ws.fastEffort)
 							if len(comp) > 0 && len(comp) < len(chunk) {
 								bm.lane = laneQuick
 								bm.spans = spans
@@ -3563,6 +3564,7 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 			go func() {
 				defer wg.Done()
 				ws := acquireLaneWS()
+				ws.fastEffort = cfg.fastEffort
 				defer releaseLaneWS(ws)
 
 				for jb := range jobCh {

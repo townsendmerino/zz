@@ -597,3 +597,119 @@ func BenchmarkDecompress1M_Fast(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCompress1M_DefaultText(b *testing.B) {
+	data := makeSyntheticText(1 << 20)
+	var dst []byte
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		var err error
+		dst, err = zz.Compress(dst[:0], data, zz.WithLevel(zz.LevelDefault), zz.WithWorkers(1))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(dst))*100/float64(len(data)), "%_ratio")
+}
+
+func BenchmarkDecompress1M_DefaultText(b *testing.B) {
+	data := makeSyntheticText(1 << 20)
+	comp, err := zz.Compress(nil, data, zz.WithLevel(zz.LevelDefault), zz.WithWorkers(1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var dst []byte
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		dst, err = zz.Decompress(dst[:0], comp, zz.WithWorkers(1))
+		if err != nil || len(dst) != len(data) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompress1M_DefaultBin(b *testing.B) {
+	data := makeSyntheticELF64X86_64(1 << 20)
+	var dst []byte
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		var err error
+		dst, err = zz.Compress(dst[:0], data, zz.WithLevel(zz.LevelDefault), zz.WithWorkers(1))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(dst))*100/float64(len(data)), "%_ratio")
+}
+
+func BenchmarkDecompress1M_DefaultBin(b *testing.B) {
+	data := makeSyntheticELF64X86_64(1 << 20)
+	comp, err := zz.Compress(nil, data, zz.WithLevel(zz.LevelDefault), zz.WithWorkers(1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var dst []byte
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		dst, err = zz.Decompress(dst[:0], comp, zz.WithWorkers(1))
+		if err != nil || len(dst) != len(data) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestFastEffort2WireCompatibleRoundTrip(t *testing.T) {
+	textData := makeSyntheticText(3 << 20)
+	binData := makeSyntheticELF64X86_64(3 << 20)
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"text_3M", textData},
+		{"elf64_3M", binData},
+	} {
+		c1, err := zz.Compress(nil, tc.data, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2), zz.WithWorkers(1))
+		if err != nil {
+			t.Fatalf("%s Compress w=1: %v", tc.name, err)
+		}
+		c4, err := zz.Compress(nil, tc.data, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2), zz.WithWorkers(4))
+		if err != nil {
+			t.Fatalf("%s Compress w=4: %v", tc.name, err)
+		}
+		if !bytes.Equal(c1, c4) {
+			t.Fatalf("%s Compress w=1 vs w=4 non-deterministic", tc.name)
+		}
+		var streamBuf bytes.Buffer
+		if err := zz.CompressTo(&streamBuf, tc.data, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2), zz.WithWorkers(3)); err != nil {
+			t.Fatalf("%s CompressTo: %v", tc.name, err)
+		}
+		if !bytes.Equal(c1, streamBuf.Bytes()) {
+			t.Fatalf("%s Compress vs CompressTo mismatch", tc.name)
+		}
+		dec, err := zz.Decompress(nil, c1)
+		if err != nil || !bytes.Equal(dec, tc.data) {
+			t.Fatalf("%s Decompress mismatch: %v", tc.name, err)
+		}
+	}
+
+	var archBuf bytes.Buffer
+	files := []zz.File{
+		{Path: "src/main.txt", Data: textData[:512<<10]},
+		{Path: "bin/app", Data: binData[:512<<10], Mode: 0755},
+	}
+	if err := zz.PackFiles(&archBuf, files, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2), zz.WithWorkers(4)); err != nil {
+		t.Fatalf("PackFiles: %v", err)
+	}
+	outFiles, err := zz.UnpackBytes(archBuf.Bytes())
+	if err != nil || len(outFiles) != 2 {
+		t.Fatalf("UnpackBytes: err=%v len=%d", err, len(outFiles))
+	}
+	if !bytes.Equal(outFiles[0].Data, files[0].Data) || !bytes.Equal(outFiles[1].Data, files[1].Data) {
+		t.Fatalf("UnpackBytes content mismatch")
+	}
+}

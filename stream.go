@@ -158,6 +158,7 @@ func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
 	nBlocks := (toProcess + w.bSize - 1) / w.bSize
 	if nBlocks == 1 {
 		ws := acquireLaneWS()
+		ws.fastEffort = w.cfg.fastEffort
 		eb := encodeStandaloneBlock(chunk, w.cfg.level, ws, true)
 		err := w.writeEncodedBlock(&eb)
 		releaseLaneWS(ws)
@@ -180,6 +181,7 @@ func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
 		go func() {
 			defer wg.Done()
 			ws := acquireLaneWS()
+			ws.fastEffort = w.cfg.fastEffort
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := w.cfg.ctxErr(); err != nil {
@@ -303,6 +305,7 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	var hdrBuf [256]byte
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
+		ws.fastEffort = cfg.fastEffort
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
 		hb := append(hdrBuf[:0], frameMagic...)
 		hb = append(hb, 0)
@@ -378,6 +381,7 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 		go func() {
 			defer wg.Done()
 			ws := acquireLaneWS()
+			ws.fastEffort = cfg.fastEffort
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {

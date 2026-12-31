@@ -122,6 +122,8 @@
 
 package text
 
+import "unsafe"
+
 // text_32 returns the suffix array for the input text.
 // It requires that len(text) fit in an int32
 // and that the caller zero sa.
@@ -393,39 +395,39 @@ func induceSubL_8_32(text []byte, sa, freq, bucket []int32) {
 	// has very good locality.
 	// Invariant: b is cached, possibly dirty copy of bucket[cB].
 	cB := c1
-	b := bucket[cB]
-	sa[b] = int32(k)
+	bkt := (*[256]int32)(unsafe.Pointer(&bucket[0]))
+	tBase := unsafe.Pointer(unsafe.SliceData(text))
+	saBase := unsafe.Pointer(unsafe.SliceData(sa))
+	nSA := uintptr(len(sa))
+	b := bkt[cB]
+	*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 	b++
 
-	for i := 0; i < len(sa); i++ {
-		j := int(sa[i])
+	for off := uintptr(0); off < nSA<<2; off += 4 {
+		pSA := (*int32)(unsafe.Add(saBase, off))
+		j := int(*pSA)
 		if j == 0 {
-			// Skip empty entry.
 			continue
 		}
 		if j < 0 {
-			// Leave discovered type-S index for caller.
-			sa[i] = int32(-j)
+			*pSA = int32(-j)
 			continue
 		}
-		sa[i] = 0
+		*pSA = 0
 
-		// Index j was on work queue, meaning k := j-1 is L-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is L-type, queue k for processing later in this loop.
-		// If k-1 is S-type (text[k-1] < text[k]), queue -k to save for the caller.
 		k := j - 1
-		c0, c1 := text[k-1], text[k]
+		pair := loadU16LE(tBase, uintptr(k-1))
+		c0, c1 := byte(pair), byte(pair>>8)
 		if c0 < c1 {
 			k = -k
 		}
 
 		if cB != c1 {
-			bucket[cB] = b
+			bkt[cB] = b
 			cB = c1
-			b = bucket[cB]
+			b = bkt[cB]
 		}
-		sa[b] = int32(k)
+		*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 		b++
 	}
 }
@@ -468,41 +470,39 @@ func induceSubS_8_32(text []byte, sa, freq, bucket []int32) {
 
 	// Cache recently used bucket index:
 	cB := byte(0)
-	b := bucket[cB]
+	bkt := (*[256]int32)(unsafe.Pointer(&bucket[0]))
+	tBase := unsafe.Pointer(unsafe.SliceData(text))
+	saBase := unsafe.Pointer(unsafe.SliceData(sa))
+	b := bkt[cB]
 
 	top := len(sa)
 	for i := len(sa) - 1; i >= 0; i-- {
-		j := int(sa[i])
+		pSA := (*int32)(unsafe.Add(saBase, uintptr(i)<<2))
+		j := int(*pSA)
 		if j == 0 {
-			// Skip empty entry.
 			continue
 		}
-		sa[i] = 0
+		*pSA = 0
 		if j < 0 {
-			// Leave discovered LMS-substring start index for caller.
 			top--
-			sa[top] = int32(-j)
+			*(*int32)(unsafe.Add(saBase, uintptr(top)<<2)) = int32(-j)
 			continue
 		}
 
-		// Index j was on work queue, meaning k := j-1 is S-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is S-type, queue k for processing later in this loop.
-		// If k-1 is L-type (text[k-1] > text[k]), queue -k to save for the caller.
 		k := j - 1
-		c1 := text[k]
-		c0 := text[k-1]
+		pair := loadU16LE(tBase, uintptr(k-1))
+		c0, c1 := byte(pair), byte(pair>>8)
 		if c0 > c1 {
 			k = -k
 		}
 
 		if cB != c1 {
-			bucket[cB] = b
+			bkt[cB] = b
 			cB = c1
-			b = bucket[cB]
+			b = bkt[cB]
 		}
 		b--
-		sa[b] = int32(k)
+		*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 	}
 }
 
@@ -809,42 +809,39 @@ func induceL_8_32(text []byte, sa, freq, bucket []int32) {
 		k = -k
 	}
 
-	// Cache recently used bucket index.
 	cB := c1
-	b := bucket[cB]
-	sa[b] = int32(k)
+	bkt := (*[256]int32)(unsafe.Pointer(&bucket[0]))
+	tBase := unsafe.Pointer(unsafe.SliceData(text))
+	saBase := unsafe.Pointer(unsafe.SliceData(sa))
+	nSA := uintptr(len(sa))
+	b := bkt[cB]
+	*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 	b++
 
-	for i := 0; i < len(sa); i++ {
-		j := int(sa[i])
+	for off := uintptr(0); off < nSA<<2; off += 4 {
+		j := int(*(*int32)(unsafe.Add(saBase, off)))
 		if j <= 0 {
-			// Skip empty or negated entry (including negated zero).
 			continue
 		}
-
-		// Index j was on work queue, meaning k := j-1 is L-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is L-type, queue k for processing later in this loop.
-		// If k-1 is S-type (text[k-1] < text[k]), queue -k to save for the caller.
-		// If k is zero, k-1 doesn't exist, so we only need to leave it
-		// for the caller. The caller can't tell the difference between
-		// an empty slot and a non-empty zero, but there's no need
-		// to distinguish them anyway: the final suffix array will end up
-		// with one zero somewhere, and that will be a real zero.
 		k := j - 1
-		c1 := text[k]
+		var c1 byte
 		if k > 0 {
-			if c0 := text[k-1]; c0 < c1 {
+			pair := loadU16LE(tBase, uintptr(k-1))
+			c0 := byte(pair)
+			c1 = byte(pair >> 8)
+			if c0 < c1 {
 				k = -k
 			}
+		} else {
+			c1 = *(*byte)(tBase)
 		}
 
 		if cB != c1 {
-			bucket[cB] = b
+			bkt[cB] = b
 			cB = c1
-			b = bucket[cB]
+			b = bkt[cB]
 		}
-		sa[b] = int32(k)
+		*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 		b++
 	}
 }
@@ -855,42 +852,40 @@ func induceS_8_32(text []byte, sa, freq, bucket []int32) {
 	bucket = bucket[:256] // eliminate bounds check for bucket[cB] below
 
 	cB := byte(0)
-	b := bucket[cB]
+	bkt := (*[256]int32)(unsafe.Pointer(&bucket[0]))
+	tBase := unsafe.Pointer(unsafe.SliceData(text))
+	saBase := unsafe.Pointer(unsafe.SliceData(sa))
+	b := bkt[cB]
 
 	for i := len(sa) - 1; i >= 0; i-- {
-		j := int(sa[i])
+		pSA := (*int32)(unsafe.Add(saBase, uintptr(i)<<2))
+		j := int(*pSA)
 		if j >= 0 {
-			// Skip non-flagged entry.
-			// (This loop can't see an empty entry; 0 means the real zero index.)
 			continue
 		}
-
-		// Negative j is a work queue entry; rewrite to positive j for final suffix array.
 		j = -j
-		sa[i] = int32(j)
+		*pSA = int32(j)
 
-		// Index j was on work queue (encoded as -j but now decoded),
-		// meaning k := j-1 is L-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is S-type, queue -k for processing later in this loop.
-		// If k-1 is L-type (text[k-1] > text[k]), queue k to save for the caller.
-		// If k is zero, k-1 doesn't exist, so we only need to leave it
-		// for the caller.
 		k := j - 1
-		c1 := text[k]
+		var c1 byte
 		if k > 0 {
-			if c0 := text[k-1]; c0 <= c1 {
+			pair := loadU16LE(tBase, uintptr(k-1))
+			c0 := byte(pair)
+			c1 = byte(pair >> 8)
+			if c0 <= c1 {
 				k = -k
 			}
+		} else {
+			c1 = *(*byte)(tBase)
 		}
 
 		if cB != c1 {
-			bucket[cB] = b
+			bkt[cB] = b
 			cB = c1
-			b = bucket[cB]
+			b = bkt[cB]
 		}
 		b--
-		sa[b] = int32(k)
+		*(*int32)(unsafe.Add(saBase, uintptr(b)<<2)) = int32(k)
 	}
 }
 
@@ -1103,20 +1098,14 @@ func induceSubL_32(text []int32, sa, freq, bucket []int32) {
 	for i := 0; i < len(sa); i++ {
 		j := int(sa[i])
 		if j == 0 {
-			// Skip empty entry.
 			continue
 		}
 		if j < 0 {
-			// Leave discovered type-S index for caller.
 			sa[i] = int32(-j)
 			continue
 		}
 		sa[i] = 0
 
-		// Index j was on work queue, meaning k := j-1 is L-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is L-type, queue k for processing later in this loop.
-		// If k-1 is S-type (text[k-1] < text[k]), queue -k to save for the caller.
 		k := j - 1
 		c0, c1 := text[k-1], text[k]
 		if c0 < c1 {
@@ -1355,7 +1344,6 @@ func induceL_32(text []int32, sa, freq, bucket []int32) {
 		k = -k
 	}
 
-	// Cache recently used bucket index.
 	cB := c1
 	b := bucket[cB]
 	sa[b] = int32(k)
@@ -1364,19 +1352,8 @@ func induceL_32(text []int32, sa, freq, bucket []int32) {
 	for i := 0; i < len(sa); i++ {
 		j := int(sa[i])
 		if j <= 0 {
-			// Skip empty or negated entry (including negated zero).
 			continue
 		}
-
-		// Index j was on work queue, meaning k := j-1 is L-type,
-		// so we can now place k correctly into sa.
-		// If k-1 is L-type, queue k for processing later in this loop.
-		// If k-1 is S-type (text[k-1] < text[k]), queue -k to save for the caller.
-		// If k is zero, k-1 doesn't exist, so we only need to leave it
-		// for the caller. The caller can't tell the difference between
-		// an empty slot and a non-empty zero, but there's no need
-		// to distinguish them anyway: the final suffix array will end up
-		// with one zero somewhere, and that will be a real zero.
 		k := j - 1
 		c1 := text[k]
 		if k > 0 {
@@ -1384,7 +1361,6 @@ func induceL_32(text []int32, sa, freq, bucket []int32) {
 				k = -k
 			}
 		}
-
 		if cB != c1 {
 			bucket[cB] = b
 			cB = c1

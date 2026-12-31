@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/townsendmerino/zz/internal/cdf"
 )
@@ -440,30 +441,40 @@ func sizeClass(v uint32) uint32 {
 
 func matchLenStream(stream []byte, a, b, endPos int) int {
 	maxL := endPos - b
+	if maxL <= 0 || a < 0 || b < 0 || endPos > len(stream) || a+maxL > len(stream) {
+		return 0
+	}
+	base := unsafe.Pointer(unsafe.SliceData(stream))
+	pa := unsafe.Add(base, uintptr(a))
+	pb := unsafe.Add(base, uintptr(b))
 	l := 0
 	for l+8 <= maxL {
-		diff := binary.LittleEndian.Uint64(stream[a+l:]) ^ binary.LittleEndian.Uint64(stream[b+l:])
+		diff := loadU64LE(pa, uintptr(l)) ^ loadU64LE(pb, uintptr(l))
 		if diff != 0 {
 			return l + (bits.TrailingZeros64(diff) >> 3)
 		}
 		l += 8
 	}
-	for l < maxL && stream[a+l] == stream[b+l] {
+	for l < maxL && *(*byte)(unsafe.Add(pa, uintptr(l))) == *(*byte)(unsafe.Add(pb, uintptr(l))) {
 		l++
 	}
 	return l
 }
 
 func backMatchLenStream(stream []byte, a, b, maxBack int) int {
+	if maxBack <= 0 || a < maxBack || b < maxBack || a > len(stream) || b > len(stream) {
+		return 0
+	}
+	base := unsafe.Pointer(unsafe.SliceData(stream))
 	back := 0
 	for back+8 <= maxBack {
-		diff := binary.LittleEndian.Uint64(stream[a-back-8:]) ^ binary.LittleEndian.Uint64(stream[b-back-8:])
+		diff := loadU64LE(base, uintptr(a-back-8)) ^ loadU64LE(base, uintptr(b-back-8))
 		if diff != 0 {
 			return back + (bits.LeadingZeros64(diff) >> 3)
 		}
 		back += 8
 	}
-	for back < maxBack && stream[a-back-1] == stream[b-back-1] {
+	for back < maxBack && *(*byte)(unsafe.Add(base, uintptr(a-back-1))) == *(*byte)(unsafe.Add(base, uintptr(b-back-1))) {
 		back++
 	}
 	return back
@@ -1028,60 +1039,123 @@ func EncodeWindowScratch(stream []byte, blockStart, blockEnd int, far *FarIndex,
 		out = append(out, seg...)
 	}
 
-	codeLiteral := func(at int, place int) {
-		actual := block[at]
-		b := uint32(actual)
-		var before, above, expected uint32
-		if at > 0 {
-			before = uint32(ctx[at-1])
+	codeLiteralRun := func(startPos, count int) {
+		if count <= 0 {
+			return
 		}
-		if at >= stride {
-			above = uint32(ctx[at-stride])
-		}
-		if at >= rep[0] {
-			expected = uint32(ctx[at-rep[0]])
-		}
-		if cross {
-			ctx[at] = actual
-		}
+		r0 := rep[0]
+		if !cross && startPos > 0 && startPos >= stride && startPos >= r0 && startPos+count <= len(block) {
+			blkBase := unsafe.Pointer(unsafe.SliceData(block))
+			evPos := ws.col.Pos
+			_ = ws.col.Events[evPos+count*2-1]
+			evBase := unsafe.Pointer(unsafe.SliceData(ws.col.Events))
+			for i := range count {
+				at := startPos + i
+				actual := *(*byte)(unsafe.Add(blkBase, uintptr(at)))
+				b := uint32(actual)
+				before := uint32(*(*byte)(unsafe.Add(blkBase, uintptr(at-1))))
+				above := uint32(*(*byte)(unsafe.Add(blkBase, uintptr(at-stride))))
+				expected := uint32(*(*byte)(unsafe.Add(blkBase, uintptr(at-r0))))
 
-		al := uint32(at & 3)
-		pl := uint32(min(place, 3))
-		first := uint32(0)
-		if place == 0 {
-			first = 1
-		}
-		hi, lo := b>>4, b&15
+				al := uint32(at & 3)
+				pl := uint32(min(i, 3))
+				first := uint32(0)
+				if i == 0 {
+					first = 1
+				}
+				hi, lo := b>>4, b&15
 
-		mExpH := &m.expHigh[(pl<<4)|(expected>>4)]
-		mBefH := &m.befHigh[(al<<8)|before]
-		mAbvH := &m.abvHigh[(al<<4)|(above>>4)]
-		stH, frH := cdf.Mix3Interval(mExpH, mBefH, mAbvH, &wHi[first], hi)
-		ws.col.Put(stH, frH, stateHigh)
+				mExpH := &m.expHigh[(pl<<4)|(expected>>4)]
+				mBefH := &m.befHigh[(al<<8)|before]
+				mAbvH := &m.abvHigh[(al<<4)|(above>>4)]
+				stH, frH := cdf.Mix3Interval(mExpH, mBefH, mAbvH, &wHi[first], hi)
 
-		fits := uint32(0)
-		expCtx := hi
-		if (expected >> 4) == hi {
-			fits = 1
-			expCtx = 32 | (expected & 15)
-		}
-		abvCtx := hi
-		if (above >> 4) == hi {
-			abvCtx = 16 | (above & 15)
-		}
-		mExpL := &m.expLow[(first<<6)|expCtx]
-		mBefL := &m.befLow[(hi<<4)|(before>>4)]
-		mAbvL := &m.abvLow[(al<<5)|abvCtx]
-		stL, frL := cdf.Mix3Interval(mExpL, mBefL, mAbvL, &wLo[fits], lo)
-		ws.col.Put(stL, frL, stateLow)
+				fits := uint32(0)
+				expCtx := hi
+				if (expected >> 4) == hi {
+					fits = 1
+					expCtx = 32 | (expected & 15)
+				}
+				abvCtx := hi
+				if (above >> 4) == hi {
+					abvCtx = 16 | (above & 15)
+				}
+				mExpL := &m.expLow[(first<<6)|expCtx]
+				mBefL := &m.befLow[(hi<<4)|(before>>4)]
+				mAbvL := &m.abvLow[(al<<5)|abvCtx]
+				stL, frL := cdf.Mix3Interval(mExpL, mBefL, mAbvL, &wLo[fits], lo)
 
-		litCount++
-		if (litCount & (weightEvery - 1)) == 0 {
-			wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
-			wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
+				*(*cdf.Coded)(unsafe.Add(evBase, uintptr(evPos)<<2)) = cdf.NewCoded(stH, frH, stateHigh)
+				*(*cdf.Coded)(unsafe.Add(evBase, uintptr(evPos+1)<<2)) = cdf.NewCoded(stL, frL, stateLow)
+				evPos += 2
+
+				litCount++
+				if (litCount & (weightEvery - 1)) == 0 {
+					wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
+					wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
+				}
+				cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)
+				cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
+			}
+			ws.col.Pos = evPos
+			return
 		}
-		cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)
-		cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
+		for i := range count {
+			at := startPos + i
+			actual := block[at]
+			b := uint32(actual)
+			var before, above, expected uint32
+			if at > 0 {
+				before = uint32(ctx[at-1])
+			}
+			if at >= stride {
+				above = uint32(ctx[at-stride])
+			}
+			if at >= r0 {
+				expected = uint32(ctx[at-r0])
+			}
+			if cross {
+				ctx[at] = actual
+			}
+
+			al := uint32(at & 3)
+			pl := uint32(min(i, 3))
+			first := uint32(0)
+			if i == 0 {
+				first = 1
+			}
+			hi, lo := b>>4, b&15
+
+			mExpH := &m.expHigh[(pl<<4)|(expected>>4)]
+			mBefH := &m.befHigh[(al<<8)|before]
+			mAbvH := &m.abvHigh[(al<<4)|(above>>4)]
+			stH, frH := cdf.Mix3Interval(mExpH, mBefH, mAbvH, &wHi[first], hi)
+			ws.col.Put(stH, frH, stateHigh)
+
+			fits := uint32(0)
+			expCtx := hi
+			if (expected >> 4) == hi {
+				fits = 1
+				expCtx = 32 | (expected & 15)
+			}
+			abvCtx := hi
+			if (above >> 4) == hi {
+				abvCtx = 16 | (above & 15)
+			}
+			mExpL := &m.expLow[(first<<6)|expCtx]
+			mBefL := &m.befLow[(hi<<4)|(before>>4)]
+			mAbvL := &m.abvLow[(al<<5)|abvCtx]
+			stL, frL := cdf.Mix3Interval(mExpL, mBefL, mAbvL, &wLo[fits], lo)
+			ws.col.Put(stL, frL, stateLow)
+
+			litCount++
+			if (litCount & (weightEvery - 1)) == 0 {
+				wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
+				wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
+			}
+			cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)
+			cdf.AdaptWarm3(mExpL, mBefL, mAbvL, lo, 5)
+		}
 	}
 
 	hasBlockTaint := false
@@ -1106,9 +1180,7 @@ func EncodeWindowScratch(stream []byte, blockStart, blockEnd int, far *FarIndex,
 					ws.raw = make([]byte, w)
 				}
 			}
-			for i := range maxLitChunk {
-				codeLiteral(pos+i, i)
-			}
+			codeLiteralRun(pos, maxLitChunk)
 			pos += maxLitChunk
 			s.litLen -= maxLitChunk
 			flushSeg(0, maxLitChunk)
@@ -1163,9 +1235,7 @@ func EncodeWindowScratch(stream []byte, blockStart, blockEnd int, far *FarIndex,
 			encodeExtraLen(&ws.col, &m.litExtra, &m.litLog, s.litLen-3, stateTokB)
 		}
 
-		for i := range int(s.litLen) {
-			codeLiteral(pos+i, i)
-		}
+		codeLiteralRun(pos, int(s.litLen))
 		pos += int(s.litLen)
 
 		if matGroup == 3 {
@@ -1327,9 +1397,7 @@ func EncodeWindowScratch(stream []byte, blockStart, blockEnd int, far *FarIndex,
 					ws.raw = make([]byte, worst)
 				}
 			}
-			for i := range batch {
-				codeLiteral(pos+i, i)
-			}
+			codeLiteralRun(pos, batch)
 			pos += batch
 			tail -= batch
 			flushSeg(segSeqs, uint32(batch))
@@ -1407,15 +1475,16 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 			return false
 		}
 		_ = dst[endPos-1]
+		dstBase := unsafe.Pointer(unsafe.SliceData(dst))
 		r0 := rep[0]
 		fastBounds := startPos >= stride && startPos >= r0 && startPos > 0
 		for i := range count {
 			at := startPos + i
 			var before, above, expected uint32
 			if fastBounds {
-				before = uint32(dst[at-1])
-				above = uint32(dst[at-stride])
-				expected = uint32(dst[at-r0])
+				before = uint32(*(*byte)(unsafe.Add(dstBase, uintptr(at-1))))
+				above = uint32(*(*byte)(unsafe.Add(dstBase, uintptr(at-stride))))
+				expected = uint32(*(*byte)(unsafe.Add(dstBase, uintptr(at-r0))))
 			} else {
 				if at > 0 {
 					before = uint32(dst[at-1])
@@ -1458,7 +1527,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 				mBefL := &m.befLow[(hi<<4)|(before>>4)]
 				mAbvL := &m.abvLow[(al<<5)|abvCtx]
 				lo := rd.DecodeMix3AdaptWarm3(stateLow, mExpL, mBefL, mAbvL, &wLo[fits], 5)
-				dst[at] = byte((hi << 4) | lo)
+				*(*byte)(unsafe.Add(dstBase, uintptr(at))) = byte((hi << 4) | lo)
 			} else {
 				hi := rd.DecodeMix3(stateHigh, mExpH, mBefH, mAbvH, &wHi[first])
 				expMatch := (expected >> 4) == hi
@@ -1476,7 +1545,7 @@ func DecodeWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws *Work
 				mBefL := &m.befLow[(hi<<4)|(before>>4)]
 				mAbvL := &m.abvLow[(al<<5)|abvCtx]
 				lo := rd.DecodeMix3(stateLow, mExpL, mBefL, mAbvL, &wLo[fits])
-				dst[at] = byte((hi << 4) | lo)
+				*(*byte)(unsafe.Add(dstBase, uintptr(at))) = byte((hi << 4) | lo)
 				wHi[first].Learn3(mExpH, mBefH, mAbvH, hi, 4)
 				wLo[fits].Learn3(mExpL, mBefL, mAbvL, lo, 4)
 				cdf.AdaptWarm3(mExpH, mBefH, mAbvH, hi, 5)

@@ -277,6 +277,16 @@ func runGoLibraryBenchmarks(title string, raw []byte, zzOnly bool) {
 			},
 		},
 		{
+			name:  "zz LevelFast (-1, effort 2)",
+			iters: 5,
+			enc: func(src, dst []byte) ([]byte, error) {
+				return zz.Compress(dst[:0], src, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2))
+			},
+			dec: func(comp, dst []byte) ([]byte, error) {
+				return zz.Decompress(dst[:0], comp)
+			},
+		},
+		{
 			name:  "zz LevelDefault (-2)",
 			iters: 3,
 			enc: func(src, dst []byte) ([]byte, error) {
@@ -664,16 +674,21 @@ func runCLIBenchmarks(zzBin, title, dirPath string, workDir string, zzOnly bool)
 	}
 
 	for _, z := range []struct {
-		lbl  string
-		flag string
+		lbl   string
+		flags []string
 	}{
-		{"zz -1 (Fast)", "-1"},
-		{"zz -2 (Default)", "-2"},
-		{"zz -3 (Best)", "-3"},
+		{"zz -1 (Fast)", []string{"-1"}},
+		{"zz -1 --fast-effort=2", []string{"-1", "--fast-effort=2"}},
+		{"zz -2 (Default)", []string{"-2"}},
+		{"zz -3 (Best)", []string{"-3"}},
 	} {
 		add(benchNativeArchiver(
 			z.lbl,
-			func(arch string) error { return runCmd(zzBin, "c", "-q", z.flag, arch, dirPath) },
+			func(arch string) error {
+				args := append([]string{"c", "-q"}, z.flags...)
+				args = append(args, arch, dirPath)
+				return runCmd(zzBin, args...)
+			},
 			func(arch, outDir string) error { return runCmd(zzBin, "x", "-q", arch, outDir) },
 			rawBytes, workDir, ".zz",
 		))

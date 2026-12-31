@@ -378,6 +378,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 				compChunkBuf.Reset()
 				if err := CompressTo(&compChunkBuf, chunk,
 					WithLevel(cfg.level),
+					WithFastEffort(cfg.fastEffort),
 					WithWorkers(cfg.workers),
 					WithBlockSize(bSize),
 					WithContext(cfg.ctx),
@@ -1302,6 +1303,7 @@ func streamLargeFileSegment(bw *bufio.Writer, compBuf *bytes.Buffer, r io.Reader
 		compBuf.Reset()
 		if err := CompressTo(compBuf, chunk,
 			WithLevel(cfg.level),
+			WithFastEffort(cfg.fastEffort),
 			WithWorkers(cfg.workers),
 			WithBlockSize(bSize),
 			WithContext(cfg.ctx),

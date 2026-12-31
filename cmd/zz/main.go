@@ -55,6 +55,7 @@ Other commands:
 
 Flags:
   -1, -2, -3              Compression level: Fast (-1), Default (-2), Best (-3)
+  --fast-effort <1|2>     Matchfinder effort at -1 (2 = deeper 100%% v1.0 wire-compatible quick)
   -z, --open-zips         Losslessly decompose .zip/.jar/.whl DEFLATE entries for dedup
   --strict-paths          Fail instead of skipping non-portable relative paths during directory walks
   -j <N>                  Maximum worker goroutines (default: NumCPU)
@@ -428,6 +429,7 @@ func main() {
 	workers := runtime.NumCPU()
 	maxMem := min(int64(2<<30), int64(uint(math.MaxInt)>>2))
 	quiet := false
+	fastEffort := 1
 
 	var posArgs []string
 	args := os.Args[2:]
@@ -457,6 +459,22 @@ func main() {
 			openZips = true
 		case a == "--strict-paths":
 			strictPaths = true
+		case a == "--fast-effort":
+			if i+1 >= len(args) {
+				failUsage()
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil || (v != 1 && v != 2) {
+				failUsage()
+			}
+			fastEffort = v
+		case strings.HasPrefix(a, "--fast-effort="):
+			v, err := strconv.Atoi(strings.TrimPrefix(a, "--fast-effort="))
+			if err != nil || (v != 1 && v != 2) {
+				failUsage()
+			}
+			fastEffort = v
 		case a == "-q" || a == "--quiet":
 			quiet = true
 		case a == "-j":
@@ -545,6 +563,7 @@ func main() {
 
 	opts := []zz.Option{
 		zz.WithLevel(level),
+		zz.WithFastEffort(fastEffort),
 		zz.WithWorkers(workers),
 		zz.WithZipOpen(openZips),
 		zz.WithStrictPaths(strictPaths),

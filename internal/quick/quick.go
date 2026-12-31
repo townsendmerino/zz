@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -59,6 +60,8 @@ func distClassOf(dm1 uint32) (cls uint8, extraVal uint32, extraBits uint8) {
 
 type Workspace struct {
 	hashTab     [][2]uint32
+	hashTab4    [][4]uint32
+	hash8       [][2]uint32
 	outBuf      []byte
 	tokens      []byte
 	litRests    []byte
@@ -87,6 +90,12 @@ func AcquireWorkspace() *Workspace {
 func (ws *Workspace) Trim(maxBytes int) {
 	if cap(ws.hashTab)*8 > maxBytes {
 		ws.hashTab = nil
+	}
+	if cap(ws.hashTab4)*16 > maxBytes {
+		ws.hashTab4 = nil
+	}
+	if cap(ws.hash8)*8 > maxBytes {
+		ws.hash8 = nil
 	}
 	for _, sp := range []*[]byte{
 		&ws.outBuf, &ws.tokens, &ws.litRests, &ws.lenRests,
@@ -355,18 +364,22 @@ func encodeBitSlice(dst []byte, src []byte, codes *[256]uint16, lengths *[256]ui
 	var acc uint64
 	var nbits uint
 	i := 0
-	for ; i+2 <= n; i += 2 {
-		b0 := src[i]
-		acc |= uint64(codes[b0]) << nbits
-		nbits += uint(lengths[b0])
-		b1 := src[i+1]
-		acc |= uint64(codes[b1]) << nbits
-		nbits += uint(lengths[b1])
-		if nbits >= 32 {
-			binary.LittleEndian.PutUint32(out[pos:], uint32(acc))
-			pos += 4
-			acc >>= 32
-			nbits -= 32
+	if n >= 2 {
+		srcBase := unsafe.Pointer(unsafe.SliceData(src))
+		outBase := unsafe.Pointer(unsafe.SliceData(out))
+		for ; i+2 <= n; i += 2 {
+			b0 := *(*byte)(unsafe.Add(srcBase, uintptr(i)))
+			acc |= uint64(codes[b0]) << nbits
+			nbits += uint(lengths[b0])
+			b1 := *(*byte)(unsafe.Add(srcBase, uintptr(i+1)))
+			acc |= uint64(codes[b1]) << nbits
+			nbits += uint(lengths[b1])
+			if nbits >= 32 {
+				storeU32LE(outBase, uintptr(pos), uint32(acc))
+				pos += 4
+				acc >>= 32
+				nbits -= 32
+			}
 		}
 	}
 	if i < n {
@@ -496,26 +509,27 @@ func decodeSingleBitSlice(src []byte, start, compLen int, out []byte, tab *[huff
 	var bitOff uint
 	n := len(out)
 	i := 0
-	if n >= 4 {
-		_ = out[n-1]
-	}
-	for ; i+4 <= n && p+8 <= end; i += 4 {
-		a := binary.LittleEndian.Uint64(sBuf[p:]) >> (bitOff & 7)
-		e0 := tab[a&huffTabMask]
-		s0 := uint(e0 >> 8)
-		a >>= s0
-		e1 := tab[a&huffTabMask]
-		s1 := uint(e1 >> 8)
-		a >>= s1
-		e2 := tab[a&huffTabMask]
-		s2 := uint(e2 >> 8)
-		a >>= s2
-		e3 := tab[a&huffTabMask]
-		s3 := uint(e3 >> 8)
-		binary.LittleEndian.PutUint32(out[i:], uint32(byte(e0))|uint32(byte(e1))<<8|uint32(byte(e2))<<16|uint32(byte(e3))<<24)
-		c := (bitOff & 7) + s0 + s1 + s2 + s3
-		p += int(c >> 3)
-		bitOff = c
+	if n >= 4 && end > 0 {
+		sBase := unsafe.Pointer(unsafe.SliceData(sBuf))
+		outBase := unsafe.Pointer(unsafe.SliceData(out))
+		for ; i+4 <= n && p+8 <= end; i += 4 {
+			a := loadU64LE(sBase, uintptr(p)) >> (bitOff & 7)
+			e0 := tab[a&huffTabMask]
+			s0 := uint(e0 >> 8)
+			a >>= s0
+			e1 := tab[a&huffTabMask]
+			s1 := uint(e1 >> 8)
+			a >>= s1
+			e2 := tab[a&huffTabMask]
+			s2 := uint(e2 >> 8)
+			a >>= s2
+			e3 := tab[a&huffTabMask]
+			s3 := uint(e3 >> 8)
+			storeU32LE(outBase, uintptr(i), uint32(byte(e0))|uint32(byte(e1))<<8|uint32(byte(e2))<<16|uint32(byte(e3))<<24)
+			c := (bitOff & 7) + s0 + s1 + s2 + s3
+			p += int(c >> 3)
+			bitOff = c
+		}
 	}
 	var acc uint64
 	var nbits uint
@@ -668,89 +682,93 @@ func decodeHuffStream(src []byte, pos, srcLen int, maxOut int, outBuf *[]byte, t
 		out1 := out[q : 2*q : 2*q]
 		out2 := out[2*q : 3*q : 3*q]
 		out3 := out[3*q:]
-		_ = out0[q-1]
-		_ = out1[q-1]
-		_ = out2[q-1]
-		_ = out3[q-1]
 
 		p0, p1, p2, p3 := s0Start, s1Start, s2Start, s3Start
 		var b0, b1, b2, b3 uint
 
 		i := 0
-		for ; i+4 <= q && p0+8 <= s1Start && p1+8 <= s2Start && p2+8 <= s3Start && p3+8 <= nextAfter; i += 4 {
-			a0 := binary.LittleEndian.Uint64(sBuf[p0:]) >> (b0 & 7)
-			a1 := binary.LittleEndian.Uint64(sBuf[p1:]) >> (b1 & 7)
-			a2 := binary.LittleEndian.Uint64(sBuf[p2:]) >> (b2 & 7)
-			a3 := binary.LittleEndian.Uint64(sBuf[p3:]) >> (b3 & 7)
+		if q >= 4 && nextAfter > 0 {
+			sBase := unsafe.Pointer(unsafe.SliceData(sBuf))
+			oBase0 := unsafe.Pointer(unsafe.SliceData(out))
+			oBase1 := unsafe.Add(oBase0, uintptr(q))
+			oBase2 := unsafe.Add(oBase0, uintptr(2*q))
+			oBase3 := unsafe.Add(oBase0, uintptr(3*q))
+			for ; i+4 <= q && p0+8 <= s1Start && p1+8 <= s2Start && p2+8 <= s3Start && p3+8 <= nextAfter; i += 4 {
+				a0 := loadU64LE(sBase, uintptr(p0)) >> (b0 & 7)
+				a1 := loadU64LE(sBase, uintptr(p1)) >> (b1 & 7)
+				a2 := loadU64LE(sBase, uintptr(p2)) >> (b2 & 7)
+				a3 := loadU64LE(sBase, uintptr(p3)) >> (b3 & 7)
 
-			e0a := tab[a0&huffTabMask]
-			s0a := uint(e0a >> 8)
-			a0 >>= s0a
-			e1a := tab[a1&huffTabMask]
-			s1a := uint(e1a >> 8)
-			a1 >>= s1a
-			e2a := tab[a2&huffTabMask]
-			s2a := uint(e2a >> 8)
-			a2 >>= s2a
-			e3a := tab[a3&huffTabMask]
-			s3a := uint(e3a >> 8)
-			a3 >>= s3a
+				e0a := tab[a0&huffTabMask]
+				s0a := uint(e0a >> 8)
+				a0 >>= s0a
+				e1a := tab[a1&huffTabMask]
+				s1a := uint(e1a >> 8)
+				a1 >>= s1a
+				e2a := tab[a2&huffTabMask]
+				s2a := uint(e2a >> 8)
+				a2 >>= s2a
+				e3a := tab[a3&huffTabMask]
+				s3a := uint(e3a >> 8)
+				a3 >>= s3a
 
-			e0b := tab[a0&huffTabMask]
-			s0b := uint(e0b >> 8)
-			a0 >>= s0b
-			e1b := tab[a1&huffTabMask]
-			s1b := uint(e1b >> 8)
-			a1 >>= s1b
-			e2b := tab[a2&huffTabMask]
-			s2b := uint(e2b >> 8)
-			a2 >>= s2b
-			e3b := tab[a3&huffTabMask]
-			s3b := uint(e3b >> 8)
-			a3 >>= s3b
+				e0b := tab[a0&huffTabMask]
+				s0b := uint(e0b >> 8)
+				a0 >>= s0b
+				e1b := tab[a1&huffTabMask]
+				s1b := uint(e1b >> 8)
+				a1 >>= s1b
+				e2b := tab[a2&huffTabMask]
+				s2b := uint(e2b >> 8)
+				a2 >>= s2b
+				e3b := tab[a3&huffTabMask]
+				s3b := uint(e3b >> 8)
+				a3 >>= s3b
 
-			e0c := tab[a0&huffTabMask]
-			s0c := uint(e0c >> 8)
-			a0 >>= s0c
-			e1c := tab[a1&huffTabMask]
-			s1c := uint(e1c >> 8)
-			a1 >>= s1c
-			e2c := tab[a2&huffTabMask]
-			s2c := uint(e2c >> 8)
-			a2 >>= s2c
-			e3c := tab[a3&huffTabMask]
-			s3c := uint(e3c >> 8)
-			a3 >>= s3c
+				e0c := tab[a0&huffTabMask]
+				s0c := uint(e0c >> 8)
+				a0 >>= s0c
+				e1c := tab[a1&huffTabMask]
+				s1c := uint(e1c >> 8)
+				a1 >>= s1c
+				e2c := tab[a2&huffTabMask]
+				s2c := uint(e2c >> 8)
+				a2 >>= s2c
+				e3c := tab[a3&huffTabMask]
+				s3c := uint(e3c >> 8)
+				a3 >>= s3c
 
-			e0d := tab[a0&huffTabMask]
-			s0d := uint(e0d >> 8)
-			e1d := tab[a1&huffTabMask]
-			s1d := uint(e1d >> 8)
-			e2d := tab[a2&huffTabMask]
-			s2d := uint(e2d >> 8)
-			e3d := tab[a3&huffTabMask]
-			s3d := uint(e3d >> 8)
+				e0d := tab[a0&huffTabMask]
+				s0d := uint(e0d >> 8)
+				e1d := tab[a1&huffTabMask]
+				s1d := uint(e1d >> 8)
+				e2d := tab[a2&huffTabMask]
+				s2d := uint(e2d >> 8)
+				e3d := tab[a3&huffTabMask]
+				s3d := uint(e3d >> 8)
 
-			binary.LittleEndian.PutUint32(out0[i:], uint32(byte(e0a))|uint32(byte(e0b))<<8|uint32(byte(e0c))<<16|uint32(byte(e0d))<<24)
-			binary.LittleEndian.PutUint32(out1[i:], uint32(byte(e1a))|uint32(byte(e1b))<<8|uint32(byte(e1c))<<16|uint32(byte(e1d))<<24)
-			binary.LittleEndian.PutUint32(out2[i:], uint32(byte(e2a))|uint32(byte(e2b))<<8|uint32(byte(e2c))<<16|uint32(byte(e2d))<<24)
-			binary.LittleEndian.PutUint32(out3[i:], uint32(byte(e3a))|uint32(byte(e3b))<<8|uint32(byte(e3c))<<16|uint32(byte(e3d))<<24)
+				ui := uintptr(i)
+				storeU32LE(oBase0, ui, uint32(byte(e0a))|uint32(byte(e0b))<<8|uint32(byte(e0c))<<16|uint32(byte(e0d))<<24)
+				storeU32LE(oBase1, ui, uint32(byte(e1a))|uint32(byte(e1b))<<8|uint32(byte(e1c))<<16|uint32(byte(e1d))<<24)
+				storeU32LE(oBase2, ui, uint32(byte(e2a))|uint32(byte(e2b))<<8|uint32(byte(e2c))<<16|uint32(byte(e2d))<<24)
+				storeU32LE(oBase3, ui, uint32(byte(e3a))|uint32(byte(e3b))<<8|uint32(byte(e3c))<<16|uint32(byte(e3d))<<24)
 
-			c0 := (b0 & 7) + s0a + s0b + s0c + s0d
-			p0 += int(c0 >> 3)
-			b0 = c0
+				c0 := (b0 & 7) + s0a + s0b + s0c + s0d
+				p0 += int(c0 >> 3)
+				b0 = c0
 
-			c1 := (b1 & 7) + s1a + s1b + s1c + s1d
-			p1 += int(c1 >> 3)
-			b1 = c1
+				c1 := (b1 & 7) + s1a + s1b + s1c + s1d
+				p1 += int(c1 >> 3)
+				b1 = c1
 
-			c2 := (b2 & 7) + s2a + s2b + s2c + s2d
-			p2 += int(c2 >> 3)
-			b2 = c2
+				c2 := (b2 & 7) + s2a + s2b + s2c + s2d
+				p2 += int(c2 >> 3)
+				b2 = c2
 
-			c3 := (b3 & 7) + s3a + s3b + s3c + s3d
-			p3 += int(c3 >> 3)
-			b3 = c3
+				c3 := (b3 & 7) + s3a + s3b + s3c + s3d
+				p3 += int(c3 >> 3)
+				b3 = c3
+			}
 		}
 
 		finishSub := func(curP, endP int, bitOff uint, dstSub []byte, fromIdx int) bool {
@@ -794,13 +812,43 @@ func hash4(u uint32, shift uint) uint32 {
 	return (u * 0x9E3779B1) >> shift
 }
 
+func hash8Quick(u uint64, shift uint) uint32 {
+	return uint32((u * 0xBF58476D1CE4E5B9) >> shift)
+}
+
+func qByte(base unsafe.Pointer, idx int) byte {
+	return *(*byte)(unsafe.Add(base, uintptr(idx)))
+}
+
+func qTab2(base unsafe.Pointer, h uint32) *[2]uint32 {
+	return (*[2]uint32)(unsafe.Add(base, uintptr(h)<<3))
+}
+
+func qTab4(base unsafe.Pointer, h uint32) *[4]uint32 {
+	return (*[4]uint32)(unsafe.Add(base, uintptr(h)<<4))
+}
+
 // Encode compresses src (len <= MaxBlock) into a newly allocated standalone slice, returning nil if incompressible.
 func Encode(src []byte, ws *Workspace) []byte {
-	res := EncodeScratch(src, ws)
+	return EncodeEffort(src, ws, 1)
+}
+
+// EncodeEffort compresses src (len <= MaxBlock) at effort 1 (fast 2-step) or 2 (4-way + 8B + lazy lookahead,
+// emitting 100% wire-compatible quick tokens/Huffman streams), returning nil if incompressible.
+func EncodeEffort(src []byte, ws *Workspace, effort int) []byte {
+	res := EncodeScratchEffort(src, ws, effort)
 	if len(res) == 0 {
 		return nil
 	}
 	return append([]byte(nil), res...)
+}
+
+// EncodeScratchEffort compresses src into ws.outBuf at the requested effort (1 or 2).
+func EncodeScratchEffort(src []byte, ws *Workspace, effort int) []byte {
+	if effort >= 2 {
+		return encodeScratchEffort2(src, ws)
+	}
+	return EncodeScratch(src, ws)
 }
 
 // EncodeScratch compresses src into ws.outBuf (valid until ws is next used), returning nil if incompressible.
@@ -847,27 +895,30 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 		sLimit := segEnd - 12
 
 		if s <= sLimit {
-			for s <= sLimit {
-				cv := binary.LittleEndian.Uint64(src[s:])
+			srcBase := unsafe.Pointer(unsafe.SliceData(src))
+			tabBase := unsafe.Pointer(unsafe.SliceData(table))
 
-				if s+1 >= rep[0] && (uint32(cv>>8)&0xFFFFFF) == (binary.LittleEndian.Uint32(src[s+1-rep[0]:])&0xFFFFFF) {
+			for s <= sLimit {
+				cv := loadU64LE(srcBase, uintptr(s))
+
+				if s+1 >= rep[0] && (uint32(cv>>8)&0xFFFFFF) == (loadU32LE(srcBase, uintptr(s+1-rep[0]))&0xFFFFFF) {
 					base := s + 1
 					cand := base - rep[0]
-					for base > nextEmit && cand > 0 && src[base-1] == src[cand-1] {
+					for base > nextEmit && cand > 0 && qByte(srcBase, base-1) == qByte(srcBase, cand-1) {
 						base--
 						cand--
 					}
 					ml := 3 + (s + 1 - base)
 					maxL := segEnd - base
 					for ml+8 <= maxL {
-						diff := binary.LittleEndian.Uint64(src[base+ml:]) ^ binary.LittleEndian.Uint64(src[cand+ml:])
+						diff := loadU64LE(srcBase, uintptr(base+ml)) ^ loadU64LE(srcBase, uintptr(cand+ml))
 						if diff != 0 {
 							ml += bits.TrailingZeros64(diff) >> 3
 							goto emitRep0
 						}
 						ml += 8
 					}
-					for ml < maxL && src[base+ml] == src[cand+ml] {
+					for ml < maxL && qByte(srcBase, base+ml) == qByte(srcBase, cand+ml) {
 						ml++
 					}
 				emitRep0:
@@ -882,12 +933,14 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 					if mh == 15 {
 						lenRests = appendRest(lenRests, uint32(ml-minRepMatch)-15)
 					}
-					hb := hash4(binary.LittleEndian.Uint32(src[base:]), hashShift)
-					table[hb] = [2]uint32{table[hb][1], uint32(base)}
+					hb := hash4(loadU32LE(srcBase, uintptr(base)), hashShift)
+					tb := qTab2(tabBase, hb)
+					*tb = [2]uint32{tb[1], uint32(base)}
 					s = base + ml
 					if s-2 > base && s-2 <= sLimit {
-						he := hash4(binary.LittleEndian.Uint32(src[s-2:]), hashShift)
-						table[he] = [2]uint32{table[he][1], uint32(s - 2)}
+						he := hash4(loadU32LE(srcBase, uintptr(s-2)), hashShift)
+						te := qTab2(tabBase, he)
+						*te = [2]uint32{te[1], uint32(s - 2)}
 					}
 					nextEmit = s
 					continue
@@ -897,19 +950,21 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				u1 := uint32(cv >> 8)
 				h0 := hash4(u0, hashShift)
 				h1 := hash4(u1, hashShift)
-				b0 := table[h0]
-				table[h0] = [2]uint32{b0[1], uint32(s)}
-				b1 := table[h1]
-				table[h1] = [2]uint32{b1[1], uint32(s + 1)}
+				t0 := qTab2(tabBase, h0)
+				b0 := *t0
+				*t0 = [2]uint32{b0[1], uint32(s)}
+				t1 := qTab2(tabBase, h1)
+				b1 := *t1
+				*t1 = [2]uint32{b1[1], uint32(s + 1)}
 
 				var cand0 int
 				m0 := false
-				if cNear := int(b0[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u0 {
+				if cNear := int(b0[1]); cNear > 0 && loadU32LE(srcBase, uintptr(cNear)) == u0 {
 					cand0, m0 = cNear, true
-					if cFar := int(b0[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>32) && binary.LittleEndian.Uint32(src[cFar:]) == u0 && src[cFar+4] == byte(cv>>32) {
+					if cFar := int(b0[0]); cFar > 0 && cFar != cNear && qByte(srcBase, cNear+4) != byte(cv>>32) && loadU32LE(srcBase, uintptr(cFar)) == u0 && qByte(srcBase, cFar+4) == byte(cv>>32) {
 						cand0 = cFar
 					}
-				} else if cFar := int(b0[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u0 {
+				} else if cFar := int(b0[0]); cFar > 0 && cFar != cNear && loadU32LE(srcBase, uintptr(cFar)) == u0 {
 					cand0, m0 = cFar, true
 				}
 
@@ -917,29 +972,29 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				matched := false
 				if m0 {
 					matchBase, matchCand, matched = s, cand0, true
-					if src[cand0+4] != byte(cv>>32) {
+					if qByte(srcBase, cand0+4) != byte(cv>>32) {
 						var cand1 int
 						m1 := false
-						if cNear := int(b1[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u1 {
+						if cNear := int(b1[1]); cNear > 0 && loadU32LE(srcBase, uintptr(cNear)) == u1 {
 							cand1, m1 = cNear, true
-							if cFar := int(b1[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>40) && binary.LittleEndian.Uint32(src[cFar:]) == u1 && src[cFar+4] == byte(cv>>40) {
+							if cFar := int(b1[0]); cFar > 0 && cFar != cNear && qByte(srcBase, cNear+4) != byte(cv>>40) && loadU32LE(srcBase, uintptr(cFar)) == u1 && qByte(srcBase, cFar+4) == byte(cv>>40) {
 								cand1 = cFar
 							}
-						} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u1 {
+						} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && loadU32LE(srcBase, uintptr(cFar)) == u1 {
 							cand1, m1 = cFar, true
 						}
-						if m1 && src[cand1+4] == byte(cv>>40) {
+						if m1 && qByte(srcBase, cand1+4) == byte(cv>>40) {
 							matchBase, matchCand = s+1, cand1
 						}
 					}
 				} else {
-					if cNear := int(b1[1]); cNear > 0 && binary.LittleEndian.Uint32(src[cNear:]) == u1 {
+					if cNear := int(b1[1]); cNear > 0 && loadU32LE(srcBase, uintptr(cNear)) == u1 {
 						cand1 := cNear
-						if cFar := int(b1[0]); cFar > 0 && cFar != cNear && src[cNear+4] != byte(cv>>40) && binary.LittleEndian.Uint32(src[cFar:]) == u1 && src[cFar+4] == byte(cv>>40) {
+						if cFar := int(b1[0]); cFar > 0 && cFar != cNear && qByte(srcBase, cNear+4) != byte(cv>>40) && loadU32LE(srcBase, uintptr(cFar)) == u1 && qByte(srcBase, cFar+4) == byte(cv>>40) {
 							cand1 = cFar
 						}
 						matchBase, matchCand, matched = s+1, cand1, true
-					} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && binary.LittleEndian.Uint32(src[cFar:]) == u1 {
+					} else if cFar := int(b1[0]); cFar > 0 && cFar != cNear && loadU32LE(srcBase, uintptr(cFar)) == u1 {
 						matchBase, matchCand, matched = s+1, cFar, true
 					}
 				}
@@ -950,7 +1005,7 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				}
 
 				dist := matchBase - matchCand
-				for matchBase > nextEmit && matchCand > 0 && src[matchBase-1] == src[matchCand-1] {
+				for matchBase > nextEmit && matchCand > 0 && qByte(srcBase, matchBase-1) == qByte(srcBase, matchCand-1) {
 					matchBase--
 					matchCand--
 				}
@@ -958,14 +1013,14 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 				ml := 4
 				maxL := segEnd - matchBase
 				for ml+8 <= maxL {
-					diff := binary.LittleEndian.Uint64(src[matchBase+ml:]) ^ binary.LittleEndian.Uint64(src[matchCand+ml:])
+					diff := loadU64LE(srcBase, uintptr(matchBase+ml)) ^ loadU64LE(srcBase, uintptr(matchCand+ml))
 					if diff != 0 {
 						ml += bits.TrailingZeros64(diff) >> 3
 						goto gotMatch
 					}
 					ml += 8
 				}
-				for ml < maxL && src[matchBase+ml] == src[matchCand+ml] {
+				for ml < maxL && qByte(srcBase, matchBase+ml) == qByte(srcBase, matchCand+ml) {
 					ml++
 				}
 
@@ -1018,11 +1073,325 @@ func EncodeScratch(src []byte, ws *Workspace) []byte {
 
 				s = matchBase + ml
 				if s-2 > matchBase && s-2 <= sLimit {
-					he := hash4(binary.LittleEndian.Uint32(src[s-2:]), hashShift)
-					table[he] = [2]uint32{table[he][1], uint32(s - 2)}
+					he := hash4(loadU32LE(srcBase, uintptr(s-2)), hashShift)
+					te := qTab2(tabBase, he)
+					*te = [2]uint32{te[1], uint32(s - 2)}
 				}
 				nextEmit = s
 			}
+		}
+
+		if nextEmit < segEnd {
+			literals = append(literals, src[nextEmit:segEnd]...)
+		}
+		for extraBits > 0 {
+			extraBytes = append(extraBytes, byte(extraAcc))
+			extraAcc >>= 8
+			if extraBits >= 8 {
+				extraBits -= 8
+			} else {
+				extraBits = 0
+			}
+		}
+
+		ws.tokens = tokens
+		ws.litRests = litRests
+		ws.lenRests = lenRests
+		ws.literals = literals
+		ws.distCls = distCls
+		ws.extraBytes = extraBytes
+
+		out = encodeHuffStream(out, tokens, &ws.huffScratch)
+		out = encodeHuffStream(out, litRests, &ws.huffScratch)
+		out = encodeHuffStream(out, lenRests, &ws.huffScratch)
+		out = encodeHuffStream(out, literals, &ws.huffScratch)
+		out = encodeHuffStream(out, distCls, &ws.huffScratch)
+		out = putUvar(out, uint32(len(extraBytes)))
+		out = append(out, extraBytes...)
+
+		if len(out) >= n {
+			return nil
+		}
+	}
+
+	if len(out) >= n {
+		return nil
+	}
+	ws.outBuf = out
+	return out
+}
+
+func extendQuickMatch(srcBase unsafe.Pointer, a, b, startLen, maxL int) int {
+	ml := startLen
+	for ml+8 <= maxL {
+		diff := loadU64LE(srcBase, uintptr(a+ml)) ^ loadU64LE(srcBase, uintptr(b+ml))
+		if diff != 0 {
+			return ml + (bits.TrailingZeros64(diff) >> 3)
+		}
+		ml += 8
+	}
+	for ml < maxL && qByte(srcBase, a+ml) == qByte(srcBase, b+ml) {
+		ml++
+	}
+	return ml
+}
+
+// encodeScratchEffort2 runs a deeper 4-way 4-byte + 2-way 8-byte + rep[0..2] + 1-step lazy matchfinder
+// while emitting standard quick 4-way 11-bit Huffman streams (100% readable by all v1.0 decoders).
+func encodeScratchEffort2(src []byte, ws *Workspace) []byte {
+	n := len(src)
+	if n < 32 || n > MaxBlock {
+		return nil
+	}
+	if ws == nil {
+		ws = AcquireWorkspace()
+		defer ReleaseWorkspace(ws)
+	}
+
+	t4Bits := min(16, max(10, bits.Len(uint(n))-1))
+	t4Size := 1 << t4Bits
+	if cap(ws.hashTab4) < t4Size {
+		ws.hashTab4 = make([][4]uint32, t4Size)
+	} else {
+		ws.hashTab4 = ws.hashTab4[:t4Size]
+		clear(ws.hashTab4)
+	}
+	tab4 := ws.hashTab4
+	shift4 := uint(32 - t4Bits)
+
+	t8Bits := min(15, max(10, bits.Len(uint(n))-2))
+	t8Size := 1 << t8Bits
+	if cap(ws.hash8) < t8Size {
+		ws.hash8 = make([][2]uint32, t8Size)
+	} else {
+		ws.hash8 = ws.hash8[:t8Size]
+		clear(ws.hash8)
+	}
+	tab8 := ws.hash8
+	shift8 := uint(64 - t8Bits)
+
+	if cap(ws.outBuf) < n/2+64 {
+		ws.outBuf = make([]byte, 0, n/2+64)
+	}
+	out := ws.outBuf[:0]
+	rep := [3]int{1, 4, 8}
+
+	srcBase := unsafe.Pointer(unsafe.SliceData(src))
+	tab4Base := unsafe.Pointer(unsafe.SliceData(tab4))
+	tab8Base := unsafe.Pointer(unsafe.SliceData(tab8))
+
+	insertPos := func(p int) {
+		u8 := loadU64LE(srcBase, uintptr(p))
+		p1 := uint32(p + 1)
+		t4 := qTab4(tab4Base, hash4(uint32(u8), shift4))
+		b4 := *t4
+		*t4 = [4]uint32{b4[1], b4[2], b4[3], p1}
+		t8 := qTab2(tab8Base, hash8Quick(u8, shift8))
+		b8 := *t8
+		*t8 = [2]uint32{b8[1], p1}
+	}
+
+	for segStart := 0; segStart < n; segStart += segmentSize {
+		segEnd := min(n, segStart+segmentSize)
+		tokens := ws.tokens[:0]
+		litRests := ws.litRests[:0]
+		lenRests := ws.lenRests[:0]
+		literals := ws.literals[:0]
+		distCls := ws.distCls[:0]
+		extraBytes := ws.extraBytes[:0]
+		var extraAcc uint64
+		var extraBits uint
+
+		nextEmit := segStart
+		s := segStart
+		if s == 0 {
+			insertPos(0)
+			s = 1
+		}
+		sLimit := segEnd - 12
+
+		bestAt := func(p int, curRep [3]int) (bestLen int, bestDist int, bestScore int) {
+			u8 := loadU64LE(srcBase, uintptr(p))
+			u4 := uint32(u8)
+			u3 := u4 & 0xFFFFFF
+			maxL := segEnd - p
+			p1 := uint32(p + 1)
+
+			t4 := qTab4(tab4Base, hash4(u4, shift4))
+			b4 := *t4
+			*t4 = [4]uint32{b4[1], b4[2], b4[3], p1}
+
+			t8 := qTab2(tab8Base, hash8Quick(u8, shift8))
+			b8 := *t8
+			*t8 = [2]uint32{b8[1], p1}
+
+			for rIdx := range 3 {
+				d := curRep[rIdx]
+				if p >= d && (loadU32LE(srcBase, uintptr(p-d))&0xFFFFFF) == u3 {
+					ml := extendQuickMatch(srcBase, p-d, p, 3, maxL)
+					sc := ml*5 - 4 - rIdx
+					if sc > bestScore {
+						bestLen = ml
+						bestDist = d
+						bestScore = sc
+						if ml >= 48 {
+							return
+						}
+					}
+				}
+			}
+
+			guardLen := max(3, bestLen)
+			var guardByte byte
+			if guardLen < maxL {
+				guardByte = qByte(srcBase, p+guardLen)
+			}
+
+			for slot := 3; slot >= 0; slot-- {
+				c1 := b4[slot]
+				if c1 == 0 {
+					break
+				}
+				cand := int(c1 - 1)
+				if guardLen < maxL && qByte(srcBase, cand+guardLen) != guardByte {
+					continue
+				}
+				if loadU32LE(srcBase, uintptr(cand)) != u4 {
+					continue
+				}
+				ml := extendQuickMatch(srcBase, cand, p, 4, maxL)
+				d := p - cand
+				if ml == 4 && d > 32768 {
+					continue
+				}
+				sc := ml*5 - 8 - (bits.Len32(uint32(d)) >> 1)
+				if sc > bestScore {
+					bestLen = ml
+					bestDist = d
+					bestScore = sc
+					if ml >= 48 {
+						return
+					}
+					if ml > guardLen {
+						guardLen = ml
+						if guardLen < maxL {
+							guardByte = qByte(srcBase, p+guardLen)
+						}
+					}
+				}
+			}
+
+			if bestLen < 48 {
+				for slot := 1; slot >= 0; slot-- {
+					c1 := b8[slot]
+					if c1 == 0 {
+						break
+					}
+					cand := int(c1 - 1)
+					if loadU64LE(srcBase, uintptr(cand)) == u8 {
+						ml := extendQuickMatch(srcBase, cand, p, 8, maxL)
+						d := p - cand
+						sc := ml*5 - 8 - (bits.Len32(uint32(d)) >> 1)
+						if sc > bestScore {
+							bestLen = ml
+							bestDist = d
+							bestScore = sc
+							if ml >= 48 {
+								return
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+
+		for s <= sLimit {
+			ml, dist, sc := bestAt(s, rep)
+			if ml == 0 {
+				s += 1 + ((s - nextEmit) >> 5)
+				continue
+			}
+
+			insertedNext := false
+			if ml < 24 && s+1 <= sLimit {
+				ml1, dist1, sc1 := bestAt(s+1, rep)
+				insertedNext = true
+				if ml1 > 0 && sc1 > sc+4 {
+					s++
+					ml, dist = ml1, dist1
+					insertedNext = false
+				}
+			}
+
+			matchBase := s
+			matchCand := s - dist
+			for matchBase > nextEmit && matchCand > 0 && qByte(srcBase, matchBase-1) == qByte(srcBase, matchCand-1) {
+				matchBase--
+				matchCand--
+				ml++
+			}
+
+			var kind uint32
+			var minM int
+			switch dist {
+			case rep[0]:
+				kind, minM = 1, minRepMatch
+			case rep[1]:
+				kind, minM = 2, minRepMatch
+				rep[0], rep[1] = rep[1], rep[0]
+			case rep[2]:
+				kind, minM = 3, minRepMatch
+				rep[0], rep[1], rep[2] = rep[2], rep[0], rep[1]
+			default:
+				kind, minM = 0, minNewMatch
+				rep[0], rep[1], rep[2] = dist, rep[0], rep[1]
+			}
+
+			litLen := uint32(matchBase - nextEmit)
+			literals = append(literals, src[nextEmit:matchBase]...)
+			lh := min(litLen, 3)
+			mh := min(uint32(ml-minM), 15)
+			tokens = append(tokens, byte(lh|(kind<<2)|(mh<<4)))
+			if lh == 3 {
+				litRests = appendRest(litRests, litLen-3)
+			}
+			if mh == 15 {
+				lenRests = appendRest(lenRests, uint32(ml-minM)-15)
+			}
+			if kind == 0 {
+				cls, ebVal, ebCnt := distClassOf(uint32(dist - 1))
+				distCls = append(distCls, cls)
+				if ebCnt > 0 {
+					extraAcc |= uint64(ebVal) << extraBits
+					extraBits += uint(ebCnt)
+					if extraBits >= 32 {
+						extraBytes = append(extraBytes, byte(extraAcc), byte(extraAcc>>8), byte(extraAcc>>16), byte(extraAcc>>24))
+						extraAcc >>= 32
+						extraBits -= 32
+					}
+				}
+			}
+
+			endPos := matchBase + ml
+			firstIns := s + 1
+			if insertedNext {
+				firstIns = s + 2
+			}
+			if ml <= 16 {
+				for p := firstIns; p < endPos && p <= sLimit; p += 2 {
+					insertPos(p)
+				}
+			} else {
+				if firstIns < endPos && firstIns <= sLimit {
+					insertPos(firstIns)
+				}
+				if endPos-2 > firstIns && endPos-2 <= sLimit {
+					insertPos(endPos - 2)
+				}
+			}
+			s = endPos
+			nextEmit = s
 		}
 
 		if nextEmit < segEnd {
@@ -1140,11 +1509,110 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 		dClsPos := 0
 		extraBitPos := 0
 		maxExtraBits := extraLen * 8
+		litsLen := len(lits)
+		dstBase := unsafe.Pointer(unsafe.SliceData(dst))
+		litsBase := unsafe.Pointer(unsafe.SliceData(litsFull))
+		extraBase := unsafe.Pointer(unsafe.SliceData(extraBuf))
 
 		for _, tk := range toks {
 			litLen := int(tk & 3)
 			kind := (tk >> 2) & 3
 			matHead := int(tk >> 4)
+
+			// Fast common-token path: litLen in 0..2, matHead in 0..14 (total write <= 20 B <= 32 B slack).
+			if litLen < 3 && matHead < 15 && outPos+32 <= segEnd && litPos+8 <= litsLen {
+				var dist int
+				var matLen int
+				if kind == 0 {
+					if dClsPos >= len(dCls) {
+						return nil, false
+					}
+					cls := dCls[dClsPos]
+					dClsPos++
+					if int(cls) >= distClasses {
+						return nil, false
+					}
+					info := distTable[cls]
+					var ebVal uint32
+					if info.bits > 0 {
+						nb := int(info.bits)
+						if extraBitPos+nb > maxExtraBits {
+							return nil, false
+						}
+						ebVal = uint32(loadU64LE(extraBase, uintptr(extraBitPos>>3))>>uint(extraBitPos&7)) & ((uint32(1) << uint(nb)) - 1)
+						extraBitPos += nb
+					}
+					dist = int(info.base+(ebVal<<2)) + 1
+					rep[0], rep[1], rep[2] = dist, rep[0], rep[1]
+					matLen = minNewMatch + matHead
+				} else {
+					switch kind {
+					case 1:
+						dist = rep[0]
+					case 2:
+						dist = rep[1]
+						rep[0], rep[1] = rep[1], rep[0]
+					default:
+						dist = rep[2]
+						rep[0], rep[1], rep[2] = rep[2], rep[0], rep[1]
+					}
+					matLen = minRepMatch + matHead
+				}
+
+				if litLen > 0 {
+					storeU64LE(dstBase, uintptr(outPos), loadU64LE(litsBase, uintptr(litPos)))
+					outPos += litLen
+					litPos += litLen
+				}
+				if dist <= 0 || dist > outPos {
+					return nil, false
+				}
+				from := outPos - dist
+				if dist >= 8 {
+					storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+					if matLen > 8 {
+						storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
+						if matLen > 16 {
+							storeU32LE(dstBase, uintptr(outPos+16), loadU32LE(dstBase, uintptr(from+16)))
+						}
+					}
+				} else if dist == 1 {
+					pat := uint64(*(*byte)(unsafe.Add(dstBase, uintptr(from)))) * 0x0101010101010101
+					storeU64LE(dstBase, uintptr(outPos), pat)
+					if matLen > 8 {
+						storeU64LE(dstBase, uintptr(outPos+8), pat)
+						if matLen > 16 {
+							storeU32LE(dstBase, uintptr(outPos+16), uint32(pat))
+						}
+					}
+				} else if dist == 4 {
+					u32 := loadU32LE(dstBase, uintptr(from))
+					pat := uint64(u32) | (uint64(u32) << 32)
+					storeU64LE(dstBase, uintptr(outPos), pat)
+					if matLen > 8 {
+						storeU64LE(dstBase, uintptr(outPos+8), pat)
+						if matLen > 16 {
+							storeU32LE(dstBase, uintptr(outPos+16), u32)
+						}
+					}
+				} else if dist == 2 {
+					u16 := uint64(uint16(loadU32LE(dstBase, uintptr(from))))
+					pat := u16 * 0x0001000100010001
+					storeU64LE(dstBase, uintptr(outPos), pat)
+					if matLen > 8 {
+						storeU64LE(dstBase, uintptr(outPos+8), pat)
+						if matLen > 16 {
+							storeU32LE(dstBase, uintptr(outPos+16), uint32(pat))
+						}
+					}
+				} else {
+					for k := range matLen {
+						*(*byte)(unsafe.Add(dstBase, uintptr(outPos+k))) = *(*byte)(unsafe.Add(dstBase, uintptr(from+k)))
+					}
+				}
+				outPos += matLen
+				continue
+			}
 
 			if litLen == 3 {
 				if litRPos >= len(litR) {

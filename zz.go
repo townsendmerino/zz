@@ -95,6 +95,7 @@ func checksum32(data []byte) uint32 {
 
 type config struct {
 	level        int
+	fastEffort   int
 	workers      int
 	blockSize    int
 	openZips     bool
@@ -119,9 +120,10 @@ func (c *config) effectiveMaxOutput() uint64 {
 
 func defaultConfig() config {
 	return config{
-		level:     LevelDefault,
-		workers:   runtime.NumCPU(),
-		maxMemory: defaultLimit,
+		level:      LevelDefault,
+		fastEffort: 1,
+		workers:    runtime.NumCPU(),
+		maxMemory:  defaultLimit,
 	}
 }
 
@@ -144,6 +146,9 @@ func (c *config) effectiveBlockSize() int {
 	}
 	switch {
 	case c.level <= LevelFast:
+		if c.fastEffort >= 2 {
+			return 2 << 20
+		}
 		return 1 << 20
 	case c.level == LevelDefault:
 		return 2 << 20
@@ -164,6 +169,11 @@ func applyOptions(opts []Option) config {
 	} else if cfg.level > LevelBest {
 		cfg.level = LevelBest
 	}
+	if cfg.fastEffort < 1 {
+		cfg.fastEffort = 1
+	} else if cfg.fastEffort > 2 {
+		cfg.fastEffort = 2
+	}
 	if cfg.workers <= 0 {
 		cfg.workers = runtime.NumCPU()
 	}
@@ -182,6 +192,13 @@ type Option func(*config)
 // WithLevel sets the compression level ([LevelFast], [LevelDefault], or [LevelBest]).
 func WithLevel(level int) Option {
 	return func(c *config) { c.level = level }
+}
+
+// WithFastEffort sets the matchfinder effort (1 or 2) used at [LevelFast] (-1).
+// Effort 1 is the default high-speed 2-way matchfinder; effort 2 runs a deeper 4-way + 8-byte +
+// 1-step lazy matchfinder while emitting 100% v1.0 wire-compatible quick Huffman blocks.
+func WithFastEffort(effort int) Option {
+	return func(c *config) { c.fastEffort = effort }
 }
 
 // WithWorkers sets the maximum concurrent worker goroutines (<= 0 uses [runtime.NumCPU]).
@@ -280,14 +297,15 @@ func slicesOverlap(dst, src []byte) bool {
 }
 
 type laneWorkspace struct {
-	quickWS  quick.Workspace
-	lzWS     lz.Workspace
-	runWS    runs.Workspace
-	bwtWS    text.BWTWorkspace
-	lzpWS    text.LZPWorkspace
-	u32Arena []uint32
-	filtBuf  []byte
-	auxBuf   []byte
+	fastEffort int
+	quickWS    quick.Workspace
+	lzWS       lz.Workspace
+	runWS      runs.Workspace
+	bwtWS      text.BWTWorkspace
+	lzpWS      text.LZPWorkspace
+	u32Arena   []uint32
+	filtBuf    []byte
+	auxBuf     []byte
 }
 
 var laneWSPool = sync.Pool{
@@ -296,6 +314,7 @@ var laneWSPool = sync.Pool{
 
 func acquireLaneWS() *laneWorkspace {
 	ws := laneWSPool.Get().(*laneWorkspace)
+	ws.fastEffort = 1
 	ws.lzWS.SharedU32 = &ws.u32Arena
 	ws.bwtWS.SharedU32 = &ws.u32Arena
 	return ws
@@ -553,9 +572,9 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			if delta.EffectiveSampleEntropyQ16(work, dSpec) <= maxEntropyFastQ16 {
 				var comp []byte
 				if scratchOnly {
-					comp = quick.EncodeScratch(work, &ws.quickWS)
+					comp = quick.EncodeScratchEffort(work, &ws.quickWS, ws.fastEffort)
 				} else {
-					comp = quick.Encode(work, &ws.quickWS)
+					comp = quick.EncodeEffort(work, &ws.quickWS, ws.fastEffort)
 				}
 				if len(comp) > 0 {
 					eb.codec = codecQuick
@@ -947,6 +966,7 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
+		ws.fastEffort = cfg.fastEffort
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
 		dst = serializeFrameBlock(dst, &eb)
 		releaseLaneWS(ws)
@@ -974,6 +994,7 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 		go func() {
 			defer wg.Done()
 			ws := acquireLaneWS()
+			ws.fastEffort = cfg.fastEffort
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {
@@ -1306,6 +1327,7 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 		go func() {
 			defer wg.Done()
 			ws := acquireLaneWS()
+			ws.fastEffort = cfg.fastEffort
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {

@@ -74,13 +74,14 @@ func BWTEncode(src []byte, dst []byte, ws *BWTWorkspace) []byte {
 	pCp1 := int32(n - 2*q)
 	pCp0 := int32(n - 3*q)
 
-	_ = bwt[n-1]
+	srcBase := unsafe.Pointer(unsafe.SliceData(src))
+	bwtBase := unsafe.Pointer(unsafe.SliceData(bwt))
 	for k, p := range sa {
 		row := uint32(k + 1)
 		if p == 0 {
 			primaryIdx = row
 		} else {
-			bwt[outIdx] = src[p-1]
+			*(*byte)(unsafe.Add(bwtBase, uintptr(outIdx))) = *(*byte)(unsafe.Add(srcBase, uintptr(p-1)))
 			outIdx++
 		}
 		if q > 0 && (p == pCp2 || p == pCp1 || p == pCp0) {
@@ -237,28 +238,25 @@ func BWTDecodeParts(hdr20 []byte, bwt []byte, dst []byte, ws *BWTWorkspace) ([]b
 		return dst, true
 	}
 
-	// All lf entries satisfy (entry >> 8) <= n and cp0..cp3 <= n, so lfPtr indexing is always in-bounds.
+	// All lf entries satisfy (entry >> 8) <= n and cp0..cp3 <= n, so lfBase and dBase indexing are always in-bounds.
 	lfBase := unsafe.Pointer(unsafe.SliceData(lf))
 	r0, r1, r2, r3 := cp0, cp1, cp2, cp3
 	rem := n - 4*q
-	d0 := dst[rem : rem+q]
-	d1 := dst[rem+q : rem+2*q]
-	d2 := dst[rem+2*q : rem+3*q]
-	d3 := dst[rem+3*q : n]
-	_ = d0[q-1]
-	_ = d1[q-1]
-	_ = d2[q-1]
-	_ = d3[q-1]
+	dBase0 := unsafe.Pointer(unsafe.SliceData(dst[rem:]))
+	dBase1 := unsafe.Add(dBase0, uintptr(q))
+	dBase2 := unsafe.Add(dBase0, uintptr(2*q))
+	dBase3 := unsafe.Add(dBase0, uintptr(3*q))
 
 	for k := q - 1; k >= 0; k-- {
+		uk := uintptr(k)
 		e0 := *(*uint32)(unsafe.Add(lfBase, uintptr(r0)<<2))
 		e1 := *(*uint32)(unsafe.Add(lfBase, uintptr(r1)<<2))
 		e2 := *(*uint32)(unsafe.Add(lfBase, uintptr(r2)<<2))
 		e3 := *(*uint32)(unsafe.Add(lfBase, uintptr(r3)<<2))
-		d0[k] = byte(e0)
-		d1[k] = byte(e1)
-		d2[k] = byte(e2)
-		d3[k] = byte(e3)
+		*(*byte)(unsafe.Add(dBase0, uk)) = byte(e0)
+		*(*byte)(unsafe.Add(dBase1, uk)) = byte(e1)
+		*(*byte)(unsafe.Add(dBase2, uk)) = byte(e2)
+		*(*byte)(unsafe.Add(dBase3, uk)) = byte(e3)
 		r0 = e0 >> 8
 		r1 = e1 >> 8
 		r2 = e2 >> 8

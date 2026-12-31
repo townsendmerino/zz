@@ -2,6 +2,7 @@ package quick
 
 import (
 	"bytes"
+	"os"
 	"testing"
 )
 
@@ -40,19 +41,114 @@ func TestQuickRoundTripEdgeCases(t *testing.T) {
 	}
 
 	for idx, tc := range cases {
-		enc := Encode(tc, ws)
-		if len(enc) == 0 {
-			t.Fatalf("case %d: Encode returned nil", idx)
-		}
-		dec, ok := Decode(enc, len(tc), nil, ws)
-		if !ok || !bytes.Equal(dec, tc) {
-			t.Fatalf("case %d (len=%d): Decode mismatch ok=%v", idx, len(tc), ok)
-		}
-		// Truncated input must return ok=false without panicking
-		if len(enc) > 4 {
-			if _, okT := Decode(enc[:len(enc)/2], len(tc), nil, ws); okT {
-				t.Fatalf("case %d: truncated input unexpectedly succeeded", idx)
+		for _, effort := range []int{1, 2} {
+			enc := EncodeEffort(tc, ws, effort)
+			if len(enc) == 0 {
+				t.Fatalf("case %d effort %d: EncodeEffort returned nil", idx, effort)
 			}
+			dec, ok := Decode(enc, len(tc), nil, ws)
+			if !ok || !bytes.Equal(dec, tc) {
+				t.Fatalf("case %d effort %d (len=%d): Decode mismatch ok=%v", idx, effort, len(tc), ok)
+			}
+			// Truncated input must return ok=false without panicking
+			if len(enc) > 4 {
+				if _, okT := Decode(enc[:len(enc)/2], len(tc), nil, ws); okT {
+					t.Fatalf("case %d effort %d: truncated input unexpectedly succeeded", idx, effort)
+				}
+			}
+		}
+	}
+}
+
+func loadQuickTestBinary(tb testing.TB) []byte {
+	tb.Helper()
+	exePath, err := os.Executable()
+	if err != nil {
+		tb.Skip("os.Executable unavailable:", err)
+	}
+	raw, err := os.ReadFile(exePath)
+	if err != nil {
+		tb.Skip("ReadFile executable failed:", err)
+	}
+	if len(raw) > MaxBlock {
+		raw = raw[len(raw)/4 : len(raw)/4+MaxBlock]
+	}
+	return raw
+}
+
+func TestQuickEffort2RealBinaryProfile(t *testing.T) {
+	bin := loadQuickTestBinary(t)
+	srcCode, err := os.ReadFile("quick.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+
+	for _, sample := range []struct {
+		name string
+		data []byte
+	}{
+		{"quick.go", srcCode},
+		{"test_exe_2M", bin},
+	} {
+		e1 := EncodeEffort(sample.data, ws, 1)
+		e2 := EncodeEffort(sample.data, ws, 2)
+		if len(e1) == 0 || len(e2) == 0 {
+			t.Fatalf("%s: nil output (e1=%d, e2=%d)", sample.name, len(e1), len(e2))
+		}
+		d2, ok := Decode(e2, len(sample.data), nil, ws)
+		if !ok || !bytes.Equal(d2, sample.data) {
+			t.Fatalf("%s: effort-2 decode mismatch", sample.name)
+		}
+		t.Logf("%s (%d B): effort-1=%d B (%.2f%%), effort-2=%d B (%.2f%%, delta=%.2f%%)",
+			sample.name, len(sample.data),
+			len(e1), 100*float64(len(e1))/float64(len(sample.data)),
+			len(e2), 100*float64(len(e2))/float64(len(sample.data)),
+			100*float64(len(e2)-len(e1))/float64(len(e1)))
+		if len(e2) > len(e1) {
+			t.Fatalf("%s: effort-2 (%d B) larger than effort-1 (%d B)", sample.name, len(e2), len(e1))
+		}
+	}
+}
+
+func BenchmarkQuickBin2M_Effort1(b *testing.B) {
+	bin := loadQuickTestBinary(b)
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+	b.SetBytes(int64(len(bin)))
+	b.ResetTimer()
+	var sz int
+	for range b.N {
+		sz = len(EncodeScratchEffort(bin, ws, 1))
+	}
+	b.ReportMetric(100*float64(sz)/float64(len(bin)), "%_ratio")
+}
+
+func BenchmarkQuickBin2M_Effort2(b *testing.B) {
+	bin := loadQuickTestBinary(b)
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+	b.SetBytes(int64(len(bin)))
+	b.ResetTimer()
+	var sz int
+	for range b.N {
+		sz = len(EncodeScratchEffort(bin, ws, 2))
+	}
+	b.ReportMetric(100*float64(sz)/float64(len(bin)), "%_ratio")
+}
+
+func BenchmarkQuickBin2M_DecodeEffort2(b *testing.B) {
+	bin := loadQuickTestBinary(b)
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+	enc := EncodeEffort(bin, ws, 2)
+	dst := make([]byte, len(bin))
+	b.SetBytes(int64(len(bin)))
+	b.ResetTimer()
+	for range b.N {
+		if _, ok := Decode(enc, len(bin), dst, ws); !ok {
+			b.Fatal("decode failed")
 		}
 	}
 }

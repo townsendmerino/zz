@@ -313,3 +313,43 @@ func BenchmarkMix3DecodeAdaptWarm3(b *testing.B) {
 		}
 	}
 }
+
+func TestReciprocalDivTableExactness(t *testing.T) {
+	rng := uint64(0x9E3779B97F4A7C15)
+	for f := uint32(1); f <= ProbOne; f++ {
+		rcp := rcpTable[f]
+		maxRansY := uint32((uint64(f) << 17) - 1)
+		edges := []uint32{0, 1, f - 1, f, f + 1, maxRansY - 1, maxRansY, 0x7FFFFFFF, 0xFFFFFFFF}
+		for _, y := range edges {
+			q64, _ := uint64MulHi(uint64(y)<<1, rcp)
+			if uint32(q64) != y/f {
+				t.Fatalf("f=%d y=%d: got %d, want %d", f, y, uint32(q64), y/f)
+			}
+		}
+		for range 8 {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			y := uint32(rng)
+			q64, _ := uint64MulHi(uint64(y)<<1, rcp)
+			if uint32(q64) != y/f {
+				t.Fatalf("f=%d rand y=%d: got %d, want %d", f, y, uint32(q64), y/f)
+			}
+		}
+	}
+}
+
+func uint64MulHi(a, b uint64) (uint64, uint64) {
+	// Mirror bits.Mul64 without altering existing test imports if bits not imported.
+	const mask32 = (1 << 32) - 1
+	a0, a1 := a&mask32, a>>32
+	b0, b1 := b&mask32, b>>32
+	w0 := a0 * b0
+	t := a1*b0 + (w0 >> 32)
+	w1 := t & mask32
+	w2 := t >> 32
+	w1 += a0 * b1
+	hi := a1*b1 + w2 + (w1 >> 32)
+	lo := a * b
+	return hi, lo
+}

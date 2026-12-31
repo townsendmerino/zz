@@ -6,6 +6,7 @@ package cdf
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"unsafe"
 )
 
@@ -78,6 +79,18 @@ var (
 			}
 		}
 		return all
+	}()
+
+	// rcpTable[f] = ceil(2^63 / f) for f in 1..ProbOne (32768).
+	// For every uint32 y and every f in 1..32768, the high 64 bits of (uint64(y)<<1) * rcpTable[f]
+	// equal floor(y / f) identically (zero approximation error), replacing 15..26-cycle hardware UDIV/DIVL
+	// in Collector.Flush with a 1-cycle pipelined UMULH/MULQ.
+	rcpTable = func() [ProbOne + 1]uint64 {
+		var t [ProbOne + 1]uint64
+		for f := uint64(1); f <= ProbOne; f++ {
+			t[f] = ((uint64(1) << 63) + f - 1) / f
+		}
+		return t
 	}()
 )
 
@@ -520,28 +533,37 @@ func (c *Collector) Flush(dst []byte) []byte {
 	x := [4]uint32{RansLow, RansLow, RansLow, RansLow}
 	end := uintptr(len(dst))
 	dstBase := unsafe.Pointer(unsafe.SliceData(dst))
-	events := c.Events[:n]
-	for i := n - 1; i >= 0; i-- {
-		v := uint32(events[i])
-		f := (v >> 15) & 0x7fff
-		start := v & 0x7fff
-		stIdx := v >> 30
-		y := x[stIdx]
-		if f < rawBase {
-			if uint64(y) >= uint64(f)<<17 {
-				end -= 2
-				storeU16LE(dstBase, end, uint16(y))
-				y >>= 16
+	if n > 0 {
+		_ = c.Events[n-1]
+		evBase := unsafe.Pointer(unsafe.SliceData(c.Events))
+		rcpBase := unsafe.Pointer(&rcpTable[0])
+		for off := uintptr(n-1) << 2; ; off -= 4 {
+			v := *(*uint32)(unsafe.Add(evBase, off))
+			f := (v >> 15) & 0x7fff
+			start := v & 0x7fff
+			stIdx := v >> 30
+			y := x[stIdx]
+			if f < rawBase {
+				if uint64(y) >= uint64(f)<<17 {
+					end -= 2
+					storeU16LE(dstBase, end, uint16(y))
+					y >>= 16
+				}
+				rcp := *(*uint64)(unsafe.Add(rcpBase, uintptr(f)<<3))
+				q64, _ := bits.Mul64(uint64(y)<<1, rcp)
+				x[stIdx] = y + start + uint32(q64)*(ProbOne-f)
+			} else {
+				nb := f - rawBase
+				if nb != 0 && y >= uint32(1)<<(32-nb) {
+					end -= 2
+					storeU16LE(dstBase, end, uint16(y))
+					y >>= 16
+				}
+				x[stIdx] = (y << nb) | start
 			}
-			x[stIdx] = y + start + (y/f)*(ProbOne-f)
-		} else {
-			nb := f - rawBase
-			if nb != 0 && y >= uint32(1)<<(32-nb) {
-				end -= 2
-				storeU16LE(dstBase, end, uint16(y))
-				y >>= 16
+			if off == 0 {
+				break
 			}
-			x[stIdx] = (y << nb) | start
 		}
 	}
 	end -= uintptr(4 * states)
