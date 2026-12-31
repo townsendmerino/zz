@@ -553,11 +553,16 @@ func main() {
 		}
 	}
 
-	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(50)
+	if os.Getenv("GOMEMLIMIT") == "" && maxMem >= 64<<20 && maxMem < math.MaxInt64/2 {
+		debug.SetMemoryLimit(maxMem + maxMem/8)
 	}
-	if os.Getenv("GOMEMLIMIT") == "" && maxMem >= 256<<20 && maxMem < math.MaxInt64/2 {
-		debug.SetMemoryLimit(maxMem + maxMem/4)
+	if os.Getenv("GOGC") == "" {
+		isFastEncode := (cmd == "c" || cmd == "s" || cmd == "compress") && level == zz.LevelFast
+		if isFastEncode && maxMem >= 512<<20 {
+			debug.SetGCPercent(300)
+		} else {
+			debug.SetGCPercent(75)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), notifySignals()...)

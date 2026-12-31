@@ -152,3 +152,51 @@ func BenchmarkQuickBin2M_DecodeEffort2(b *testing.B) {
 		}
 	}
 }
+
+func TestQuickShortOffsetWildcopyExhaustive(t *testing.T) {
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+
+	// Test periodic repeat offsets 1..20 across interior and end-of-segment boundaries.
+	for period := 1; period <= 20; period++ {
+		for _, totalLen := range []int{64, 511, 4096, 65536 + 37} {
+			raw := make([]byte, totalLen)
+			for i := range period {
+				raw[i] = byte(0x31 + (i*37)%199)
+			}
+			pos := period
+			runIdx := 0
+			for pos < totalLen {
+				// Alternate periodic match runs and literal bursts so every dist=1..20 and ml=3..120 executes.
+				ml := min(totalLen-pos, 3+(runIdx*11)%97)
+				for k := range ml {
+					raw[pos+k] = raw[pos+k-period]
+				}
+				pos += ml
+				litL := min(totalLen-pos, (runIdx*5)%19)
+				for k := range litL {
+					raw[pos+k] = byte((pos + k*13 + period) & 0xFF)
+				}
+				pos += litL
+				// Re-seed period bytes if literals were emitted so next run repeats period cleanly.
+				if litL > 0 && pos+period <= totalLen {
+					for k := range period {
+						raw[pos+k] = byte(0x55 + (k*43+runIdx)%197)
+					}
+					pos += period
+				}
+				runIdx++
+			}
+			for _, eff := range []int{1, 2} {
+				enc := EncodeEffort(raw, ws, eff)
+				if len(enc) == 0 {
+					continue
+				}
+				dec, ok := Decode(enc, len(raw), nil, ws)
+				if !ok || !bytes.Equal(dec, raw) {
+					t.Fatalf("period=%d len=%d effort=%d round-trip mismatch (ok=%v)", period, totalLen, eff, ok)
+				}
+			}
+		}
+	}
+}

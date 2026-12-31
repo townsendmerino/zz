@@ -1,7 +1,7 @@
 package lz
 
 import (
-	"encoding/binary"
+	"unsafe"
 )
 
 func taintWordsFor(n int) int {
@@ -99,37 +99,85 @@ func copyOverlapTaintBits(t []uint64, outPos, dist, ml int) {
 	}
 }
 
+func wildcopyMatchBase(dstBase unsafe.Pointer, outPos, dist, ml int) {
+	from := outPos - dist
+	if dist >= 8 {
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		if ml <= 8 {
+			return
+		}
+		storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
+		if ml <= 16 {
+			return
+		}
+		if dist >= 16 {
+			for k := 16; k < ml; k += 16 {
+				storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(from+k)))
+				storeU64LE(dstBase, uintptr(outPos+k+8), loadU64LE(dstBase, uintptr(from+k+8)))
+			}
+			return
+		}
+		for k := 16; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(from+k)))
+		}
+		return
+	}
+	switch dist {
+	case 1:
+		pat := uint64(*(*byte)(unsafe.Add(dstBase, uintptr(from)))) * 0x0101010101010101
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 2:
+		u16 := uint64(uint16(loadU32LE(dstBase, uintptr(from))))
+		pat := u16 * 0x0001000100010001
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 4:
+		u32 := uint64(loadU32LE(dstBase, uintptr(from)))
+		pat := u32 | (u32 << 32)
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 3:
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		storeU64LE(dstBase, uintptr(outPos+3), loadU64LE(dstBase, uintptr(from)))
+		for k := 9; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(outPos+k-9)))
+		}
+	default: // dist == 5, 6, 7
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		storeU64LE(dstBase, uintptr(outPos+dist), loadU64LE(dstBase, uintptr(from)))
+		period := dist << 1
+		for k := period; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(outPos+k-period)))
+		}
+	}
+}
+
 func copyMatchFast(dst []byte, outPos, dist, ml, outLen int) {
+	if outPos+ml+16 <= outLen {
+		wildcopyMatchBase(unsafe.Pointer(unsafe.SliceData(dst)), outPos, dist, ml)
+		return
+	}
 	from := outPos - dist
 	if dist >= ml {
-		if ml <= 8 && outPos+8 <= outLen {
-			binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
-			return
-		}
-		if ml <= 16 && outPos+16 <= outLen {
-			binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
-			binary.LittleEndian.PutUint64(dst[outPos+8:], binary.LittleEndian.Uint64(dst[from+8:]))
-			return
-		}
 		copy(dst[outPos:outPos+ml], dst[from:from+ml])
 		return
 	}
-	if dist == 1 {
-		b := dst[from]
-		v := uint64(b) * 0x0101010101010101
-		end := outPos + ml
-		i := outPos
-		for ; i+8 <= end; i += 8 {
-			binary.LittleEndian.PutUint64(dst[i:], v)
-		}
-		for ; i < end; i++ {
-			dst[i] = b
-		}
-		return
-	}
-	copied := copy(dst[outPos:outPos+ml], dst[from:outPos])
-	for copied < ml {
-		copied += copy(dst[outPos+copied:outPos+ml], dst[outPos:outPos+copied])
+	dstBase := unsafe.Pointer(unsafe.SliceData(dst))
+	for k := range ml {
+		*(*byte)(unsafe.Add(dstBase, uintptr(outPos+k))) = *(*byte)(unsafe.Add(dstBase, uintptr(from+k)))
 	}
 }
 

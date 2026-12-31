@@ -420,20 +420,28 @@ func encodeHuffStream(dst []byte, src []byte, scratch *[]byte) []byte {
 		return append(dst, src...)
 	}
 
-	var h0, h1, h2, h3 [256]uint32
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		u := binary.LittleEndian.Uint32(src[i:])
-		h0[byte(u)]++
-		h1[byte(u>>8)]++
-		h2[byte(u>>16)]++
-		h3[byte(u>>24)]++
-	}
-	for ; i < n; i++ {
-		h0[src[i]]++
-	}
-	for k := range 256 {
-		h0[k] += h1[k] + h2[k] + h3[k]
+	var h0 [256]uint32
+	srcBase := unsafe.Pointer(unsafe.SliceData(src))
+	if n < 1024 {
+		for i := range n {
+			h0[*(*byte)(unsafe.Add(srcBase, uintptr(i)))]++
+		}
+	} else {
+		var h1, h2, h3 [256]uint32
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			u := loadU32LE(srcBase, uintptr(i))
+			h0[byte(u)]++
+			h1[byte(u>>8)]++
+			h2[byte(u>>16)]++
+			h3[byte(u>>24)]++
+		}
+		for ; i < n; i++ {
+			h0[*(*byte)(unsafe.Add(srcBase, uintptr(i)))]++
+		}
+		for k := range 256 {
+			h0[k] += h1[k] + h2[k] + h3[k]
+		}
 	}
 
 	var lengths [256]uint8
@@ -1502,257 +1510,14 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 			extraBuf = ws.decPad
 		}
 		litsFull := lits[:len(lits)+padSlack]
-
-		litPos := 0
-		litRPos := 0
-		lenRPos := 0
-		dClsPos := 0
-		extraBitPos := 0
-		maxExtraBits := extraLen * 8
-		litsLen := len(lits)
-		dstBase := unsafe.Pointer(unsafe.SliceData(dst))
-		litsBase := unsafe.Pointer(unsafe.SliceData(litsFull))
-		extraBase := unsafe.Pointer(unsafe.SliceData(extraBuf))
-
-		for _, tk := range toks {
-			litLen := int(tk & 3)
-			kind := (tk >> 2) & 3
-			matHead := int(tk >> 4)
-
-			// Fast common-token path: litLen in 0..2, matHead in 0..14 (total write <= 20 B <= 32 B slack).
-			if litLen < 3 && matHead < 15 && outPos+32 <= segEnd && litPos+8 <= litsLen {
-				var dist int
-				var matLen int
-				if kind == 0 {
-					if dClsPos >= len(dCls) {
-						return nil, false
-					}
-					cls := dCls[dClsPos]
-					dClsPos++
-					if int(cls) >= distClasses {
-						return nil, false
-					}
-					info := distTable[cls]
-					var ebVal uint32
-					if info.bits > 0 {
-						nb := int(info.bits)
-						if extraBitPos+nb > maxExtraBits {
-							return nil, false
-						}
-						ebVal = uint32(loadU64LE(extraBase, uintptr(extraBitPos>>3))>>uint(extraBitPos&7)) & ((uint32(1) << uint(nb)) - 1)
-						extraBitPos += nb
-					}
-					dist = int(info.base+(ebVal<<2)) + 1
-					rep[0], rep[1], rep[2] = dist, rep[0], rep[1]
-					matLen = minNewMatch + matHead
-				} else {
-					switch kind {
-					case 1:
-						dist = rep[0]
-					case 2:
-						dist = rep[1]
-						rep[0], rep[1] = rep[1], rep[0]
-					default:
-						dist = rep[2]
-						rep[0], rep[1], rep[2] = rep[2], rep[0], rep[1]
-					}
-					matLen = minRepMatch + matHead
-				}
-
-				if litLen > 0 {
-					storeU64LE(dstBase, uintptr(outPos), loadU64LE(litsBase, uintptr(litPos)))
-					outPos += litLen
-					litPos += litLen
-				}
-				if dist <= 0 || dist > outPos {
-					return nil, false
-				}
-				from := outPos - dist
-				if dist >= 8 {
-					storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
-					if matLen > 8 {
-						storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
-						if matLen > 16 {
-							storeU32LE(dstBase, uintptr(outPos+16), loadU32LE(dstBase, uintptr(from+16)))
-						}
-					}
-				} else if dist == 1 {
-					pat := uint64(*(*byte)(unsafe.Add(dstBase, uintptr(from)))) * 0x0101010101010101
-					storeU64LE(dstBase, uintptr(outPos), pat)
-					if matLen > 8 {
-						storeU64LE(dstBase, uintptr(outPos+8), pat)
-						if matLen > 16 {
-							storeU32LE(dstBase, uintptr(outPos+16), uint32(pat))
-						}
-					}
-				} else if dist == 4 {
-					u32 := loadU32LE(dstBase, uintptr(from))
-					pat := uint64(u32) | (uint64(u32) << 32)
-					storeU64LE(dstBase, uintptr(outPos), pat)
-					if matLen > 8 {
-						storeU64LE(dstBase, uintptr(outPos+8), pat)
-						if matLen > 16 {
-							storeU32LE(dstBase, uintptr(outPos+16), u32)
-						}
-					}
-				} else if dist == 2 {
-					u16 := uint64(uint16(loadU32LE(dstBase, uintptr(from))))
-					pat := u16 * 0x0001000100010001
-					storeU64LE(dstBase, uintptr(outPos), pat)
-					if matLen > 8 {
-						storeU64LE(dstBase, uintptr(outPos+8), pat)
-						if matLen > 16 {
-							storeU32LE(dstBase, uintptr(outPos+16), uint32(pat))
-						}
-					}
-				} else {
-					for k := range matLen {
-						*(*byte)(unsafe.Add(dstBase, uintptr(outPos+k))) = *(*byte)(unsafe.Add(dstBase, uintptr(from+k)))
-					}
-				}
-				outPos += matLen
-				continue
-			}
-
-			if litLen == 3 {
-				if litRPos >= len(litR) {
-					return nil, false
-				}
-				b := litR[litRPos]
-				litRPos++
-				litLen += int(b)
-				if b == 255 {
-					rest, np, ok := readRest(litR, litRPos)
-					if !ok {
-						return nil, false
-					}
-					litRPos = np
-					litLen += int(rest)
-				}
-			}
-			minM := minRepMatch
-			if kind == 0 {
-				minM = minNewMatch
-			}
-			matLen := minM + matHead
-			if matHead == 15 {
-				if lenRPos >= len(lenR) {
-					return nil, false
-				}
-				b := lenR[lenRPos]
-				lenRPos++
-				matLen += int(b)
-				if b == 255 {
-					rest, np, ok := readRest(lenR, lenRPos)
-					if !ok {
-						return nil, false
-					}
-					lenRPos = np
-					matLen += int(rest)
-				}
-			}
-
-			var dist int
-			switch kind {
-			case 0:
-				if dClsPos >= len(dCls) {
-					return nil, false
-				}
-				cls := dCls[dClsPos]
-				dClsPos++
-				if int(cls) >= distClasses {
-					return nil, false
-				}
-				info := distTable[cls]
-				var ebVal uint32
-				if info.bits > 0 {
-					nb := int(info.bits)
-					if extraBitPos+nb > maxExtraBits {
-						return nil, false
-					}
-					byteOff := extraBitPos >> 3
-					bitOff := uint(extraBitPos & 7)
-					ebVal = uint32(binary.LittleEndian.Uint64(extraBuf[byteOff:])>>bitOff) & ((uint32(1) << uint(nb)) - 1)
-					extraBitPos += nb
-				}
-				dist = int(info.base+(ebVal<<2)) + 1
-				rep[0], rep[1], rep[2] = dist, rep[0], rep[1]
-			case 1:
-				dist = rep[0]
-			case 2:
-				dist = rep[1]
-				rep[0], rep[1] = rep[1], rep[0]
-			case 3:
-				dist = rep[2]
-				rep[0], rep[1], rep[2] = rep[2], rep[0], rep[1]
-			}
-
-			if litLen > len(lits)-litPos || litLen > segEnd-outPos {
-				return nil, false
-			}
-			if litLen > 0 {
-				if litLen <= 8 && outPos+8 <= segEnd {
-					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(litsFull[litPos:]))
-				} else if litLen <= 16 && outPos+16 <= segEnd {
-					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(litsFull[litPos:]))
-					binary.LittleEndian.PutUint64(dst[outPos+8:], binary.LittleEndian.Uint64(litsFull[litPos+8:]))
-				} else {
-					copy(dst[outPos:outPos+litLen], lits[litPos:litPos+litLen])
-				}
-				outPos += litLen
-				litPos += litLen
-			}
-
-			if dist <= 0 || dist > outPos || matLen > segEnd-outPos {
-				return nil, false
-			}
-			from := outPos - dist
-			if dist >= 8 {
-				if matLen <= 8 && outPos+8 <= segEnd {
-					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
-				} else if matLen <= 16 && outPos+16 <= segEnd {
-					binary.LittleEndian.PutUint64(dst[outPos:], binary.LittleEndian.Uint64(dst[from:]))
-					binary.LittleEndian.PutUint64(dst[outPos+8:], binary.LittleEndian.Uint64(dst[from+8:]))
-				} else if dist >= matLen {
-					copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
-				} else {
-					copied := copy(dst[outPos:outPos+matLen], dst[from:outPos])
-					for copied < matLen {
-						copied += copy(dst[outPos+copied:outPos+matLen], dst[outPos:outPos+copied])
-					}
-				}
-			} else if dist == 1 {
-				b := dst[from]
-				pat := uint64(b) * 0x0101010101010101
-				end := outPos + matLen
-				k := outPos
-				for ; k+8 <= end; k += 8 {
-					binary.LittleEndian.PutUint64(dst[k:], pat)
-				}
-				for ; k < end; k++ {
-					dst[k] = b
-				}
-			} else if dist >= matLen {
-				copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
-			} else {
-				copied := copy(dst[outPos:outPos+matLen], dst[from:outPos])
-				for copied < matLen {
-					copied += copy(dst[outPos+copied:outPos+matLen], dst[outPos:outPos+copied])
-				}
-			}
-			outPos += matLen
-		}
-
-		tailLits := len(lits) - litPos
-		if tailLits != segEnd-outPos || litRPos != len(litR) || lenRPos != len(lenR) || dClsPos != len(dCls) {
+		var okSeg bool
+		outPos, okSeg = executeQuickSegment(
+			dst, outPos, segEnd,
+			toks, litR, lenR, lits, litsFull, dCls, extraBuf,
+			extraLen, &rep,
+		)
+		if !okSeg {
 			return nil, false
-		}
-		if (extraBitPos+7)>>3 != extraLen {
-			return nil, false
-		}
-		if tailLits > 0 {
-			copy(dst[outPos:outPos+tailLits], lits[litPos:])
-			outPos += tailLits
 		}
 	}
 
@@ -1760,4 +1525,289 @@ func Decode(src []byte, outLen int, dst []byte, ws *Workspace) ([]byte, bool) {
 		return nil, false
 	}
 	return dst, true
+}
+
+func wildcopyQuickMatch(dstBase unsafe.Pointer, outPos, dist, ml int) {
+	from := outPos - dist
+	if dist >= 8 {
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		if ml <= 8 {
+			return
+		}
+		storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
+		if ml <= 16 {
+			return
+		}
+		if dist >= 16 {
+			for k := 16; k < ml; k += 16 {
+				storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(from+k)))
+				storeU64LE(dstBase, uintptr(outPos+k+8), loadU64LE(dstBase, uintptr(from+k+8)))
+			}
+			return
+		}
+		for k := 16; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(from+k)))
+		}
+		return
+	}
+	switch dist {
+	case 1:
+		pat := uint64(*(*byte)(unsafe.Add(dstBase, uintptr(from)))) * 0x0101010101010101
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 2:
+		u16 := uint64(uint16(loadU32LE(dstBase, uintptr(from))))
+		pat := u16 * 0x0001000100010001
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 4:
+		u32 := uint64(loadU32LE(dstBase, uintptr(from)))
+		pat := u32 | (u32 << 32)
+		storeU64LE(dstBase, uintptr(outPos), pat)
+		storeU64LE(dstBase, uintptr(outPos+8), pat)
+		for k := 16; k < ml; k += 16 {
+			storeU64LE(dstBase, uintptr(outPos+k), pat)
+			storeU64LE(dstBase, uintptr(outPos+k+8), pat)
+		}
+	case 3:
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		storeU64LE(dstBase, uintptr(outPos+3), loadU64LE(dstBase, uintptr(from)))
+		for k := 9; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(outPos+k-9)))
+		}
+	default: // dist == 5, 6, 7
+		storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+		storeU64LE(dstBase, uintptr(outPos+dist), loadU64LE(dstBase, uintptr(from)))
+		period := dist << 1
+		for k := period; k < ml; k += 8 {
+			storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(dstBase, uintptr(outPos+k-period)))
+		}
+	}
+}
+
+// executeQuickSegment is outlined from Decode so Go's SSA register allocator dedicates its full
+// GP register budget to the LZ77 token/literal/match loop without spilling across decodeHuffStream.
+func executeQuickSegment(
+	dst []byte,
+	outPos, segEnd int,
+	toks, litR, lenR, lits, litsFull, dCls, extraBuf []byte,
+	extraLen int,
+	rep *[3]int,
+) (int, bool) {
+	litPos := 0
+	litRPos := 0
+	lenRPos := 0
+	dClsPos := 0
+	extraBitPos := 0
+	maxExtraBits := extraLen * 8
+	litsLen := len(lits)
+	litRLen := len(litR)
+	lenRLen := len(lenR)
+	dClsLen := len(dCls)
+
+	dstBase := unsafe.Pointer(unsafe.SliceData(dst))
+	litsBase := unsafe.Pointer(unsafe.SliceData(litsFull))
+	extraBase := unsafe.Pointer(unsafe.SliceData(extraBuf))
+	dClsBase := unsafe.Pointer(unsafe.SliceData(dCls))
+	r0, r1, r2 := rep[0], rep[1], rep[2]
+
+	for _, tk := range toks {
+		litLen := int(tk & 3)
+		kind := (tk >> 2) & 3
+		matHead := int(tk >> 4)
+
+		// Fast common-token path: litLen in 0..2, matHead in 0..14 (total write <= 20 B <= 36 B slack).
+		if litLen < 3 && matHead < 15 && outPos+36 <= segEnd && litPos+8 <= litsLen {
+			var dist int
+			var matLen int
+			if kind == 0 {
+				if dClsPos >= dClsLen {
+					return outPos, false
+				}
+				cls := *(*byte)(unsafe.Add(dClsBase, uintptr(dClsPos)))
+				dClsPos++
+				if int(cls) >= distClasses {
+					return outPos, false
+				}
+				info := distTable[cls]
+				var ebVal uint32
+				if info.bits > 0 {
+					nb := int(info.bits)
+					if extraBitPos+nb > maxExtraBits {
+						return outPos, false
+					}
+					ebVal = uint32(loadU64LE(extraBase, uintptr(extraBitPos>>3))>>uint(extraBitPos&7)) & ((uint32(1) << uint(nb)) - 1)
+					extraBitPos += nb
+				}
+				dist = int(info.base+(ebVal<<2)) + 1
+				r0, r1, r2 = dist, r0, r1
+				matLen = minNewMatch + matHead
+			} else {
+				switch kind {
+				case 1:
+					dist = r0
+				case 2:
+					dist = r1
+					r0, r1 = r1, r0
+				default:
+					dist = r2
+					r0, r1, r2 = r2, r0, r1
+				}
+				matLen = minRepMatch + matHead
+			}
+
+			if litLen > 0 {
+				storeU64LE(dstBase, uintptr(outPos), loadU64LE(litsBase, uintptr(litPos)))
+				outPos += litLen
+				litPos += litLen
+			}
+			if dist <= 0 || dist > outPos {
+				return outPos, false
+			}
+			from := outPos - dist
+			if dist >= 8 {
+				storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
+				if matLen > 8 {
+					storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
+					if matLen > 16 {
+						storeU32LE(dstBase, uintptr(outPos+16), loadU32LE(dstBase, uintptr(from+16)))
+					}
+				}
+			} else {
+				wildcopyQuickMatch(dstBase, outPos, dist, matLen)
+			}
+			outPos += matLen
+			continue
+		}
+
+		if litLen == 3 {
+			if litRPos >= litRLen {
+				return outPos, false
+			}
+			b := litR[litRPos]
+			litRPos++
+			litLen += int(b)
+			if b == 255 {
+				rest, np, ok := readRest(litR, litRPos)
+				if !ok {
+					return outPos, false
+				}
+				litRPos = np
+				litLen += int(rest)
+			}
+		}
+		minM := minRepMatch
+		if kind == 0 {
+			minM = minNewMatch
+		}
+		matLen := minM + matHead
+		if matHead == 15 {
+			if lenRPos >= lenRLen {
+				return outPos, false
+			}
+			b := lenR[lenRPos]
+			lenRPos++
+			matLen += int(b)
+			if b == 255 {
+				rest, np, ok := readRest(lenR, lenRPos)
+				if !ok {
+					return outPos, false
+				}
+				lenRPos = np
+				matLen += int(rest)
+			}
+		}
+
+		var dist int
+		switch kind {
+		case 0:
+			if dClsPos >= dClsLen {
+				return outPos, false
+			}
+			cls := *(*byte)(unsafe.Add(dClsBase, uintptr(dClsPos)))
+			dClsPos++
+			if int(cls) >= distClasses {
+				return outPos, false
+			}
+			info := distTable[cls]
+			var ebVal uint32
+			if info.bits > 0 {
+				nb := int(info.bits)
+				if extraBitPos+nb > maxExtraBits {
+					return outPos, false
+				}
+				ebVal = uint32(loadU64LE(extraBase, uintptr(extraBitPos>>3))>>uint(extraBitPos&7)) & ((uint32(1) << uint(nb)) - 1)
+				extraBitPos += nb
+			}
+			dist = int(info.base+(ebVal<<2)) + 1
+			r0, r1, r2 = dist, r0, r1
+		case 1:
+			dist = r0
+		case 2:
+			dist = r1
+			r0, r1 = r1, r0
+		case 3:
+			dist = r2
+			r0, r1, r2 = r2, r0, r1
+		}
+
+		if litLen > litsLen-litPos || litLen > segEnd-outPos {
+			return outPos, false
+		}
+		if litLen > 0 {
+			if litLen <= 128 && outPos+litLen+16 <= segEnd {
+				storeU64LE(dstBase, uintptr(outPos), loadU64LE(litsBase, uintptr(litPos)))
+				if litLen > 8 {
+					storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(litsBase, uintptr(litPos+8)))
+					for k := 16; k < litLen; k += 16 {
+						storeU64LE(dstBase, uintptr(outPos+k), loadU64LE(litsBase, uintptr(litPos+k)))
+						storeU64LE(dstBase, uintptr(outPos+k+8), loadU64LE(litsBase, uintptr(litPos+k+8)))
+					}
+				}
+			} else {
+				copy(dst[outPos:outPos+litLen], lits[litPos:litPos+litLen])
+			}
+			outPos += litLen
+			litPos += litLen
+		}
+
+		if dist <= 0 || dist > outPos || matLen > segEnd-outPos {
+			return outPos, false
+		}
+		if outPos+matLen+16 <= segEnd {
+			wildcopyQuickMatch(dstBase, outPos, dist, matLen)
+		} else {
+			from := outPos - dist
+			if dist >= matLen {
+				copy(dst[outPos:outPos+matLen], dst[from:from+matLen])
+			} else {
+				for k := range matLen {
+					*(*byte)(unsafe.Add(dstBase, uintptr(outPos+k))) = *(*byte)(unsafe.Add(dstBase, uintptr(from+k)))
+				}
+			}
+		}
+		outPos += matLen
+	}
+
+	tailLits := litsLen - litPos
+	if tailLits != segEnd-outPos || litRPos != litRLen || lenRPos != lenRLen || dClsPos != dClsLen {
+		return outPos, false
+	}
+	if (extraBitPos+7)>>3 != extraLen {
+		return outPos, false
+	}
+	if tailLits > 0 {
+		copy(dst[outPos:outPos+tailLits], lits[litPos:])
+		outPos += tailLits
+	}
+	rep[0], rep[1], rep[2] = r0, r1, r2
+	return outPos, true
 }

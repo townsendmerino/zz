@@ -519,22 +519,28 @@ func encodeStaticStream(dst []byte, src []byte, allow4Stripe bool, sw *staticANS
 		return append(dst, src...)
 	}
 
-	var h [4][256]uint32
-	i := 0
-	srcBase := unsafe.Pointer(unsafe.SliceData(src))
-	for ; i+4 <= n; i += 4 {
-		u := loadU32LE(srcBase, uintptr(i))
-		h[0][byte(u)]++
-		h[1][byte(u>>8)]++
-		h[2][byte(u>>16)]++
-		h[3][byte(u>>24)]++
-	}
-	for ; i < n; i++ {
-		h[0][src[i]]++
-	}
 	var hAll [256]uint32
-	for k := range 256 {
-		hAll[k] = h[0][k] + h[1][k] + h[2][k] + h[3][k]
+	var h [4][256]uint32
+	srcBase := unsafe.Pointer(unsafe.SliceData(src))
+	if !allow4Stripe && n < 1024 {
+		for i := range n {
+			hAll[*(*byte)(unsafe.Add(srcBase, uintptr(i)))]++
+		}
+	} else {
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			u := loadU32LE(srcBase, uintptr(i))
+			h[0][byte(u)]++
+			h[1][byte(u>>8)]++
+			h[2][byte(u>>16)]++
+			h[3][byte(u>>24)]++
+		}
+		for ; i < n; i++ {
+			h[0][*(*byte)(unsafe.Add(srcBase, uintptr(i)))]++
+		}
+		for k := range 256 {
+			hAll[k] = h[0][k] + h[1][k] + h[2][k] + h[3][k]
+		}
 	}
 
 	var norm0 [256]uint16
@@ -1624,7 +1630,7 @@ func DecodeStaticWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws
 			matHead := int(td.matHead)
 
 			// Fast common-token path when no cross-block taint is active.
-			if !hasBlockTaint && litLen < 3 && matHead < 11 && outPos+24 <= segEnd && (!useAlign4 && litPos+8 <= litsLen || useAlign4) {
+			if !hasBlockTaint && litLen < 3 && matHead < 11 && outPos+32 <= segEnd && (!useAlign4 && litPos+8 <= litsLen || useAlign4) {
 				var dist int
 				if kind == 0 {
 					if dClsPos >= len(dCls) {
@@ -1695,30 +1701,7 @@ func DecodeStaticWindowBudget(src []byte, blockStart, outLen int, dst []byte, ws
 					return nil, nil, false, false
 				}
 				if dist <= outPos {
-					from := outPos - dist
-					if dist >= 8 {
-						storeU64LE(dstBase, uintptr(outPos), loadU64LE(dstBase, uintptr(from)))
-						if matLen > 8 {
-							storeU64LE(dstBase, uintptr(outPos+8), loadU64LE(dstBase, uintptr(from+8)))
-						}
-					} else if dist == 1 {
-						pat := uint64(*(*byte)(unsafe.Add(dstBase, uintptr(from)))) * 0x0101010101010101
-						storeU64LE(dstBase, uintptr(outPos), pat)
-						if matLen > 8 {
-							storeU64LE(dstBase, uintptr(outPos+8), pat)
-						}
-					} else if dist == 4 {
-						u32 := loadU32LE(dstBase, uintptr(from))
-						pat := uint64(u32) | (uint64(u32) << 32)
-						storeU64LE(dstBase, uintptr(outPos), pat)
-						if matLen > 8 {
-							storeU64LE(dstBase, uintptr(outPos+8), pat)
-						}
-					} else {
-						for k := range matLen {
-							*(*byte)(unsafe.Add(dstBase, uintptr(outPos+k))) = *(*byte)(unsafe.Add(dstBase, uintptr(from+k)))
-						}
-					}
+					wildcopyMatchBase(dstBase, outPos, dist, matLen)
 					outPos += matLen
 					continue
 				}

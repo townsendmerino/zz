@@ -177,3 +177,67 @@ func BenchmarkStaticANSBin2M(b *testing.B) {
 		}
 	})
 }
+
+func TestCopyMatchFastAndStaticWildcopyExhaustive(t *testing.T) {
+	// 1. Direct oracle verification of copyMatchFast across every dist=1..24, ml=3..96, and tail slack 0..24.
+	for dist := 1; dist <= 24; dist++ {
+		for ml := 3; ml <= 96; ml++ {
+			for slack := 0; slack <= 24; slack += 3 {
+				outLen := dist + ml + slack
+				got := make([]byte, outLen+8)
+				want := make([]byte, outLen+8)
+				for i := range outLen + 8 {
+					b := byte(0xA5 ^ (i * 29))
+					got[i] = b
+					want[i] = b
+				}
+				for i := range dist {
+					b := byte(0x11 + (i*53)%239)
+					got[i] = b
+					want[i] = b
+				}
+				copyMatchFast(got[:outLen], dist, dist, ml, outLen)
+				for k := range ml {
+					want[dist+k] = want[k]
+				}
+				if !bytes.Equal(got[:dist+ml], want[:dist+ml]) {
+					t.Fatalf("copyMatchFast mismatch dist=%d ml=%d slack=%d", dist, ml, slack)
+				}
+				if !bytes.Equal(got[outLen:], want[outLen:]) {
+					t.Fatalf("copyMatchFast wrote past outLen dist=%d ml=%d slack=%d", dist, ml, slack)
+				}
+			}
+		}
+	}
+
+	// 2. End-to-end StaticANS and Adaptive rANS round-trips over periodic offset=1..20 patterns.
+	ws := AcquireWorkspace()
+	defer ReleaseWorkspace(ws)
+	for period := 1; period <= 20; period++ {
+		raw := make([]byte, 16384+period*3)
+		for i := range period {
+			raw[i] = byte(0x21 + (i*41)%211)
+		}
+		for i := period; i < len(raw); i++ {
+			if (i/97)%5 == 3 {
+				raw[i] = byte(i * 17)
+			} else {
+				raw[i] = raw[i-period]
+			}
+		}
+		sEnc := EncodeStatic(raw, ws, 2)
+		if len(sEnc) > 0 {
+			sDec, ok := DecodeStatic(sEnc, len(raw), nil, ws)
+			if !ok || !bytes.Equal(sDec, raw) {
+				t.Fatalf("StaticANS period=%d round-trip failed", period)
+			}
+		}
+		aEnc := Encode(raw, ws, 2)
+		if len(aEnc) > 0 {
+			aDec, ok := Decode(aEnc, len(raw), nil, ws)
+			if !ok || !bytes.Equal(aDec, raw) {
+				t.Fatalf("Adaptive LZ period=%d round-trip failed", period)
+			}
+		}
+	}
+}
