@@ -76,10 +76,11 @@ const (
 	maxPoolRetain          = 8 << 20
 	maxU32ArenaRetainBytes = 20 << 20
 
-	codecStored  uint8 = 0
-	codecQuick   uint8 = 1
-	codecLZ      uint8 = 2
-	codecTextBWT uint8 = 3
+	codecStored    uint8 = 0
+	codecQuick     uint8 = 1
+	codecLZ        uint8 = 2
+	codecTextBWT   uint8 = 3
+	codecStaticANS uint8 = 4
 
 	flagExeSpans uint8 = 1 << 3
 	flagDelta    uint8 = 1 << 4
@@ -96,6 +97,7 @@ func checksum32(data []byte) uint32 {
 type config struct {
 	level        int
 	fastEffort   int
+	staticANS    bool
 	workers      int
 	blockSize    int
 	openZips     bool
@@ -201,6 +203,13 @@ func WithFastEffort(effort int) Option {
 	return func(c *config) { c.fastEffort = effort }
 }
 
+// WithStaticANS enables the block-static 4-state/4-alignment tANS entropy backend
+// (codecStaticANS / laneStaticANS) for binary, executable, and structured LZ blocks at
+// [LevelDefault] (-2), trading ~1-2% binary ratio for 2.5x-5x faster pack and unpack throughput.
+func WithStaticANS(enable bool) Option {
+	return func(c *config) { c.staticANS = enable }
+}
+
 // WithWorkers sets the maximum concurrent worker goroutines (<= 0 uses [runtime.NumCPU]).
 func WithWorkers(n int) Option {
 	return func(c *config) { c.workers = n }
@@ -298,6 +307,7 @@ func slicesOverlap(dst, src []byte) bool {
 
 type laneWorkspace struct {
 	fastEffort int
+	staticANS  bool
 	quickWS    quick.Workspace
 	lzWS       lz.Workspace
 	runWS      runs.Workspace
@@ -315,6 +325,7 @@ var laneWSPool = sync.Pool{
 func acquireLaneWS() *laneWorkspace {
 	ws := laneWSPool.Get().(*laneWorkspace)
 	ws.fastEffort = 1
+	ws.staticANS = false
 	ws.lzWS.SharedU32 = &ws.u32Arena
 	ws.bwtWS.SharedU32 = &ws.u32Arena
 	return ws
@@ -593,12 +604,27 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		if len(spans) > 0 {
 			ws.filtBuf = append(ws.filtBuf[:0], chunk...)
 			exe.FilterForward(ws.filtBuf, spans)
-			comp := lz.Encode(ws.filtBuf, &ws.lzWS, level)
-			if len(comp) > 0 {
-				eb.codec = codecLZ
-				eb.exeSpans = spans
-				eb.payload = comp
-				return commitIfSmaller()
+			if ws.staticANS && level == LevelDefault {
+				var comp []byte
+				if scratchOnly {
+					comp = lz.EncodeStaticScratch(ws.filtBuf, &ws.lzWS, level)
+				} else {
+					comp = lz.EncodeStatic(ws.filtBuf, &ws.lzWS, level)
+				}
+				if len(comp) > 0 {
+					eb.codec = codecStaticANS
+					eb.exeSpans = spans
+					eb.payload = comp
+					return commitIfSmaller()
+				}
+			} else {
+				comp := lz.Encode(ws.filtBuf, &ws.lzWS, level)
+				if len(comp) > 0 {
+					eb.codec = codecLZ
+					eb.exeSpans = spans
+					eb.payload = comp
+					return commitIfSmaller()
+				}
 			}
 		}
 	}
@@ -695,10 +721,17 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		}
 
 		if tryLZ {
-			lzComp := lz.Encode(chunk, &ws.lzWS, level)
+			var lzComp []byte
+			lzCod := codecLZ
+			if ws.staticANS && level == LevelDefault {
+				lzComp = lz.EncodeStatic(chunk, &ws.lzWS, level)
+				lzCod = codecStaticANS
+			} else {
+				lzComp = lz.Encode(chunk, &ws.lzWS, level)
+			}
 			if len(lzComp) > 0 && (bestPayload == nil || len(lzComp) < len(bestPayload)+len(bestDict)) {
 				bestPayload = lzComp
-				bestCodec = codecLZ
+				bestCodec = lzCod
 				bestDict = nil
 				bestMidLen = 0
 				bestLzpLen = 0
@@ -724,12 +757,27 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 		return storeRaw()
 	}
 
-	lzComp := lz.Encode(work, &ws.lzWS, level)
-	if len(lzComp) > 0 {
-		eb.codec = codecLZ
-		eb.deltaSpec = dSpec
-		eb.payload = lzComp
-		return commitIfSmaller()
+	if ws.staticANS && level == LevelDefault {
+		var lzComp []byte
+		if scratchOnly {
+			lzComp = lz.EncodeStaticScratch(work, &ws.lzWS, level)
+		} else {
+			lzComp = lz.EncodeStatic(work, &ws.lzWS, level)
+		}
+		if len(lzComp) > 0 {
+			eb.codec = codecStaticANS
+			eb.deltaSpec = dSpec
+			eb.payload = lzComp
+			return commitIfSmaller()
+		}
+	} else {
+		lzComp := lz.Encode(work, &ws.lzWS, level)
+		if len(lzComp) > 0 {
+			eb.codec = codecLZ
+			eb.deltaSpec = dSpec
+			eb.payload = lzComp
+			return commitIfSmaller()
+		}
 	}
 
 	return storeRaw()
@@ -844,6 +892,13 @@ func decodeStandaloneBlock(pb *parsedFrameBlock, dst []byte, ws *laneWorkspace) 
 
 	case codecLZ:
 		dec, ok := lz.Decode(pb.payload, rawLen, dst, &ws.lzWS)
+		if !ok || len(dec) != rawLen {
+			return nil, ErrCorrupt
+		}
+		dst = dec
+
+	case codecStaticANS:
+		dec, ok := lz.DecodeStatic(pb.payload, rawLen, dst, &ws.lzWS)
 		if !ok || len(dec) != rawLen {
 			return nil, ErrCorrupt
 		}
@@ -967,6 +1022,7 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
 		ws.fastEffort = cfg.fastEffort
+		ws.staticANS = cfg.staticANS
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
 		dst = serializeFrameBlock(dst, &eb)
 		releaseLaneWS(ws)
@@ -995,6 +1051,7 @@ func Compress(dst, src []byte, opts ...Option) ([]byte, error) {
 			defer wg.Done()
 			ws := acquireLaneWS()
 			ws.fastEffort = cfg.fastEffort
+			ws.staticANS = cfg.staticANS
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {
@@ -1072,7 +1129,7 @@ func parseNextFrameBlock(r *bytes.Reader, src []byte) (pb parsedFrameBlock, isEO
 		return pb, false, 0, ErrCorrupt
 	}
 	pb.codec = flags & 0x07
-	if pb.codec > codecTextBWT {
+	if pb.codec > codecStaticANS {
 		return pb, false, 0, ErrCorrupt
 	}
 	if pb.codec == codecStored && flags != codecStored {
@@ -1328,6 +1385,7 @@ func Decompress(dst, src []byte, opts ...Option) ([]byte, error) {
 			defer wg.Done()
 			ws := acquireLaneWS()
 			ws.fastEffort = cfg.fastEffort
+			ws.staticANS = cfg.staticANS
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {

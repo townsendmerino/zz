@@ -38,6 +38,11 @@ func FuzzDecompress(f *testing.F) {
 			}
 		}
 	}
+	for _, s := range samples {
+		if c, err := zz.Compress(nil, s, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true)); err == nil {
+			f.Add(c)
+		}
+	}
 	f.Add([]byte("ZFRM\x00\x02\x00\x80\x02\x01\x10\x00\x00\x00\x00\x03\x02\x00\x01\x01\x01\x00\x00\x00\x00"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -73,22 +78,35 @@ func FuzzCompressRoundTrip(f *testing.F) {
 		if len(src) > 256*1024 {
 			src = src[:256*1024]
 		}
-		lvl := int(lvlRaw%3) + 1
+		mode := int(lvlRaw % 5)
 		workers := int(workersRaw%4) + 1
+		opts := []zz.Option{zz.WithBlockSize(64 * 1024), zz.WithWorkers(workers)}
+		switch mode {
+		case 0:
+			opts = append(opts, zz.WithLevel(zz.LevelFast))
+		case 1:
+			opts = append(opts, zz.WithLevel(zz.LevelDefault))
+		case 2:
+			opts = append(opts, zz.WithLevel(zz.LevelBest))
+		case 3:
+			opts = append(opts, zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2))
+		default:
+			opts = append(opts, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true))
+		}
 
-		comp, err := zz.Compress(nil, src, zz.WithLevel(lvl), zz.WithBlockSize(64*1024), zz.WithWorkers(workers))
+		comp, err := zz.Compress(nil, src, opts...)
 		if err != nil {
-			t.Fatalf("Compress(len=%d, L%d): %v", len(src), lvl, err)
+			t.Fatalf("Compress(len=%d, mode=%d): %v", len(src), mode, err)
 		}
 		if len(comp) > zz.MaxCompressedLen(len(src)) {
 			t.Fatalf("len(comp)=%d > MaxCompressedLen(%d)=%d", len(comp), len(src), zz.MaxCompressedLen(len(src)))
 		}
 		got, err := zz.Decompress(nil, comp, zz.WithWorkers(workers))
 		if err != nil {
-			t.Fatalf("Decompress(len=%d, L%d): %v", len(src), lvl, err)
+			t.Fatalf("Decompress(len=%d, mode=%d): %v", len(src), mode, err)
 		}
 		if !bytes.Equal(got, src) {
-			t.Fatalf("round-trip mismatch (len=%d, got=%d, L%d)", len(src), len(got), lvl)
+			t.Fatalf("round-trip mismatch (len=%d, got=%d, mode=%d)", len(src), len(got), mode)
 		}
 	})
 }
@@ -113,6 +131,12 @@ func FuzzOpenArchive(f *testing.F) {
 	for _, lvl := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
 		var buf bytes.Buffer
 		if err := zz.PackFiles(&buf, files, zz.WithLevel(lvl), zz.WithZipOpen(true)); err == nil {
+			f.Add(buf.Bytes())
+		}
+	}
+	{
+		var buf bytes.Buffer
+		if err := zz.PackFiles(&buf, files, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithZipOpen(true)); err == nil {
 			f.Add(buf.Bytes())
 		}
 	}

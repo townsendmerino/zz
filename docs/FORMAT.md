@@ -47,7 +47,8 @@ Each non-terminal block begins with `rawLen` (`uvarint`), constrained to `1 <= r
      - `1` (`codecQuick`): Fast 2-way LZ77 + 4-stream 11-bit canonical table Huffman (`rawLen <= 2 MiB`, or `midLen <= 2 MiB` when `flagWordDict` is set).
      - `2` (`codecLZ`): Context-mixed 16-lane 4-state rANS + LZ77.
      - `3` (`codecTextBWT`): SA-IS Burrows-Wheeler Transform (20-byte header) + 3-state adaptive rANS run coder (`bwtLen < 16 MiB`).
-     - `4..7`: Reserved; MUST be rejected with `ErrCorrupt`.
+     - `4` (`codecStaticANS`): Block-static 4-state/4-alignment 11-bit tANS + LZ77 (allows `flagExeSpans` OR `flagDelta`, never both; `flagWordDict` and `flagLZP` MUST be `0`).
+     - `5..7`: Reserved; MUST be rejected with `ErrCorrupt`.
    - Bit `3` (`0x08`, `flagExeSpans`): Executable machine-code filter spans follow.
    - Bit `4` (`0x10`, `flagDelta`): Structured or spatial `deltaSpec` header follows.
    - Bit `5` (`0x20`, `flagWordDict`): Per-block `WordDict` dictionary and intermediate length follow.
@@ -135,7 +136,8 @@ Decoding the `compIdxLen` index slice produces `rawIdxLen` bytes containing:
        - `3` (`laneExe`): Block-local EXE filter + LZ + rANS (`hasSpans` MUST be `1`; `usedDict`, `usedLZP`, and `hasDelta` MUST be `0`).
        - `4` (`laneGenericLZ`): Cross-block window + `FarIndex` LZ + rANS (bits `4..7` MUST be `0`).
        - `5` (`laneQuick`): Table-Huffman LZ (`rawLen <= 2 MiB` or `midLen <= 2 MiB`; allows at most one of `usedDict`, `hasSpans`, or `hasDelta`; `usedLZP` MUST be `0`).
-       - `6..15`: Reserved; MUST be rejected with `ErrCorrupt`.
+       - `6` (`laneStaticANS`): Block-static 4-state/4-alignment 11-bit tANS + full-window/`FarIndex` LZ (allows at most one of `hasSpans` or `hasDelta`; `usedDict` and `usedLZP` MUST be `0`).
+       - `7..15`: Reserved; MUST be rejected with `ErrCorrupt`.
      - Bit `4` (`0x10`): `usedDict` (requires shared `WordDict` present and `1 <= midLen < rawLen`).
      - Bit `5` (`0x20`): `usedLZP` (`laneTextBWT` only).
      - Bit `6` (`0x40`): `hasSpans`.
@@ -166,7 +168,8 @@ When `PackDir` archives inputs exceeding the single-solid threshold (`min(256 Mi
 ## 4. Sub-Codec Bitstream Summary
 
 - **`internal/quick` (`codecQuick` / `laneQuick`):** Columnar 2-way 4-byte hash LZ77 (3 repeat offsets, `MaxBlock = 2 MiB`, `256 KiB` segments) + 4-way interleaved 11-bit canonical table Huffman (`huffMaxBits = 11`, LSB-first 64-bit bitstreams) over 5 symbol streams: `literals`, `tokens` (`litlen`, `matchlen`, `repflag`), `litRests`, `lenRests`, and `distCls` (`84` classes) + raw extra offset bits.
-- **`internal/lz` (`codecLZ` / `laneGenericLZ` / `laneExe` / `laneTextLZ`) + `internal/cdf`:** 16-symbol adaptive `Cdf16` cumulative probability models (`1/32768` fixed-point scale, floor `16`) combined via 2-way or 3-way online Expectation-Maximization weight mixing and coded by a 4-state interleaved 32-bit rANS coder (`RansLow = 1 << 16`, segmented at 64 KiB literal boundaries so 24-bit segment headers never overflow). Supports 3 repeat-offset slots and cross-block `FarIndex` anchors in `ZARC`.
+- **`internal/lz` (`codecLZ` / `laneGenericLZ` / `laneExe` / `laneTextLZ`) + `internal/cdf`:** 16-symbol adaptive `Cdf16` cumulative probability models (`1/32768` fixed-point scale, floor `16`) combined via 2-way or 3-way online Expectation-Maximization weight mixing and coded by a 4-state interleaved 32-bit rANS coder (`RansLow = 1 << 16`, segmented at 64 KiB literal boundaries so 24-bit segment headers never overflow). Supports 4 repeat-offset slots and cross-block `FarIndex` anchors in `ZARC`.
+- **`internal/lz` (`codecStaticANS` / `laneStaticANS`):** Full 32-bit window + `FarIndex` + 4-entry repeat-offset LZ77 (`minMatch = 3`) segmented into `256 KiB` static entropy windows and coded via 4-state interleaved 11-bit (`2048`-state) tANS / Finite State Entropy over 5 symbol streams (`tokens`, `litRests`, `lenRests`, `literals` or 4 `(pos & 3)` alignment-locked literal lanes, and `distCls`) + packed extra offset/length bits.
 - **`internal/text` + `internal/runs` (`codecTextBWT` / `laneTextBWT`):**
   - `WordDict`: Scans `[A-Za-z_][A-Za-z0-9_]*` identifier/prose tokens and assigns top-scoring tokens (plus implied trailing-space variants) to dynamically selected unused 1-byte and 2-byte prefix codes, reserving the rarest byte as a 2-byte literal escape when all 256 byte values occur in the sample.
   - `LZP`: Order-6 (48-bit preceding context) 64K-entry hash table prediction replacing context-predicted repeats (`>= minLen`, multiple of 8, `>= 32`) with a dynamically chosen rarest-byte escape + encoded length.

@@ -159,6 +159,7 @@ func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
 	if nBlocks == 1 {
 		ws := acquireLaneWS()
 		ws.fastEffort = w.cfg.fastEffort
+		ws.staticANS = w.cfg.staticANS
 		eb := encodeStandaloneBlock(chunk, w.cfg.level, ws, true)
 		err := w.writeEncodedBlock(&eb)
 		releaseLaneWS(ws)
@@ -182,6 +183,7 @@ func (w *Writer) encodeAndWriteChunk(chunk []byte) error {
 			defer wg.Done()
 			ws := acquireLaneWS()
 			ws.fastEffort = w.cfg.fastEffort
+			ws.staticANS = w.cfg.staticANS
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := w.cfg.ctxErr(); err != nil {
@@ -306,6 +308,7 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 	if len(src) <= bSize {
 		ws := acquireLaneWS()
 		ws.fastEffort = cfg.fastEffort
+		ws.staticANS = cfg.staticANS
 		eb := encodeStandaloneBlock(src, cfg.level, ws, true)
 		hb := append(hdrBuf[:0], frameMagic...)
 		hb = append(hb, 0)
@@ -382,6 +385,7 @@ func CompressTo(dst io.Writer, src []byte, opts ...Option) error {
 			defer wg.Done()
 			ws := acquireLaneWS()
 			ws.fastEffort = cfg.fastEffort
+			ws.staticANS = cfg.staticANS
 			defer releaseLaneWS(ws)
 			for idx := range jobCh {
 				if err := cfg.ctxErr(); err != nil {
@@ -738,7 +742,7 @@ func (r *Reader) decodeNextBlock() error {
 			return ErrCorrupt
 		}
 		pb.codec = flags & 0x07
-		if pb.codec > codecTextBWT {
+		if pb.codec > codecStaticANS {
 			return ErrCorrupt
 		}
 		if pb.codec == codecStored && flags != codecStored {

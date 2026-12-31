@@ -372,6 +372,7 @@ type Workspace struct {
 	out       []byte
 	opt       []optNode
 	prices    *optPrices
+	staticWS  *staticANSWorkspace
 }
 
 var wsPool = sync.Pool{
@@ -412,6 +413,9 @@ func (ws *Workspace) Trim(maxBytes int) {
 	}
 	if cap(ws.opt)*32 > maxBytes {
 		ws.opt = nil
+	}
+	if ws.staticWS != nil {
+		ws.staticWS.trim(maxBytes)
 	}
 }
 

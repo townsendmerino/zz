@@ -56,6 +56,7 @@ Other commands:
 Flags:
   -1, -2, -3              Compression level: Fast (-1), Default (-2), Best (-3)
   --fast-effort <1|2>     Matchfinder effort at -1 (2 = deeper 100%% v1.0 wire-compatible quick)
+  --static-ans            Use fast block-static 4-state/4-alignment tANS binary backend at -2
   -z, --open-zips         Losslessly decompose .zip/.jar/.whl DEFLATE entries for dedup
   --strict-paths          Fail instead of skipping non-portable relative paths during directory walks
   -j <N>                  Maximum worker goroutines (default: NumCPU)
@@ -430,6 +431,7 @@ func main() {
 	maxMem := min(int64(2<<30), int64(uint(math.MaxInt)>>2))
 	quiet := false
 	fastEffort := 1
+	staticANS := false
 
 	var posArgs []string
 	args := os.Args[2:]
@@ -459,6 +461,8 @@ func main() {
 			openZips = true
 		case a == "--strict-paths":
 			strictPaths = true
+		case a == "--static-ans":
+			staticANS = true
 		case a == "--fast-effort":
 			if i+1 >= len(args) {
 				failUsage()
@@ -564,6 +568,7 @@ func main() {
 	opts := []zz.Option{
 		zz.WithLevel(level),
 		zz.WithFastEffort(fastEffort),
+		zz.WithStaticANS(staticANS),
 		zz.WithWorkers(workers),
 		zz.WithZipOpen(openZips),
 		zz.WithStrictPaths(strictPaths),

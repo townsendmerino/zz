@@ -66,6 +66,7 @@ const (
 	laneExe       uint8 = 3
 	laneGenericLZ uint8 = 4
 	laneQuick     uint8 = 5
+	laneStaticANS uint8 = 6
 )
 
 // File represents a file or directory in a multi-file archive.
@@ -2484,6 +2485,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 				defer wg.Done()
 				ws := acquireLaneWS()
 				ws.fastEffort = cfg.fastEffort
+				ws.staticANS = cfg.staticANS
 				defer releaseLaneWS(ws)
 
 				for rb := range jobCh {
@@ -2541,19 +2543,35 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							if spanBytes*3 >= len(chunk) {
 								ws.filtBuf = append(ws.filtBuf[:0], chunk...)
 								exe.FilterForward(ws.filtBuf, spans)
-								comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
-								if len(comp) > 0 && len(comp) < len(chunk) {
-									bestPayload = comp
-									bestLane = laneExe
-									bestSpans = spans
+								if ws.staticANS && effort == LevelDefault {
+									comp := lz.EncodeStatic(ws.filtBuf, &ws.lzWS, effort)
+									if len(comp) > 0 && len(comp) < len(chunk) {
+										bestPayload = comp
+										bestLane = laneStaticANS
+										bestSpans = spans
+									}
+								} else {
+									comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+									if len(comp) > 0 && len(comp) < len(chunk) {
+										bestPayload = comp
+										bestLane = laneExe
+										bestSpans = spans
+									}
 								}
 							}
 							if effort >= LevelBest || bestPayload == nil {
-								lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+								var lzComp []byte
+								candLane := laneGenericLZ
+								if ws.staticANS && effort == LevelDefault {
+									lzComp = lz.EncodeStaticWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+									candLane = laneStaticANS
+								} else {
+									lzComp = lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+								}
 								if len(lzComp) > 0 && len(lzComp) < len(chunk) &&
 									(bestPayload == nil || len(lzComp) <= len(bestPayload)+len(bestSpans)*8) {
 									bestPayload = lzComp
-									bestLane = laneGenericLZ
+									bestLane = candLane
 									bestSpans = nil
 								}
 							}
@@ -2649,10 +2667,17 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 						}
 
 						if tryStreamLZ {
-							lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+							var lzComp []byte
+							candLane := laneGenericLZ
+							if ws.staticANS && effort == LevelDefault {
+								lzComp = lz.EncodeStaticWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+								candLane = laneStaticANS
+							} else {
+								lzComp = lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+							}
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) && (bestPayload == nil || len(lzComp) < len(bestPayload)) {
 								bestPayload = lzComp
-								bestLane = laneGenericLZ
+								bestLane = candLane
 								bestUsedDict = false
 								bestUsedLZP = false
 								bestMidLen = 0
@@ -2674,7 +2699,14 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 
 					if !rb.alreadyExeFilt && !rb.isText {
 						if ds, filt := selectVerifiedArchiveDeltaSpec(live, rb.liveStart, rb.liveEnd, getFarIdx, effort, ws); !ds.IsZero() {
-							lzComp := lz.Encode(filt, &ws.lzWS, effort)
+							var lzComp []byte
+							dLane := laneTextLZ
+							if ws.staticANS && effort == LevelDefault {
+								lzComp = lz.EncodeStatic(filt, &ws.lzWS, effort)
+								dLane = laneStaticANS
+							} else {
+								lzComp = lz.Encode(filt, &ws.lzWS, effort)
+							}
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) {
 								if effort >= LevelBest && len(rawBlocks) > 1 {
 									winComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
@@ -2685,7 +2717,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 										continue
 									}
 								}
-								bm.lane = laneTextLZ
+								bm.lane = dLane
 								bm.deltaSpec = ds
 								bm.payload = lzComp
 								metas[rb.idx] = bm
@@ -2701,9 +2733,16 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 						continue
 					}
 
-					lzComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+					var lzComp []byte
+					genLane := laneGenericLZ
+					if ws.staticANS && effort == LevelDefault {
+						lzComp = lz.EncodeStaticWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+						genLane = laneStaticANS
+					} else {
+						lzComp = lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+					}
 					if len(lzComp) > 0 && len(lzComp) < len(chunk) {
-						bm.lane = laneGenericLZ
+						bm.lane = genLane
 						bm.payload = lzComp
 					} else {
 						bm.lane = laneStored
@@ -3322,7 +3361,7 @@ func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsed
 		bm.usedLZP = (flags & (1 << 5)) != 0
 		hasSpans := (flags & (1 << 6)) != 0
 		hasDelta := (flags & (1 << 7)) != 0
-		if bm.lane > laneQuick {
+		if bm.lane > laneStaticANS {
 			return nil, ErrCorrupt
 		}
 		switch bm.lane {
@@ -3351,6 +3390,10 @@ func parseArchiveIndex(rawIndex []byte, cfg config, fullArchive []byte) (*parsed
 				return nil, ErrCorrupt
 			}
 			if (!bm.usedDict && rl > quick.MaxBlock) || (bm.usedDict && ml > quick.MaxBlock) {
+				return nil, ErrCorrupt
+			}
+		case laneStaticANS:
+			if bm.usedDict || bm.usedLZP || (hasSpans && hasDelta) {
 				return nil, ErrCorrupt
 			}
 		}
@@ -3565,6 +3608,7 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 				defer wg.Done()
 				ws := acquireLaneWS()
 				ws.fastEffort = cfg.fastEffort
+				ws.staticANS = cfg.staticANS
 				defer releaseLaneWS(ws)
 
 				for jb := range jobCh {
@@ -3640,6 +3684,41 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 						copy(target, dec)
 						deferredPerBlock[jb.idx] = def
 						hasDef = len(def) > 0
+
+					case laneStaticANS:
+						if len(bm.spans) > 0 {
+							dec, ok := lz.DecodeStatic(bm.payload, rawL, target, &ws.lzWS)
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							exe.FilterInverse(dec, bm.spans)
+							copy(target, dec)
+						} else if !bm.deltaSpec.IsZero() {
+							dec, ok := lz.DecodeStatic(bm.payload, rawL, target, &ws.lzWS)
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							if !delta.DecodeSpecInPlace(dec, bm.deltaSpec, &ws.auxBuf) {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, dec)
+						} else {
+							dec, def, ok, limEx := lz.DecodeStaticWindowBudget(bm.payload, jb.liveOff, rawL, target, &ws.lzWS, &defBudget)
+							if limEx {
+								errOnce.Do(func() { decErr = ErrLimitExceeded })
+								return
+							}
+							if !ok {
+								errOnce.Do(func() { decErr = ErrCorrupt })
+								return
+							}
+							copy(target, dec)
+							deferredPerBlock[jb.idx] = def
+							hasDef = len(def) > 0
+						}
 
 					case laneTextLZ:
 						if bm.usedDict {
@@ -3765,6 +3844,7 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 		}
 	}
 
+	var defBlockIdxs []int
 	for bIdx, defs := range deferredPerBlock {
 		if len(defs) == 0 {
 			continue
@@ -3784,13 +3864,45 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 				}
 			}
 		}
-		jb := jobs[bIdx]
-		target := live[jb.liveOff : jb.liveOff+int(jb.meta.rawLen)]
-		if checksum32(target) != jb.meta.crc {
+		defBlockIdxs = append(defBlockIdxs, bIdx)
+	}
+	deferredPerBlock = nil
+	if len(defBlockIdxs) == 1 || cfg.workers <= 1 {
+		for _, bIdx := range defBlockIdxs {
+			jb := jobs[bIdx]
+			target := live[jb.liveOff : jb.liveOff+int(jb.meta.rawLen)]
+			if checksum32(target) != jb.meta.crc {
+				return nil, ErrChecksum
+			}
+		}
+	} else if len(defBlockIdxs) > 1 {
+		var crcBad atomic.Bool
+		var cwg sync.WaitGroup
+		nCW := min(cfg.workers, len(defBlockIdxs))
+		var nextIdx atomic.Int32
+		cwg.Add(nCW)
+		for range nCW {
+			go func() {
+				defer cwg.Done()
+				for {
+					k := int(nextIdx.Add(1) - 1)
+					if k >= len(defBlockIdxs) || crcBad.Load() {
+						return
+					}
+					jb := jobs[defBlockIdxs[k]]
+					target := live[jb.liveOff : jb.liveOff+int(jb.meta.rawLen)]
+					if checksum32(target) != jb.meta.crc {
+						crcBad.Store(true)
+						return
+					}
+				}
+			}()
+		}
+		cwg.Wait()
+		if crcBad.Load() {
 			return nil, ErrChecksum
 		}
 	}
-	deferredPerBlock = nil
 
 	var stream []byte
 	if len(copies) == 0 {

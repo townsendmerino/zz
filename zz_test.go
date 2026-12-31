@@ -713,3 +713,98 @@ func TestFastEffort2WireCompatibleRoundTrip(t *testing.T) {
 		t.Fatalf("UnpackBytes content mismatch")
 	}
 }
+
+func TestStaticANSRoundTripDeterminismAndRejections(t *testing.T) {
+	armData := makeSyntheticARM64Code(512 << 10)
+	elfData := makeSyntheticELF64X86_64(512 << 10)
+	colData := makeSyntheticCol32Table(512 << 10)
+	txtData := makeSyntheticText(512 << 10)
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"arm64", armData},
+		{"elf64_x86_64", elfData},
+		{"col32_table", colData},
+		{"mixed_stream", bytes.Join([][]byte{armData[:128<<10], colData[:128<<10], txtData[:128<<10]}, nil)},
+	} {
+		c1, err := zz.Compress(nil, tc.data, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithBlockSize(128<<10), zz.WithWorkers(1))
+		if err != nil {
+			t.Fatalf("%s Compress w=1: %v", tc.name, err)
+		}
+		c4, err := zz.Compress(nil, tc.data, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithBlockSize(128<<10), zz.WithWorkers(4))
+		if err != nil {
+			t.Fatalf("%s Compress w=4: %v", tc.name, err)
+		}
+		if !bytes.Equal(c1, c4) {
+			t.Fatalf("%s w=1 vs w=4 stream non-deterministic", tc.name)
+		}
+		var wBuf bytes.Buffer
+		zw, err := zz.NewWriter(&wBuf, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithBlockSize(128<<10), zz.WithWorkers(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := zw.Write(tc.data); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(c1, wBuf.Bytes()) {
+			t.Fatalf("%s Compress vs NewWriter mismatch", tc.name)
+		}
+		dec, err := zz.Decompress(nil, c1, zz.WithWorkers(3))
+		if err != nil || !bytes.Equal(dec, tc.data) {
+			t.Fatalf("%s Decompress mismatch: %v", tc.name, err)
+		}
+		zr, err := zz.NewReader(bytes.NewReader(c1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decR, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil || !bytes.Equal(decR, tc.data) {
+			t.Fatalf("%s Reader mismatch: %v", tc.name, err)
+		}
+	}
+
+	// Solid archive with cross-file FarIndex + EXE prefilter + Delta + Text BWT
+	files := []zz.File{
+		{Path: "bin/a_arm64", Data: armData, Mode: 0755},
+		{Path: "bin/b_arm64_near", Data: append(append([]byte(nil), armData[:256<<10]...), elfData[:128<<10]...), Mode: 0755},
+		{Path: "bin/c_elf64", Data: elfData, Mode: 0755},
+		{Path: "data/table.bin", Data: colData, Mode: 0644},
+		{Path: "src/app.go", Data: txtData, Mode: 0644},
+	}
+	var a1, a4 bytes.Buffer
+	if err := zz.PackFiles(&a1, files, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithBlockSize(256<<10), zz.WithWorkers(1)); err != nil {
+		t.Fatalf("PackFiles w=1: %v", err)
+	}
+	if err := zz.PackFiles(&a4, files, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true), zz.WithBlockSize(256<<10), zz.WithWorkers(4)); err != nil {
+		t.Fatalf("PackFiles w=4: %v", err)
+	}
+	if !bytes.Equal(a1.Bytes(), a4.Bytes()) {
+		t.Fatalf("PackFiles StaticANS w=1 vs w=4 non-deterministic")
+	}
+	if cnt, _, err := zz.VerifyArchive(bytes.NewReader(a1.Bytes())); err != nil || cnt != len(files) {
+		t.Fatalf("VerifyArchive: cnt=%d err=%v", cnt, err)
+	}
+	gotFiles, err := zz.UnpackBytes(a1.Bytes(), zz.WithWorkers(4))
+	if err != nil || len(gotFiles) != len(files) {
+		t.Fatalf("UnpackBytes: err=%v len=%d", err, len(gotFiles))
+	}
+	for i, want := range files {
+		if !bytes.Equal(gotFiles[i].Data, want.Data) {
+			t.Fatalf("entry %s payload mismatch", want.Path)
+		}
+	}
+
+	// Reject reserved codec=5 and invalid flagWordDict|codecStaticANS (0x24) with ErrCorrupt.
+	for _, badFlags := range []byte{5, 0x24, 0x44} {
+		badFrame := []byte("ZFRM\x00\x02\x00\x40" + string(badFlags) + "\x04\x00\x00\x00\x00\x5a\x02\x00\x00\x00\x00\x00\x00\x00")
+		if _, err := zz.Decompress(nil, badFrame); !errors.Is(err, zz.ErrCorrupt) {
+			t.Fatalf("Decompress(flags=0x%02x): got %v, want ErrCorrupt", badFlags, err)
+		}
+	}
+}

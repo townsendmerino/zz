@@ -310,6 +310,45 @@ func TestCrossISAWireDeterminism(t *testing.T) {
 			}
 		}
 	}
+
+	// Also lock cross-ISA determinism for Tier 2A (--fast-effort=2) and Tier 2B (--static-ans).
+	for _, extra := range []struct {
+		name           string
+		opts           []zz.Option
+		wantStreamHash string
+		wantArchHash   string
+	}{
+		{
+			name:           "L1_FastEffort2",
+			opts:           []zz.Option{zz.WithLevel(zz.LevelFast), zz.WithFastEffort(2)},
+			wantStreamHash: "6789e898c0d6ad3ecc5e75ff53de10da17c7087d406347be1a0725e810270822",
+			wantArchHash:   "fe6d8221eef6989e806c64ef5c798d77266c6a0bbc7694e6284ce93b2bac2d4c",
+		},
+		{
+			name:           "L2_StaticANS",
+			opts:           []zz.Option{zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true)},
+			wantStreamHash: "7ef23e46720232a38116847cd8de26d37078afb826d2f4e37cf9cb977b203574",
+			wantArchHash:   "98f90ae8c938dea78eb6af583954c6c34337724833b6051865b84617f000779b",
+		},
+	} {
+		for _, wCnt := range []int{1, 4} {
+			sOpts := append(append([]zz.Option(nil), extra.opts...), zz.WithBlockSize(64*1024), zz.WithWorkers(wCnt))
+			enc, err := zz.Compress(nil, streamPayload, sOpts...)
+			if err != nil {
+				t.Fatalf("%s Compress w=%d: %v", extra.name, wCnt, err)
+			}
+			if got := hexHash(enc); got != extra.wantStreamHash {
+				t.Errorf("%s stream w=%d SHA-256=%s, want %s", extra.name, wCnt, got, extra.wantStreamHash)
+			}
+			var b bytes.Buffer
+			if err := zz.PackFiles(&b, archFiles, sOpts...); err != nil {
+				t.Fatalf("%s PackFiles w=%d: %v", extra.name, wCnt, err)
+			}
+			if got := hexHash(b.Bytes()); got != extra.wantArchHash {
+				t.Errorf("%s arch w=%d SHA-256=%s, want %s", extra.name, wCnt, got, extra.wantArchHash)
+			}
+		}
+	}
 }
 
 func hexHash(b []byte) string {

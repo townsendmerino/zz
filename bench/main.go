@@ -287,6 +287,16 @@ func runGoLibraryBenchmarks(title string, raw []byte, zzOnly bool) {
 			},
 		},
 		{
+			name:  "zz LevelDefault (-2, static-ans)",
+			iters: 5,
+			enc: func(src, dst []byte) ([]byte, error) {
+				return zz.Compress(dst[:0], src, zz.WithLevel(zz.LevelDefault), zz.WithStaticANS(true))
+			},
+			dec: func(comp, dst []byte) ([]byte, error) {
+				return zz.Decompress(dst[:0], comp)
+			},
+		},
+		{
 			name:  "zz LevelDefault (-2)",
 			iters: 3,
 			enc: func(src, dst []byte) ([]byte, error) {
@@ -679,6 +689,7 @@ func runCLIBenchmarks(zzBin, title, dirPath string, workDir string, zzOnly bool)
 	}{
 		{"zz -1 (Fast)", []string{"-1"}},
 		{"zz -1 --fast-effort=2", []string{"-1", "--fast-effort=2"}},
+		{"zz -2 --static-ans", []string{"-2", "--static-ans"}},
 		{"zz -2 (Default)", []string{"-2"}},
 		{"zz -3 (Best)", []string{"-3"}},
 	} {
