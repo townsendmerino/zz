@@ -131,7 +131,7 @@ func segmentedBudgets(cfg config) (segTarget uint64, streamChunkBytes int, err e
 	return uint64(sc), int(sc), nil
 }
 
-func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes uint64, availBeforeSeg int64, cfg config, ownSegFiles bool) error {
+func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes uint64, availBeforeSeg int64, cfg config, ownSegFiles bool, ps *packScratch) error {
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
 	fitsBudget := func(avail int64) bool {
 		sLen := segBuf.Len()
@@ -143,7 +143,7 @@ func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes 
 
 	if !cfg.openZips {
 		segBuf.Reset()
-		if err := packArchiveToWriter(segBuf, segFiles, cfg, ownSegFiles); err != nil {
+		if err := packArchiveToWriterWithScratch(segBuf, segFiles, cfg, ownSegFiles, ps); err != nil {
 			if errors.Is(err, errNeedsSegmented) {
 				return ErrLimitExceeded
 			}
@@ -191,7 +191,7 @@ func packSolidSegmentBounded(segBuf *bytes.Buffer, segFiles []File, segRawBytes 
 	closedCfg := cfg
 	closedCfg.openZips = false
 	closedCfg.zipBudgetCap = 0
-	if pErr := packArchiveToWriter(segBuf, segFiles, closedCfg, ownSegFiles); pErr != nil {
+	if pErr := packArchiveToWriterWithScratch(segBuf, segFiles, closedCfg, ownSegFiles, ps); pErr != nil {
 		if errors.Is(pErr, errNeedsSegmented) {
 			return ErrLimitExceeded
 		}
@@ -345,6 +345,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
+	var ps packScratch
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
 	trackRetained := totalAllBytes <= uint64(cfg.maxMemory)
 	var retainedBeforeSeg uint64
@@ -370,7 +371,7 @@ func packFilesSegmented(w io.Writer, files []File, cfg config) error {
 					ModTime: e.modTime,
 				}
 			}
-			if err := packSolidSegmentBounded(&segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, false); err != nil {
+			if err := packSolidSegmentBounded(&segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, false, &ps); err != nil {
 				return err
 			}
 			if err := writeUvarToWriter(bw, uint64(segBuf.Len())); err != nil {
@@ -895,8 +896,29 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 		return err
 	}
 
-	// Step 3: Stream each segment in bounded RAM directly to bw.
-	var streamRawBuf []byte
+	// Step 3: Stream each segment in bounded RAM directly to bw, reusing segment scratch buffers across iterations.
+	var ps packScratch
+	slabUsers := 0
+	for sIdx := range segments {
+		seg := &segments[sIdx]
+		if seg.kind == segKindSolid {
+			slabUsers++
+			if int(seg.rawBytes) > ps.slabCapHint {
+				ps.slabCapHint = int(seg.rawBytes)
+			}
+			if len(seg.entryIdxs) > 1 && int(seg.rawBytes) > ps.streamCapHint {
+				ps.streamCapHint = int(seg.rawBytes)
+			}
+		} else {
+			slabUsers++
+			if streamChunkBytes > ps.slabCapHint {
+				ps.slabCapHint = streamChunkBytes
+			}
+		}
+	}
+	if slabUsers < 2 {
+		ps.slabCapHint = 0
+	}
 	var compChunkBuf bytes.Buffer
 	var segBuf bytes.Buffer
 	trackRetained := walkTotal <= uint64(cfg.maxMemory)
@@ -912,7 +934,7 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 			availBeforeSeg = cfg.maxMemory - int64(retainedBeforeSeg)
 		}
 		if seg.kind == segKindSolid {
-			if err := writeSolidSegmentFromRoot(bw, &segBuf, osRoot, entries, seg, availBeforeSeg, cfg); err != nil {
+			if err := writeSolidSegmentFromRoot(bw, &segBuf, osRoot, entries, seg, availBeforeSeg, cfg, &ps); err != nil {
 				return err
 			}
 		} else {
@@ -928,10 +950,10 @@ func packDirAuto(w io.Writer, root string, cfg config) error {
 				}
 				return fmt.Errorf("%w: non-regular file %q", fs.ErrInvalid, e.path)
 			}
-			if cap(streamRawBuf) < streamChunkBytes {
-				streamRawBuf = make([]byte, streamChunkBytes)
+			if cap(ps.fileSlab) < streamChunkBytes {
+				ps.fileSlab = make([]byte, streamChunkBytes)
 			}
-			err := streamLargeFileSegment(bw, &compChunkBuf, f, e.path, e.size, e.crc, streamRawBuf[:streamChunkBytes], cfg)
+			err := streamLargeFileSegment(bw, &compChunkBuf, f, e.path, e.size, e.crc, ps.fileSlab[:streamChunkBytes], cfg)
 			_ = f.Close()
 			if err != nil {
 				return err
@@ -1227,8 +1249,26 @@ func writeUvarToWriter(w io.Writer, v uint64) error {
 	return err
 }
 
-func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *os.Root, entries []segPlanEntry, seg *segPlanSegment, availBeforeSeg int64, cfg config) error {
+func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *os.Root, entries []segPlanEntry, seg *segPlanSegment, availBeforeSeg int64, cfg config, ps *packScratch) error {
 	segFiles := make([]File, len(seg.entryIdxs))
+	offsets := make([]int, len(seg.entryIdxs))
+	totalSegBytes := 0
+	for ord, eIdx := range seg.entryIdxs {
+		offsets[ord] = totalSegBytes
+		totalSegBytes += int(entries[eIdx].size)
+	}
+	var slab []byte
+	useSharedSlab := ps != nil && (cap(ps.fileSlab) >= totalSegBytes || ps.slabCapHint > 0)
+	if totalSegBytes > 0 && useSharedSlab {
+		if cap(ps.fileSlab) >= totalSegBytes {
+			slab = ps.fileSlab[:totalSegBytes]
+		} else {
+			allocCap := max(totalSegBytes, ps.slabCapHint)
+			slab = make([]byte, totalSegBytes, allocCap)
+			ps.fileSlab = slab
+		}
+	}
+
 	var next atomic.Int64
 	var readErr error
 	var errOnce sync.Once
@@ -1238,6 +1278,8 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 	for range nW {
 		go func() {
 			defer wg.Done()
+			cur := rootDirCursor{top: osRoot}
+			defer cur.close()
 			for {
 				ord := int(next.Add(1) - 1)
 				if ord >= len(seg.entryIdxs) {
@@ -1248,7 +1290,12 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 					return
 				}
 				e := &entries[seg.entryIdxs[ord]]
-				f, oErr := osRoot.Open(filepath.FromSlash(e.path))
+				parRoot, baseName, sErr := cur.split(filepath.FromSlash(e.path))
+				if sErr != nil {
+					errOnce.Do(func() { readErr = sErr })
+					return
+				}
+				f, oErr := parRoot.Open(baseName)
 				if oErr != nil {
 					errOnce.Do(func() { readErr = oErr })
 					return
@@ -1264,7 +1311,14 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 					})
 					return
 				}
-				buf := make([]byte, int(e.size))
+				sz := int(e.size)
+				var buf []byte
+				if useSharedSlab {
+					off := offsets[ord]
+					buf = slab[off : off+sz : off+sz]
+				} else if sz > 0 {
+					buf = make([]byte, sz)
+				}
 				_, rErr := io.ReadFull(f, buf)
 				var extra [1]byte
 				nExtra, _ := f.Read(extra[:])
@@ -1295,11 +1349,12 @@ func writeSolidSegmentFromRoot(bw *bufio.Writer, segBuf *bytes.Buffer, osRoot *o
 		}()
 	}
 	wg.Wait()
+	offsets = nil
 	if readErr != nil {
 		return readErr
 	}
 
-	if err := packSolidSegmentBounded(segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, true); err != nil {
+	if err := packSolidSegmentBounded(segBuf, segFiles, seg.rawBytes, availBeforeSeg, cfg, true, ps); err != nil {
 		return err
 	}
 	segFiles = nil
@@ -1694,7 +1749,7 @@ func VerifyArchive(r io.Reader, opts ...Option) (fileCount int, totalBytes int64
 		return 0, 0, err
 	}
 	if peekArchFlags(rawIndex) != archFlagSegmented {
-		files, err := unpackClassicFilesAfterIndex(rawIndex, r, cfg)
+		files, err := unpackClassicFilesAfterIndexMode(rawIndex, r, cfg, nil, true)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1716,7 +1771,15 @@ func VerifyArchive(r io.Reader, opts ...Option) (fileCount int, totalBytes int64
 	}
 
 	var rawScratch []byte
+	var sc unpackScratch
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
+	for s := range parsed.segments {
+		if parsed.segments[s].kind == segKindSolid && parsed.segments[s].rawBytes <= maxChunkCap {
+			if int(parsed.segments[s].rawBytes) > sc.liveCapHint {
+				sc.liveCapHint = int(parsed.segments[s].rawBytes)
+			}
+		}
+	}
 
 	for s := range parsed.segments {
 		if err := cfg.ctxErr(); err != nil {
@@ -1731,16 +1794,17 @@ func VerifyArchive(r io.Reader, opts ...Option) (fileCount int, totalBytes int64
 			if segLenU == 0 || segLenU >= maxChunkCap {
 				return 0, 0, ErrLimitExceeded
 			}
-			segBytes, err := readSliceBounded(r, int(segLenU))
+			segBytes, err := readSliceBoundedInto(sc.compBuf[:0], r, int(segLenU))
 			if err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 					return 0, 0, ErrCorrupt
 				}
 				return 0, 0, err
 			}
+			sc.compBuf = segBytes[:0]
 			segCfg := cfg
 			segCfg.maxMemory = cfg.maxMemory - int64(len(segBytes))
-			segFiles, err := unpackArchiveBytes(segBytes, segCfg)
+			segFiles, err := unpackArchiveBytesMode(segBytes, segCfg, &sc, true)
 			segBytes = nil
 			if err != nil {
 				return 0, 0, err
@@ -1772,13 +1836,14 @@ func VerifyArchive(r io.Reader, opts ...Option) (fileCount int, totalBytes int64
 				if cLenU >= maxChunkCap {
 					return 0, 0, ErrLimitExceeded
 				}
-				compChunk, err := readSliceBounded(r, int(cLenU))
+				compChunk, err := readSliceBoundedInto(sc.compBuf[:0], r, int(cLenU))
 				if err != nil {
 					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 						return 0, 0, ErrCorrupt
 					}
 					return 0, 0, err
 				}
+				sc.compBuf = compChunk[:0]
 				remMem := cfg.maxMemory - int64(len(compChunk))
 				plain, err := Decompress(rawScratch[:0], compChunk,
 					WithMaxMemory(remMem),
@@ -2095,7 +2160,15 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 
 	// Stream through segments in bounded RAM, seeking past unneeded segments when filters are active.
 	var rawScratch []byte
+	var sc unpackScratch
 	maxChunkCap := min(uint64(cfg.maxMemory), maxSafeAllocUint64())
+	for s := range parsed.segments {
+		if needSeg[s] && parsed.segments[s].kind == segKindSolid && parsed.segments[s].rawBytes <= maxChunkCap {
+			if int(parsed.segments[s].rawBytes) > sc.liveCapHint {
+				sc.liveCapHint = int(parsed.segments[s].rawBytes)
+			}
+		}
+	}
 
 	for s := range parsed.segments {
 		if err := cfg.ctxErr(); err != nil {
@@ -2116,16 +2189,17 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 				}
 				continue
 			}
-			segBytes, err := readSliceBounded(r, int(segLenU))
+			segBytes, err := readSliceBoundedInto(sc.compBuf[:0], r, int(segLenU))
 			if err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 					return ErrCorrupt
 				}
 				return err
 			}
+			sc.compBuf = segBytes[:0]
 			segCfg := cfg
 			segCfg.maxMemory = cfg.maxMemory - int64(len(segBytes))
-			segFiles, err := unpackArchiveBytes(segBytes, segCfg)
+			segFiles, err := unpackArchiveBytesMode(segBytes, segCfg, &sc, true)
 			segBytes = nil
 			if err != nil {
 				return err
@@ -2243,7 +2317,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 					streamErr = ErrLimitExceeded
 					break
 				}
-				compChunk, err := readSliceBounded(r, int(cLenU))
+				compChunk, err := readSliceBoundedInto(sc.compBuf[:0], r, int(cLenU))
 				if err != nil {
 					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 						streamErr = ErrCorrupt
@@ -2252,6 +2326,7 @@ func unpackSegmentedToDir(rawIndex []byte, r io.Reader, destDir string, cfg conf
 					}
 					break
 				}
+				sc.compBuf = compChunk[:0]
 				remMem := cfg.maxMemory - int64(len(compChunk))
 				plain, err := Decompress(rawScratch[:0], compChunk,
 					WithMaxMemory(remMem),

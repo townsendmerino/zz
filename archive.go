@@ -229,7 +229,7 @@ func scanCDCShard(stream []byte, start, end int) []cdcChunk {
 	return out
 }
 
-func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyExtent) {
+func deduplicateStream(stream []byte, workers int, maxMem uint64, ownStream bool) (live []byte, copies []copyExtent) {
 	n := len(stream)
 	if n < 8192 {
 		return stream, nil
@@ -382,10 +382,25 @@ func deduplicateStream(stream []byte, workers int) (live []byte, copies []copyEx
 	if len(copies) == 0 || savedBytes < max(4096, n/200) {
 		return stream, nil
 	}
+	liveLen := n - savedBytes
+	if satAddU64(uint64(liveLen), uint64(n)) > maxMem {
+		return stream, nil
+	}
 	if curLiveStart < n {
 		spans = append(spans, liveSpan{start: curLiveStart, end: n})
 	}
-	live = make([]byte, 0, n-savedBytes)
+	if ownStream {
+		writePos := 0
+		for _, sp := range spans {
+			spLen := sp.end - sp.start
+			if sp.start != writePos {
+				copy(stream[writePos:writePos+spLen], stream[sp.start:sp.end])
+			}
+			writePos += spLen
+		}
+		return stream[:writePos], copies
+	}
+	live = make([]byte, 0, liveLen)
 	for _, sp := range spans {
 		live = append(live, stream[sp.start:sp.end]...)
 	}
@@ -754,7 +769,25 @@ func readArchiveFrontIndex(r io.Reader, cfg config) ([]byte, error) {
 	return decodeIndexPayload(idxFlag, compIdx, int(rawIdxLenU))
 }
 
+type packScratch struct {
+	fileSlab      []byte
+	streamBuf     []byte
+	slabCapHint   int
+	streamCapHint int
+}
+
+type unpackScratch struct {
+	compBuf     []byte
+	liveBuf     []byte
+	streamBuf   []byte
+	liveCapHint int
+}
+
 func unpackClassicFilesAfterIndex(rawIndex []byte, r io.Reader, cfg config) ([]File, error) {
+	return unpackClassicFilesAfterIndexMode(rawIndex, r, cfg, nil, false)
+}
+
+func unpackClassicFilesAfterIndexMode(rawIndex []byte, r io.Reader, cfg config, sc *unpackScratch, readOnlyFiles bool) ([]File, error) {
 	parsed, err := parseArchiveIndex(rawIndex, cfg, nil)
 	rawIndex = nil
 	if err != nil {
@@ -770,12 +803,19 @@ func unpackClassicFilesAfterIndex(rawIndex []byte, r io.Reader, cfg config) ([]F
 		return nil, ErrLimitExceeded
 	}
 	if totalPayloadsU > 0 {
-		payloadSlab, err := readSliceBounded(r, int(totalPayloadsU))
+		var compDst []byte
+		if sc != nil {
+			compDst = sc.compBuf[:0]
+		}
+		payloadSlab, err := readSliceBoundedInto(compDst, r, int(totalPayloadsU))
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil, ErrCorrupt
 			}
 			return nil, err
+		}
+		if sc != nil {
+			sc.compBuf = payloadSlab[:0]
 		}
 		off := 0
 		for i := range parsed.jobs {
@@ -792,7 +832,7 @@ func unpackClassicFilesAfterIndex(rawIndex []byte, r io.Reader, cfg config) ([]F
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	return unpackArchiveParsed(parsed, cfg)
+	return unpackArchiveParsedWithScratch(parsed, cfg, sc, readOnlyFiles)
 }
 
 // ListArchive reads and verifies only the archive header and entry index from r without
@@ -861,7 +901,7 @@ func UnpackDir(r io.Reader, destDir string, opts ...Option) error {
 	if peekArchFlags(rawIndex) == archFlagSegmented {
 		return unpackSegmentedToDir(rawIndex, r, destDir, cfg)
 	}
-	files, err := unpackClassicFilesAfterIndex(rawIndex, r, cfg)
+	files, err := unpackClassicFilesAfterIndexMode(rawIndex, r, cfg, nil, true)
 	if err != nil {
 		return err
 	}
@@ -971,6 +1011,23 @@ func writeBufferWithCursor(cur *rootDirCursor, topRoot *os.Root, relLocal string
 	return nil
 }
 
+func readRegularCappedWithInfo(f *os.File, fi fs.FileInfo, budget *atomic.Int64, safeMax uint64) ([]byte, error) {
+	rem := budget.Load()
+	if rem < 0 || fi.Size() > rem || uint64(fi.Size()) > safeMax {
+		return nil, ErrLimitExceeded
+	}
+	readLim := min(uint64(rem), safeMax)
+	lr := io.LimitReader(f, int64(readLim)+1)
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(b)) > readLim || budget.Add(-int64(len(b))) < 0 {
+		return nil, ErrLimitExceeded
+	}
+	return b, nil
+}
+
 func readRegularCapped(f *os.File, budget *atomic.Int64, safeMax uint64) ([]byte, fs.FileInfo, error) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -979,18 +1036,9 @@ func readRegularCapped(f *os.File, budget *atomic.Int64, safeMax uint64) ([]byte
 	if !fi.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%w: non-regular file %q", fs.ErrInvalid, fi.Name())
 	}
-	rem := budget.Load()
-	if rem < 0 || fi.Size() > rem || uint64(fi.Size()) > safeMax {
-		return nil, nil, ErrLimitExceeded
-	}
-	readLim := min(uint64(rem), safeMax)
-	lr := io.LimitReader(f, int64(readLim)+1)
-	b, err := io.ReadAll(lr)
+	b, err := readRegularCappedWithInfo(f, fi, budget, safeMax)
 	if err != nil {
 		return nil, nil, err
-	}
-	if uint64(len(b)) > readLim || budget.Add(-int64(len(b))) < 0 {
-		return nil, nil, ErrLimitExceeded
 	}
 	return b, fi, nil
 }
@@ -1108,8 +1156,12 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 
 	files := make([]File, len(fileItems), len(fileItems)+len(dirEntries))
 	if len(fileItems) > 0 {
+		const workerSlabBytes = 2 << 20
+		const workerSlabMaxFile = 256 << 10
+		maxPageBytes := int(min(int64(workerSlabBytes), max(int64(4096), walkTotal)))
+
 		var budget atomic.Int64
-		budget.Store(cfg.maxMemory)
+		budget.Store(cfg.maxMemory - walkTotal)
 
 		nW := min(min(cfg.workers, maxDiskIOWorkers), len(fileItems))
 		var nextBatch atomic.Int64
@@ -1124,6 +1176,7 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 				defer wg.Done()
 				cur := rootDirCursor{top: osRoot}
 				defer cur.close()
+				var workerPage []byte
 				for {
 					end := int(nextBatch.Add(readBatch))
 					start := end - readBatch
@@ -1149,11 +1202,85 @@ func loadDirFiles(root string, cfg *config) ([]File, error) {
 							errOnce.Do(func() { readErr = err })
 							return
 						}
-						b, fi, err := readRegularCapped(f, &budget, safeMax)
-						_ = f.Close()
-						if err != nil {
-							errOnce.Do(func() { readErr = err })
+						fi, stErr := f.Stat()
+						if stErr != nil || !fi.Mode().IsRegular() {
+							_ = f.Close()
+							errOnce.Do(func() {
+								if stErr != nil {
+									readErr = stErr
+								} else {
+									readErr = fmt.Errorf("%w: non-regular file %q", fs.ErrInvalid, it.rel)
+								}
+							})
 							return
+						}
+						var b []byte
+						if fi.Size() == it.size {
+							sz := int(it.size)
+							var dst []byte
+							if sz > workerSlabMaxFile {
+								dst = make([]byte, sz)
+							} else if sz > 0 {
+								if len(workerPage) < sz {
+									workerPage = make([]byte, max(sz, maxPageBytes))
+								}
+								dst = workerPage[:sz:sz]
+								workerPage = workerPage[sz:]
+							}
+							nRead, rErr := io.ReadFull(f, dst)
+							if rErr == nil {
+								var extra [1]byte
+								nExtra, eErr := f.Read(extra[:])
+								if nExtra == 0 && (eErr == nil || errors.Is(eErr, io.EOF)) {
+									_ = f.Close()
+									b = dst
+								} else if eErr != nil && !errors.Is(eErr, io.EOF) {
+									_ = f.Close()
+									errOnce.Do(func() { readErr = eErr })
+									return
+								} else {
+									rem := budget.Load()
+									if rem < 1 || uint64(it.size)+1 > safeMax {
+										_ = f.Close()
+										errOnce.Do(func() { readErr = ErrLimitExceeded })
+										return
+									}
+									maxExtra := min(uint64(rem), safeMax-uint64(it.size))
+									tail, tErr := io.ReadAll(io.LimitReader(f, int64(maxExtra)))
+									_ = f.Close()
+									if tErr != nil {
+										errOnce.Do(func() { readErr = tErr })
+										return
+									}
+									extraTotal := 1 + len(tail)
+									if uint64(extraTotal) > maxExtra || budget.Add(-int64(extraTotal)) < 0 {
+										errOnce.Do(func() { readErr = ErrLimitExceeded })
+										return
+									}
+									grown := make([]byte, int(it.size)+extraTotal)
+									copy(grown, dst)
+									grown[int(it.size)] = extra[0]
+									copy(grown[int(it.size)+1:], tail)
+									b = grown
+								}
+							} else if errors.Is(rErr, io.EOF) || errors.Is(rErr, io.ErrUnexpectedEOF) {
+								_ = f.Close()
+								budget.Add(it.size - int64(nRead))
+								b = dst[:nRead:nRead]
+							} else {
+								_ = f.Close()
+								errOnce.Do(func() { readErr = rErr })
+								return
+							}
+						} else {
+							budget.Add(it.size)
+							var cErr error
+							b, cErr = readRegularCappedWithInfo(f, fi, &budget, safeMax)
+							_ = f.Close()
+							if cErr != nil {
+								errOnce.Do(func() { readErr = cErr })
+								return
+							}
 						}
 						files[idx] = File{
 							Path:    it.rel,
@@ -1871,6 +1998,10 @@ func writeDirFilesInternal(destDir string, files []File, cfg *config, fromArchiv
 }
 
 func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) error {
+	return packArchiveToWriterWithScratch(w, files, cfg, ownFiles, nil)
+}
+
+func packArchiveToWriterWithScratch(w io.Writer, files []File, cfg config, ownFiles bool, ps *packScratch) error {
 	if len(files) > maxFilesCount {
 		return fmt.Errorf("%w: too many files (%d > %d)", ErrLimitExceeded, len(files), maxFilesCount)
 	}
@@ -2214,6 +2345,8 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	}
 
 	var stream []byte
+	ownStream := false
+	multiFileStream := false
 	var exeStreamStart, exeStreamEnd int
 	var binStreamCuts []int
 	var recipes []zipRecipe
@@ -2222,8 +2355,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 		if preFiltered[0] != nil {
 			stream = preFiltered[0]
 			preFiltered[0] = nil
+			ownStream = true
 		} else {
 			stream = files[0].Data
+			ownStream = ownFiles
 		}
 		if ownFiles {
 			files[0].Data = nil
@@ -2237,7 +2372,17 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 			exeStreamEnd = len(stream)
 		}
 	} else {
-		stream = make([]byte, 0, int(totalVirtual))
+		ownStream = true
+		multiFileStream = true
+		if ps != nil && cap(ps.streamBuf) >= int(totalVirtual) {
+			stream = ps.streamBuf[:0]
+		} else {
+			allocCap := int(totalVirtual)
+			if ps != nil && ps.streamCapHint > allocCap {
+				allocCap = ps.streamCapHint
+			}
+			stream = make([]byte, 0, allocCap)
+		}
 		appendEntry := func(i int) {
 			data := files[i].Data
 			if preFiltered[i] != nil {
@@ -2314,17 +2459,15 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 	isDirFlags = nil
 
 	streamLen := len(stream)
+	if ps != nil && multiFileStream && cap(stream) > cap(ps.streamBuf) {
+		ps.streamBuf = stream[:0]
+	}
 	var live []byte
 	var copies []copyExtent
 	if len(files) == 1 && cfg.level == LevelFast {
 		live = stream
 	} else {
-		live, copies = deduplicateStream(stream, cfg.workers)
-		// Drop FastCDC copies if liveLen + streamLen would exceed the reader's unpack memory cap.
-		if len(copies) > 0 && satAddU64(uint64(len(live)), uint64(streamLen)) > uint64(cfg.maxMemory) {
-			live = stream
-			copies = nil
-		}
+		live, copies = deduplicateStream(stream, cfg.workers, uint64(cfg.maxMemory), ownStream)
 	}
 	stream = nil
 
@@ -2544,16 +2687,18 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 								ws.filtBuf = append(ws.filtBuf[:0], chunk...)
 								exe.FilterForward(ws.filtBuf, spans)
 								if ws.staticANS && effort == LevelDefault {
-									comp := lz.EncodeStatic(ws.filtBuf, &ws.lzWS, effort)
+									comp := lz.EncodeStaticScratch(ws.filtBuf, &ws.lzWS, effort)
 									if len(comp) > 0 && len(comp) < len(chunk) {
-										bestPayload = comp
+										ws.bestBuf = append(ws.bestBuf[:0], comp...)
+										bestPayload = ws.bestBuf
 										bestLane = laneStaticANS
 										bestSpans = spans
 									}
 								} else {
-									comp := lz.Encode(ws.filtBuf, &ws.lzWS, effort)
+									comp := lz.EncodeScratch(ws.filtBuf, &ws.lzWS, effort)
 									if len(comp) > 0 && len(comp) < len(chunk) {
-										bestPayload = comp
+										ws.bestBuf = append(ws.bestBuf[:0], comp...)
+										bestPayload = ws.bestBuf
 										bestLane = laneExe
 										bestSpans = spans
 									}
@@ -2563,10 +2708,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 								var lzComp []byte
 								candLane := laneGenericLZ
 								if ws.staticANS && effort == LevelDefault {
-									lzComp = lz.EncodeStaticWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+									lzComp = lz.EncodeStaticWindowScratch(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 									candLane = laneStaticANS
 								} else {
-									lzComp = lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+									lzComp = lz.EncodeWindowScratch(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 								}
 								if len(lzComp) > 0 && len(lzComp) < len(chunk) &&
 									(bestPayload == nil || len(lzComp) <= len(bestPayload)+len(bestSpans)*8) {
@@ -2578,7 +2723,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							if bestPayload != nil {
 								bm.lane = bestLane
 								bm.spans = bestSpans
-								bm.payload = bestPayload
+								bm.payload = bytes.Clone(bestPayload)
 								metas[rb.idx] = bm
 								continue
 							}
@@ -2635,11 +2780,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							bwtOut := text.BWTEncode(bwtIn, ws.auxBuf[:0], &ws.bwtWS)
 							ws.auxBuf = bwtOut
 							runComp := runs.EncodeScratch(bwtOut[20:], &ws.runWS)
-							payload := make([]byte, 20+len(runComp))
-							copy(payload[:20], bwtOut[:20])
-							copy(payload[20:], runComp)
-							if len(payload) < len(chunk) && (bestPayload == nil || len(payload) < len(bestPayload)) {
-								bestPayload = payload
+							candLen := 20 + len(runComp)
+							if candLen < len(chunk) && (bestPayload == nil || candLen < len(bestPayload)) {
+								ws.bestBuf = append(append(ws.bestBuf[:0], bwtOut[:20]...), runComp...)
+								bestPayload = ws.bestBuf
 								bestLane = laneTextBWT
 								bestUsedDict = useD
 								bestUsedLZP = usedL
@@ -2670,10 +2814,10 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							var lzComp []byte
 							candLane := laneGenericLZ
 							if ws.staticANS && effort == LevelDefault {
-								lzComp = lz.EncodeStaticWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+								lzComp = lz.EncodeStaticWindowScratch(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 								candLane = laneStaticANS
 							} else {
-								lzComp = lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+								lzComp = lz.EncodeWindowScratch(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
 							}
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) && (bestPayload == nil || len(lzComp) < len(bestPayload)) {
 								bestPayload = lzComp
@@ -2691,7 +2835,7 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							bm.usedLZP = bestUsedLZP
 							bm.midLen = bestMidLen
 							bm.lzpLen = bestLzpLen
-							bm.payload = bestPayload
+							bm.payload = bytes.Clone(bestPayload)
 							metas[rb.idx] = bm
 							continue
 						}
@@ -2702,24 +2846,30 @@ func packArchiveToWriter(w io.Writer, files []File, cfg config, ownFiles bool) e
 							var lzComp []byte
 							dLane := laneTextLZ
 							if ws.staticANS && effort == LevelDefault {
-								lzComp = lz.EncodeStatic(filt, &ws.lzWS, effort)
+								lzComp = lz.EncodeStaticScratch(filt, &ws.lzWS, effort)
 								dLane = laneStaticANS
 							} else {
-								lzComp = lz.Encode(filt, &ws.lzWS, effort)
+								lzComp = lz.EncodeScratch(filt, &ws.lzWS, effort)
 							}
 							if len(lzComp) > 0 && len(lzComp) < len(chunk) {
 								if effort >= LevelBest && len(rawBlocks) > 1 {
-									winComp := lz.EncodeWindow(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
-									if len(winComp) > 0 && len(winComp) <= len(lzComp)+ds.WireLen() {
+									ws.bestBuf = append(ws.bestBuf[:0], lzComp...)
+									winComp := lz.EncodeWindowScratch(live, rb.liveStart, rb.liveEnd, getFarIdx(), &ws.lzWS, effort)
+									if len(winComp) > 0 && len(winComp) <= len(ws.bestBuf)+ds.WireLen() {
 										bm.lane = laneGenericLZ
-										bm.payload = winComp
+										bm.payload = bytes.Clone(winComp)
 										metas[rb.idx] = bm
 										continue
 									}
+									bm.lane = dLane
+									bm.deltaSpec = ds
+									bm.payload = bytes.Clone(ws.bestBuf)
+									metas[rb.idx] = bm
+									continue
 								}
 								bm.lane = dLane
 								bm.deltaSpec = ds
-								bm.payload = lzComp
+								bm.payload = bytes.Clone(lzComp)
 								metas[rb.idx] = bm
 								continue
 							}
@@ -3531,7 +3681,148 @@ func archiveFitsUnpackMemory(archive []byte, maxMem int64) bool {
 	return true
 }
 
+type virtualStreamSeg struct {
+	vStart int
+	vEnd   int
+	srcOff int
+	isCopy bool
+}
+
+type streamCopyReq struct {
+	dstOff int
+	vStart int
+	length int
+}
+
+type virtualStreamMap struct {
+	live      []byte
+	streamLen int
+	segs      []virtualStreamSeg
+}
+
+func buildVirtualStreamMap(live []byte, streamLen int, copies []copyExtent) (*virtualStreamMap, error) {
+	segs := make([]virtualStreamSeg, 0, 2*len(copies)+1)
+	livePos := 0
+	vPos := 0
+	for _, c := range copies {
+		lb := int(c.liveBefore)
+		cLen := int(c.length)
+		if lb > len(live)-livePos || lb > streamLen-vPos {
+			return nil, ErrCorrupt
+		}
+		if lb > 0 {
+			segs = append(segs, virtualStreamSeg{vStart: vPos, vEnd: vPos + lb, srcOff: livePos, isCopy: false})
+		}
+		livePos += lb
+		vPos += lb
+
+		sOff := int(c.srcOffset)
+		if sOff < 0 || cLen > vPos-sOff || cLen > streamLen-vPos {
+			return nil, ErrCorrupt
+		}
+		if cLen > 0 {
+			segs = append(segs, virtualStreamSeg{vStart: vPos, vEnd: vPos + cLen, srcOff: sOff, isCopy: true})
+		}
+		vPos += cLen
+	}
+	remLive := len(live) - livePos
+	if remLive != streamLen-vPos {
+		return nil, ErrCorrupt
+	}
+	if remLive > 0 {
+		segs = append(segs, virtualStreamSeg{vStart: vPos, vEnd: vPos + remLive, srcOff: livePos, isCopy: false})
+	}
+	return &virtualStreamMap{live: live, streamLen: streamLen, segs: segs}, nil
+}
+
+func (vm *virtualStreamMap) findSeg(vOff int) int {
+	lo, hi := 0, len(vm.segs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if vm.segs[mid].vEnd <= vOff {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// resolveDirect returns a zero-copy subslice of vm.live when virtual range [vStart, vEnd) maps
+// completely inside a single live extent (following up to 8 whole-range copyExtent redirects).
+func (vm *virtualStreamMap) resolveDirect(vStart, vEnd int) ([]byte, bool) {
+	length := vEnd - vStart
+	if length == 0 {
+		return nil, true
+	}
+	curStart := vStart
+	for range 8 {
+		curEnd := curStart + length
+		k := vm.findSeg(curStart)
+		if k >= len(vm.segs) {
+			return nil, false
+		}
+		seg := vm.segs[k]
+		if curEnd > seg.vEnd {
+			return nil, false
+		}
+		inOff := curStart - seg.vStart
+		if !seg.isCopy {
+			off := seg.srcOff + inOff
+			return vm.live[off : off+length : off+length], true
+		}
+		curStart = seg.srcOff + inOff
+	}
+	return nil, false
+}
+
+func (vm *virtualStreamMap) materializeInto(dst []byte, vStart, vEnd int, stack *[]streamCopyReq, hopBudget *atomic.Int64) bool {
+	length := vEnd - vStart
+	if length == 0 {
+		return true
+	}
+	reqs := append((*stack)[:0], streamCopyReq{dstOff: 0, vStart: vStart, length: length})
+	for len(reqs) > 0 {
+		req := reqs[len(reqs)-1]
+		reqs = reqs[:len(reqs)-1]
+		k := vm.findSeg(req.vStart)
+		for req.length > 0 {
+			if k >= len(vm.segs) {
+				*stack = reqs[:0]
+				return false
+			}
+			seg := vm.segs[k]
+			inOff := req.vStart - seg.vStart
+			take := min(req.length, seg.vEnd-req.vStart)
+			if !seg.isCopy {
+				srcPos := seg.srcOff + inOff
+				copy(dst[req.dstOff:req.dstOff+take], vm.live[srcPos:srcPos+take])
+			} else {
+				if hopBudget.Add(-int64(take)) < 0 {
+					*stack = reqs[:0]
+					return false
+				}
+				reqs = append(reqs, streamCopyReq{
+					dstOff: req.dstOff,
+					vStart: seg.srcOff + inOff,
+					length: take,
+				})
+			}
+			req.dstOff += take
+			req.vStart += take
+			req.length -= take
+			k++
+		}
+	}
+	*stack = reqs[:0]
+	return true
+}
+
 func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
+	return unpackArchiveBytesMode(archive, cfg, nil, false)
+}
+
+func unpackArchiveBytesMode(archive []byte, cfg config, sc *unpackScratch, readOnlyFiles bool) ([]File, error) {
 	if len(archive) < 19 || string(archive[:6]) != archiveMagic {
 		return nil, ErrCorrupt
 	}
@@ -3559,10 +3850,14 @@ func unpackArchiveBytes(archive []byte, cfg config) ([]File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return unpackArchiveParsed(parsed, cfg)
+	return unpackArchiveParsedWithScratch(parsed, cfg, sc, readOnlyFiles)
 }
 
 func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error) {
+	return unpackArchiveParsedWithScratch(parsed, cfg, nil, false)
+}
+
+func unpackArchiveParsedWithScratch(parsed *parsedArchiveIndex, cfg config, sc *unpackScratch, readOnlyFiles bool) ([]File, error) {
 	liveLen := parsed.liveLen
 	streamLen := parsed.streamLen
 	sharedDict := parsed.sharedDict
@@ -3585,7 +3880,19 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 		}
 	}
 
-	live := make([]byte, liveLen)
+	var live []byte
+	if sc != nil && cap(sc.liveBuf) >= liveLen {
+		live = sc.liveBuf[:liveLen]
+	} else {
+		allocCap := liveLen
+		if sc != nil && sc.liveCapHint > allocCap {
+			allocCap = sc.liveCapHint
+		}
+		live = make([]byte, liveLen, allocCap)
+		if sc != nil {
+			sc.liveBuf = live
+		}
+	}
 	deferredPerBlock := make([][]lz.DeferredCopy, len(jobs))
 	var defBudget atomic.Int64
 	availForDef := max(int64(256<<10), cfg.maxMemory-int64(liveLen))
@@ -3904,6 +4211,119 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 		}
 	}
 
+	// Fast zero-stream read-only path for UnpackDir and VerifyArchive when FastCDC copies are present
+	// and no .zip recipes require stream-level offsets: non-straddling files slice live directly with
+	// 0 allocation and 0 single-thread stream copy, while straddling/EXE entries materialize in parallel.
+	if readOnlyFiles && len(copies) > 0 && len(recipes) == 0 {
+		vm, err := buildVirtualStreamMap(live, streamLen, copies)
+		if err != nil {
+			return nil, err
+		}
+		directData := make([][]byte, len(entries))
+		straddleOff := make([]int, len(entries))
+		totalStraddle := 0
+		for i, e := range entries {
+			straddleOff[i] = -1
+			if e.isDir || e.isCracked || e.size == 0 {
+				continue
+			}
+			s := int(e.streamOff)
+			end := s + int(e.size)
+			if len(e.exeSpans) == 0 {
+				if sl, ok := vm.resolveDirect(s, end); ok {
+					directData[i] = sl
+					continue
+				}
+			}
+			straddleOff[i] = totalStraddle
+			totalStraddle += int(e.size)
+		}
+
+		if totalStraddle <= streamLen*3/4 {
+			var straddleSlab []byte
+			if totalStraddle > 0 {
+				if sc != nil && cap(sc.streamBuf) >= totalStraddle {
+					straddleSlab = sc.streamBuf[:totalStraddle]
+				} else {
+					straddleSlab = make([]byte, totalStraddle)
+					if sc != nil {
+						sc.streamBuf = straddleSlab[:0]
+					}
+				}
+			}
+
+			outFiles := make([]File, len(entries))
+			for i, e := range entries {
+				if e.isDir {
+					outFiles[i] = File{Path: e.path, Mode: e.mode, ModTime: e.modTime}
+				}
+			}
+
+			var hopBudget atomic.Int64
+			hopBudget.Store(int64(streamLen)*4 + (1 << 20))
+			var budgetExceeded atomic.Bool
+
+			var fwg sync.WaitGroup
+			var nextF atomic.Int64
+			const crcBatch = 32
+			var fErr error
+			var fOnce sync.Once
+			wCnt := min(cfg.workers, max(1, len(entries)))
+			fwg.Add(wCnt)
+			for range wCnt {
+				go func() {
+					defer fwg.Done()
+					var stack []streamCopyReq
+					for {
+						bEnd := int(nextF.Add(crcBatch))
+						bStart := bEnd - crcBatch
+						if bStart >= len(entries) || budgetExceeded.Load() {
+							return
+						}
+						if bEnd > len(entries) {
+							bEnd = len(entries)
+						}
+						for i := bStart; i < bEnd; i++ {
+							e := entries[i]
+							if e.isDir || e.isCracked {
+								continue
+							}
+							var data []byte
+							if e.size > 0 {
+								if so := straddleOff[i]; so >= 0 {
+									dst := straddleSlab[so : so+int(e.size) : so+int(e.size)]
+									s := int(e.streamOff)
+									if !vm.materializeInto(dst, s, s+int(e.size), &stack, &hopBudget) {
+										budgetExceeded.Store(true)
+										return
+									}
+									if len(e.exeSpans) > 0 {
+										exe.FilterInverse(dst, e.exeSpans)
+									}
+									data = dst
+								} else {
+									data = directData[i]
+								}
+							}
+							if checksum32(data) != e.crc {
+								fOnce.Do(func() { fErr = ErrChecksum })
+								return
+							}
+							outFiles[i] = File{Path: e.path, Data: data, Mode: e.mode, ModTime: e.modTime}
+						}
+					}
+				}()
+			}
+			fwg.Wait()
+			if !budgetExceeded.Load() {
+				if fErr != nil {
+					return nil, fErr
+				}
+				return outFiles, nil
+			}
+		}
+	}
+
 	var stream []byte
 	if len(copies) == 0 {
 		if len(live) != streamLen {
@@ -3911,7 +4331,11 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 		}
 		stream = live
 	} else {
-		stream = make([]byte, 0, streamLen)
+		if sc != nil && cap(sc.streamBuf) >= streamLen {
+			stream = sc.streamBuf[:0]
+		} else {
+			stream = make([]byte, 0, streamLen)
+		}
 		livePos := 0
 		for _, c := range copies {
 			lb := int(c.liveBefore)
@@ -3933,6 +4357,9 @@ func unpackArchiveParsed(parsed *parsedArchiveIndex, cfg config) ([]File, error)
 			return nil, ErrCorrupt
 		}
 		stream = append(stream, live[livePos:]...)
+		if sc != nil {
+			sc.streamBuf = stream[:0]
+		}
 		live = nil
 	}
 

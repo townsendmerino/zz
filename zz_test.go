@@ -925,3 +925,115 @@ func TestSegmentedDedupAndInPlaceEXEFilter(t *testing.T) {
 		t.Fatalf("clone deduplication did not fire: 3rd identical 1 MiB file added %d compressed bytes", delta)
 	}
 }
+
+func TestBufferReuseZeroStreamAndMultiSegment(t *testing.T) {
+	// Exercise:
+	// 1. Single-solid FastCDC deduplication: whole-file duplicates (redirected 0-copy to live),
+	//    partial-file straddling duplicates (materialized in parallel straddleSlab), and EXE files
+	//    under copies across UnpackDir, VerifyArchive, and UnpackBytes (verifying UnpackBytes slices
+	//    remain completely independent when mutated by the caller).
+	// 2. Multi-segment solid + stream buffer reuse across 1-file and multi-file solid segments.
+	sharedText := makeSyntheticText(128 << 10)
+	straddleA := append(append([]byte("HEADER-A\n"), sharedText...), []byte("\nFOOTER-A")...)
+	straddleB := append(append([]byte("HEADER-B\n"), sharedText...), []byte("\nFOOTER-B")...)
+	exeBase := makeSyntheticELF64X86_64(192 << 10)
+	exeMod := append(append([]byte(nil), exeBase[:160<<10]...), makeSyntheticELF64X86_64(64 << 10)[32<<10:]...)
+
+	files := []zz.File{
+		{Path: "src/shared_1.txt", Data: append([]byte(nil), sharedText...), Mode: 0644},
+		{Path: "src/shared_2.txt", Data: append([]byte(nil), sharedText...), Mode: 0644},
+		{Path: "src/shared_3.txt", Data: append([]byte(nil), sharedText...), Mode: 0644},
+		{Path: "src/straddle_a.txt", Data: append([]byte(nil), straddleA...), Mode: 0644},
+		{Path: "src/straddle_b.txt", Data: append([]byte(nil), straddleB...), Mode: 0644},
+		{Path: "bin/exe_1", Data: append([]byte(nil), exeBase...), Mode: 0755},
+		{Path: "bin/exe_2", Data: append([]byte(nil), exeBase...), Mode: 0755},
+		{Path: "bin/exe_mod", Data: append([]byte(nil), exeMod...), Mode: 0755},
+		{Path: "empty.txt", Data: nil, Mode: 0644},
+	}
+
+	srcDir := t.TempDir()
+	for _, sub := range []string{"src", "bin"} {
+		if err := os.MkdirAll(filepath.Join(srcDir, sub), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(srcDir, filepath.FromSlash(f.Path)), f.Data, f.Mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, lvl := range []int{zz.LevelFast, zz.LevelDefault, zz.LevelBest} {
+		var solidBuf bytes.Buffer
+		if err := zz.PackDir(&solidBuf, srcDir, zz.WithLevel(lvl), zz.WithWorkers(4)); err != nil {
+			t.Fatalf("PackDir solid lvl=%d: %v", lvl, err)
+		}
+		cnt, tot, err := zz.VerifyArchive(bytes.NewReader(solidBuf.Bytes()), zz.WithWorkers(4))
+		if err != nil || cnt != len(files) {
+			t.Fatalf("VerifyArchive solid lvl=%d: cnt=%d tot=%d err=%v", lvl, cnt, tot, err)
+		}
+
+		outDir := t.TempDir()
+		if err := zz.UnpackDir(bytes.NewReader(solidBuf.Bytes()), outDir, zz.WithWorkers(4)); err != nil {
+			t.Fatalf("UnpackDir solid lvl=%d: %v", lvl, err)
+		}
+		for _, want := range files {
+			got, rErr := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(want.Path)))
+			if rErr != nil || !bytes.Equal(got, want.Data) {
+				t.Fatalf("UnpackDir solid lvl=%d file %s mismatch", lvl, want.Path)
+			}
+		}
+
+		// Caller mutation independence check on UnpackBytes (9 regular files + 2 directory entries "src", "bin").
+		unpacked, err := zz.UnpackBytes(solidBuf.Bytes(), zz.WithWorkers(4))
+		if err != nil || len(unpacked) != len(files)+2 {
+			t.Fatalf("UnpackBytes lvl=%d: len=%d err=%v", lvl, len(unpacked), err)
+		}
+		byPath := make(map[string][]byte, len(unpacked))
+		for _, uf := range unpacked {
+			byPath[uf.Path] = uf.Data
+		}
+		byPath["src/shared_1.txt"][0] ^= 0xFF
+		if !bytes.Equal(byPath["src/shared_2.txt"], sharedText) {
+			t.Fatalf("UnpackBytes lvl=%d shared backing array across duplicate files", lvl)
+		}
+	}
+
+	// Multi-segment reuse across 1-file solid segments, multi-file solid segments, and streamed files.
+	segSrc := t.TempDir()
+	segExpect := make(map[string][]byte)
+	writeSegFile := func(name string, data []byte) {
+		if err := os.WriteFile(filepath.Join(segSrc, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		segExpect[name] = data
+	}
+	// Under WithMaxMemory(8 MiB), segTarget = 2 MiB:
+	// - one 1.8 MiB standalone binary (1-file solid segment -> tests no fileSlab/streamBuf aliasing)
+	// - four ~700 KiB text files (2 multi-file solid segments with FastCDC copies)
+	// - one 2.6 MiB large file (> 2 MiB segTarget -> segKindStream)
+	writeSegFile("solo.elf", makeSyntheticELF64X86_64(1800<<10))
+	for i := range 4 {
+		chunk := append([]byte{byte('A' + i)}, makeSyntheticText(700<<10)...)
+		writeSegFile(filepath.Join("t_"+string(rune('a'+i))+".txt"), chunk)
+	}
+	writeSegFile("big_stream.bin", bytes.Repeat(makeSyntheticELF64X86_64(256<<10), 11))
+
+	var segArch bytes.Buffer
+	if err := zz.PackDir(&segArch, segSrc, zz.WithLevel(zz.LevelDefault), zz.WithMaxMemory(8<<20), zz.WithWorkers(4)); err != nil {
+		t.Fatalf("PackDir multi-seg: %v", err)
+	}
+	if cnt, _, err := zz.VerifyArchive(bytes.NewReader(segArch.Bytes()), zz.WithMaxMemory(8<<20), zz.WithWorkers(4)); err != nil || cnt != len(segExpect) {
+		t.Fatalf("VerifyArchive multi-seg: cnt=%d err=%v", cnt, err)
+	}
+	segOut := t.TempDir()
+	if err := zz.UnpackDir(bytes.NewReader(segArch.Bytes()), segOut, zz.WithMaxMemory(8<<20), zz.WithWorkers(4)); err != nil {
+		t.Fatalf("UnpackDir multi-seg: %v", err)
+	}
+	for name, want := range segExpect {
+		got, err := os.ReadFile(filepath.Join(segOut, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("multi-seg file %s mismatch: err=%v len=%d", name, err, len(got))
+		}
+	}
+}

@@ -2,11 +2,13 @@ package zz
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash"
 	"hash/crc32"
 	"io"
+	"os"
 	"sync"
 
 	"github.com/townsendmerino/zz/internal/delta"
@@ -637,12 +639,46 @@ func readStreamUvarint(r io.ByteReader) (uint64, error) {
 }
 
 func readSliceBounded(r io.Reader, n int) ([]byte, error) {
+	return readSliceBoundedInto(nil, r, n)
+}
+
+func readSliceBoundedInto(dst []byte, r io.Reader, n int) ([]byte, error) {
+	if n <= 0 {
+		return dst[:0], nil
+	}
+	if cap(dst) >= n {
+		buf := dst[:n]
+		_, err := io.ReadFull(r, buf)
+		return buf, err
+	}
 	if n <= 64<<10 {
 		buf := make([]byte, n)
 		_, err := io.ReadFull(r, buf)
 		return buf, err
 	}
-	out := make([]byte, 0, 64<<10)
+	// When backed by an in-memory *bytes.Reader or regular *os.File whose remaining byte length
+	// physically satisfies n, a single exact allocation + ReadFull is immune to header bombs and
+	// eliminates geometric append reallocations and 64 KiB bounce copies.
+	if br, ok := r.(*bytes.Reader); ok {
+		if br.Len() >= n {
+			buf := make([]byte, n)
+			_, err := io.ReadFull(br, buf)
+			return buf, err
+		}
+	} else if f, ok := r.(*os.File); ok {
+		if cur, sErr := f.Seek(0, io.SeekCurrent); sErr == nil && cur >= 0 {
+			if fi, stErr := f.Stat(); stErr == nil && fi.Mode().IsRegular() && fi.Size()-cur >= int64(n) {
+				buf := make([]byte, n)
+				_, err := io.ReadFull(f, buf)
+				return buf, err
+			}
+		}
+	}
+
+	out := dst[:0]
+	if cap(out) < 64<<10 {
+		out = make([]byte, 0, 64<<10)
+	}
 	var chunk [64 << 10]byte
 	rem := n
 	for rem > 0 {

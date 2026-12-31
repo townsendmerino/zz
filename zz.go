@@ -316,6 +316,7 @@ type laneWorkspace struct {
 	u32Arena   []uint32
 	filtBuf    []byte
 	auxBuf     []byte
+	bestBuf    []byte
 }
 
 var laneWSPool = sync.Pool{
@@ -347,6 +348,9 @@ func releaseLaneWS(ws *laneWorkspace) {
 	}
 	if cap(ws.auxBuf) > maxPoolRetain {
 		ws.auxBuf = nil
+	}
+	if cap(ws.bestBuf) > maxPoolRetain {
+		ws.bestBuf = nil
 	}
 	laneWSPool.Put(ws)
 }
@@ -618,7 +622,12 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 					return commitIfSmaller()
 				}
 			} else {
-				comp := lz.Encode(ws.filtBuf, &ws.lzWS, level)
+				var comp []byte
+				if scratchOnly {
+					comp = lz.EncodeScratch(ws.filtBuf, &ws.lzWS, level)
+				} else {
+					comp = lz.Encode(ws.filtBuf, &ws.lzWS, level)
+				}
 				if len(comp) > 0 {
 					eb.codec = codecLZ
 					eb.exeSpans = spans
@@ -680,12 +689,11 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			bwtOut := text.BWTEncode(bwtIn, ws.auxBuf[:0], &ws.bwtWS)
 			ws.auxBuf = bwtOut
 			runComp := runs.EncodeScratch(bwtOut[20:], &ws.runWS)
-			payload := make([]byte, 20+len(runComp))
-			copy(payload[:20], bwtOut[:20])
-			copy(payload[20:], runComp)
-			if len(payload)+len(dict)+16 < len(chunk) &&
-				(bestPayload == nil || len(payload)+len(dict) < len(bestPayload)+len(bestDict)) {
-				bestPayload = payload
+			candLen := 20 + len(runComp)
+			if candLen+len(dict)+16 < len(chunk) &&
+				(bestPayload == nil || candLen+len(dict) < len(bestPayload)+len(bestDict)) {
+				ws.bestBuf = append(append(ws.bestBuf[:0], bwtOut[:20]...), runComp...)
+				bestPayload = ws.bestBuf
 				bestCodec = codecTextBWT
 				bestDict = dict
 				bestMidLen = midL
@@ -724,10 +732,10 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			var lzComp []byte
 			lzCod := codecLZ
 			if ws.staticANS && level == LevelDefault {
-				lzComp = lz.EncodeStatic(chunk, &ws.lzWS, level)
+				lzComp = lz.EncodeStaticScratch(chunk, &ws.lzWS, level)
 				lzCod = codecStaticANS
 			} else {
-				lzComp = lz.Encode(chunk, &ws.lzWS, level)
+				lzComp = lz.EncodeScratch(chunk, &ws.lzWS, level)
 			}
 			if len(lzComp) > 0 && (bestPayload == nil || len(lzComp) < len(bestPayload)+len(bestDict)) {
 				bestPayload = lzComp
@@ -743,7 +751,11 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			eb.dictBytes = bestDict
 			eb.midLen = bestMidLen
 			eb.lzpLen = bestLzpLen
-			eb.payload = bestPayload
+			if scratchOnly {
+				eb.payload = bestPayload
+			} else {
+				eb.payload = bytes.Clone(bestPayload)
+			}
 			return commitIfSmaller()
 		}
 	}
@@ -771,7 +783,12 @@ func encodeStandaloneBlock(chunk []byte, level int, ws *laneWorkspace, scratchOn
 			return commitIfSmaller()
 		}
 	} else {
-		lzComp := lz.Encode(work, &ws.lzWS, level)
+		var lzComp []byte
+		if scratchOnly {
+			lzComp = lz.EncodeScratch(work, &ws.lzWS, level)
+		} else {
+			lzComp = lz.Encode(work, &ws.lzWS, level)
+		}
 		if len(lzComp) > 0 {
 			eb.codec = codecLZ
 			eb.deltaSpec = dSpec
