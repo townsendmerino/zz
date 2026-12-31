@@ -294,8 +294,8 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,628 MB/s** | **3,619 MB/s** |
-| **`zz` `LevelFast` (`-1`, `WithFastEffort(2)`)** | **4.85 MB** | **15.14%** | **674 MB/s** | **3,602 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **5.69 MB** | **17.77%** | **1,628 MB/s** | **3,735 MB/s** |
+| **`zz` `LevelFast` (`-1`, `WithFastEffort(2)`)** | **4.85 MB** | **15.14%** | **674 MB/s** | **3,639 MB/s** |
 | **`zz` `LevelDefault` (`-2`, `WithStaticANS`)** | **4.00 MB** | **12.51%** | **149 MB/s** | **364 MB/s** |
 | **`zz` `LevelDefault` (`-2`)** | **3.98 MB** | **12.43%** | **144 MB/s** | **349 MB/s** |
 | **`zz` `LevelBest` (`-3`)** | **3.80 MB** | **11.88%** | **15 MB/s** | **181 MB/s** |
@@ -316,7 +316,7 @@ In-memory buffer/stream throughput (median of timed runs after warmup, full roun
 
 | Go Library & Mode | Compressed | Ratio | Compress | Decompress |
 |---|---:|---:|---:|---:|
-| **`zz` `LevelFast` (`-1`)** | **10.26 MB** | **32.07%** | **808 MB/s** | **2,510 MB/s** |
+| **`zz` `LevelFast` (`-1`)** | **10.26 MB** | **32.07%** | **808 MB/s** | **2,533 MB/s** |
 | **`zz` `LevelFast` (`-1`, `WithFastEffort(2)`)** | **9.33 MB** | **29.14%** | **354 MB/s** | **2,235 MB/s** |
 | **`zz` `LevelDefault` (`-2`, `WithStaticANS`)** | **8.92 MB** | **27.87%** | **245 MB/s** | **1,509 MB/s** |
 | **`zz` `LevelDefault` (`-2`)** | **7.80 MB** | **24.38%** | **113 MB/s** | **455 MB/s** |

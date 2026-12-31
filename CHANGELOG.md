@@ -4,6 +4,18 @@ All notable changes to `zz` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0-rc.10] - 2026-12-30
+
+Buffer-reuse, zero-`stream` archive verification/extraction, `wildcopy` short-offset decode, and level-aware CLI GC pacing release candidate (**100% wire-identical** to `v1.0.0-rc.9` and **100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.9` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
+
+### Improved
+- **Zero-`stream` Archive Extraction/Verification & Segment Scratch Reuse (`archive.go`, `archive_segmented.go`, `stream.go`, `zz.go`):**
+  - Replaced `io.ReadAll` geometric reallocations in `loadDirFiles` with parallel per-worker `2 MiB` small-file bump slabs + exact-size large-file buffers, compacted FastCDC `deduplicateStream` spans forward in-place without allocating a second `live` buffer, and eliminated losing candidate heap allocations during `-2`/`-3` block racing (`ws.bestBuf`).
+  - Added `virtualStreamMap` (`resolveDirect` + bounded `materializeInto`) for `UnpackDir` and `VerifyArchive` so deduplicated single-solid and segmented archives slice `live` directly without allocating or single-thread copying a full second `stream` buffer (`+55%–62%` faster `zz t` and `-66` to `-115 MiB` lower Peak RSS on `GOROOT/src`), and reused `packScratch` / `unpackScratch` (`64 MiB` segment slabs with upfront capacity hints) across segmented archive loops (`+32%–35%` faster Linux `x86-bins` unpack to `1,071 MB/s`, `+44%–52%` faster verify to `1,472 MB/s`, and `15×` fewer GC cycles: `63 -> 4`).
+- **Zero-`memmove` Short-Offset `wildcopy`, Sequence Frame Splitting, & Level-Aware CLI GC Pacing (`internal/quick`, `internal/lz`, `cmd/zz`):**
+  - Replaced `runtime.memmove` loops on overlapping short match distances (`dist = 1..7`, including `dist = 4` `rep` matches and `8 <= dist < matLen`) with 64-bit pattern expansion (`dist = 1, 2, 4`), 2-store periodic seeding (`dist = 3, 5..7`), and unrolled 16-byte `loadU64LE`/`storeU64LE` copies; outlined `executeQuickSegment` (halving its stack frame from `576 B` to `288 B`) and added a `< 1 KiB` 1-bank histogram fast path.
+  - Replaced legacy `SetGCPercent(50)` in `cmd/zz` with `SetMemoryLimit` + level-aware GC pacing (`SetGCPercent(300)` on `-1` encode bursts, `75` otherwise), cutting short-burst `-1` pack GC cycles from `38–42` down to `4–6`.
+
 ## [v1.0.0-rc.9] - 2026-12-30
 
 Pre-`1.0` pure-Go throughput, `StaticANS` binary codec (`codecStaticANS = 4` / `laneStaticANS = 6`), wire-compatible `--fast-effort=2`, and segmented archive memory/throughput release candidate (**100% backward-compatible decoder** for all `v0.1.0`–`v1.0.0-rc.8` `ZFRM\x00\x02` streams and `ZARC\x00\x02` single-solid & segmented archives).
