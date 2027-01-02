@@ -13,6 +13,7 @@
 - [Installation](#installation)
   - [Go Library](#go-library)
   - [CLI (`zz`)](#cli-zz)
+  - [TinyGo & WebAssembly](#tinygo--webassembly)
 - [Compression Levels & Algorithm Routing](#compression-levels--algorithm-routing)
 - [Go Library Usage](#go-library-usage)
   - [1. In-Memory Buffers (`Compress` / `Decompress`)](#1-in-memory-buffers-compress--decompress)
@@ -32,7 +33,7 @@
 
 ## Highlights
 
-- **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`). Compiles out of the box across macOS, Linux, Windows, BSD, and 32-bit or big-endian targets (`arm64`, `amd64`, `386`, `s390x`, `riscv64`).
+- **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`). Compiles out of the box across macOS, Linux, Windows, BSD, 32-bit/big-endian targets (`arm64`, `amd64`, `386`, `s390x`, `riscv64`), and **TinyGo** (`wasm`, `wasip1`, Linux) with zero overhead on standard Go.
 - **Deterministic across platforms & worker counts:** Pure-integer entropy estimation, fixed-point probability mixing, and 2 MiB-sharded FastCDC chunking produce **bit-identical** compressed streams and archives regardless of CPU architecture (`arm64` vs. `amd64`), SIMD acceleration, or `-j` thread count.
 - **Optional Go 1.27+ hardware SIMD:** Building with `GOEXPERIMENT=simd` activates ARM64 NEON or runtime-detected AMD64 AVX2 vector acceleration for 16-lane CDF updates and online EM probability mixing while preserving bit-exact wire compatibility.
 - **Three clean Go APIs:**
@@ -72,6 +73,25 @@ go install github.com/townsendmerino/zz/cmd/zz@latest
 # With Go 1.27+ hardware SIMD acceleration (ARM64 NEON / AMD64 AVX2):
 GOEXPERIMENT=simd go install github.com/townsendmerino/zz/cmd/zz@latest
 ```
+
+### TinyGo & WebAssembly
+
+`zz` supports **TinyGo 0.42+** (with Go 1.27+) for WebAssembly (`wasm`, `wasip1`) and Linux targets via compile-time build tags with zero performance impact on standard Go builds:
+
+```bash
+# Build a Go app importing github.com/townsendmerino/zz for browser WebAssembly:
+tinygo build -target=wasm -no-debug -opt=2 -o app.wasm ./your/app
+
+# Build the CLI for WASI (stream s/d and archive l/t commands):
+tinygo build -target=wasip1 -no-debug -opt=2 -o zz.wasm ./cmd/zz
+
+# Native Linux binary with TinyGo:
+tinygo build -opt=2 -o zz ./cmd/zz
+```
+
+- **Supported APIs:** All buffer, streaming, and in-memory/stream archive APIs (`Compress`, `CompressTo`, `Decompress`, `NewWriter`, `NewReader`, `PackFiles`, `UnpackFiles`, `UnpackBytes`, `ListArchive`, `VerifyArchive`, and `OpenArchive` / `io/fs.FS`) produce bit-identical output to standard Go.
+- **Disk directory APIs:** `PackDir`, `ExtractDir`, and `UnpackDir` return `errors.ErrUnsupported` under TinyGo because TinyGo's `os` package does not implement kernel-confined `os.Root`.
+- **Tips:** Pass `zz.WithWorkers(1)` under TinyGo (TinyGo's cooperative scheduler runs on a single thread, so extra workers only allocate extra workspaces) and use `-opt=2` for speed or `-opt=z` for smallest `.wasm` size. Note that `zz`'s block sizes (`>= 64 KiB`) and lookup tables target WASM/WASI and hosted OS environments rather than bare-metal microcontrollers.
 
 ---
 
