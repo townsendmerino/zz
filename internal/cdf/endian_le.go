@@ -1,4 +1,4 @@
-//go:build 386 || amd64 || arm64 || loong64 || ppc64le
+//go:build !tinygo && (386 || amd64 || arm64 || loong64 || ppc64le)
 
 package cdf
 
