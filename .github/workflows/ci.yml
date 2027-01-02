@@ -102,3 +102,36 @@ jobs:
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  tinygo:
+    name: ubuntu / tinygo · test · wasi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Install TinyGo
+        run: |
+          TINYGO_VERSION="0.45.0"
+          curl -fsSL "https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo${TINYGO_VERSION}.linux-amd64.tar.gz" | tar -xz -C /tmp
+          echo "/tmp/tinygo/bin" >> "$GITHUB_PATH"
+
+      - run: tinygo version
+
+      - name: TinyGo tests (internal & root codec/archive smoke)
+        run: |
+          tinygo test ./internal/cdf ./internal/deflate ./internal/delta ./internal/exe ./internal/lz ./internal/quick ./internal/runs ./internal/text
+          tinygo test -v -run '^TestTinyGoCoreCodecAndInMemoryArchive$' .
+
+      - name: TinyGo builds (linux, wasip1, wasm)
+        run: |
+          tinygo build -o /tmp/zz-linux ./cmd/zz
+          tinygo build -target=wasip1 -o /tmp/zz-wasip1.wasm ./cmd/zz
+          tinygo test -target=wasm -c -o /tmp/lz-wasm.wasm ./internal/lz
+          tinygo test -target=wasm -c -o /tmp/quick-wasm.wasm ./internal/quick
